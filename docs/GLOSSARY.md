@@ -1,0 +1,29 @@
+# Glossary
+
+Every name that crosses a file means one thing, in Python, Rust, the wire protocol and the documents. A new shared name is added here in the same change that introduces it. Two different things never share a name.
+
+| Name | Meaning |
+| --- | --- |
+| `freerund` | The native daemon that captures, buffers, reads and draws. One per user session; plugins attach to it over a local pipe |
+| plugin | The Python package Hermes loads (`plugin.yaml` and `register(ctx)`) |
+| source | What a read is taken from: `live` (the replay buffer) or a video file path |
+| target | What a recording captures: a monitor, a window or an application |
+| recording | One continuous capture of one target, from start to stop. Identified by `recording_id` |
+| replay buffer | The recent past of the current recording, kept for reads. It has a hot tier and a cold tier |
+| hot tier | The newest seconds of the replay buffer (60 by default), held as already-encoded JPEG frames and PCM audio in memory, so a read decodes nothing |
+| cold tier | The older part of the replay buffer, held on disk as encoded video segments and audio, decoded only when read |
+| segment | One fixed-length, keyframe-aligned file of the cold tier |
+| frame | One still image with its capture time |
+| clip | The audio of one read: one WAV covering the read's time range |
+| read | One request for frames and a clip over a time range, at a frame rate, size and crop. The answer to a read is a `ReadResult` |
+| mark | A labelled point in time, set by the user's hotkey or by the model |
+| event | One entry on the timeline: a mark, an agent action, a change spike or an engine event |
+| timeline | The ordered list of events for a source |
+| change score | How much a frame differs from the one before, from 0.0 (same) to 1.0 (all different) |
+| overlay | The click-through layer freerund draws over other windows: highlights, outlines, arrows and notes |
+| anchor | What an overlay item is attached to: a screen rectangle, a UI element or a text match |
+| companion | The loop that watches alongside the user between turns and writes notes or overlay items |
+| route | How media reaches the model for the current provider: `codex`, `openai_api` or `frames_only` |
+| budget | The media a conversation may still send before a request would exceed a provider limit |
+| `*_us` | A time in microseconds on the recording's monotonic clock |
+| `*_s` | A duration or time in seconds, as the model sees it |

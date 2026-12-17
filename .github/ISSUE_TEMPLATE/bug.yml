@@ -1,0 +1,19 @@
+name: Bug
+description: Something freerun does wrong.
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+  - type: input
+    id: versions
+    attributes:
+      label: freerun version, Hermes version and operating system
+    validations:
+      required: true

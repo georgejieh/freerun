@@ -1,0 +1,39 @@
+# Tool settings only. freerun's plugin code uses the Python standard library, so this file
+# declares no dependencies and Hermes installs nothing for it. Development tools are pinned in
+# requirements-dev.txt.
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+extend-exclude = ["native"]
+
+[tool.ruff.lint]
+select = [
+  "E", "W", "F", "I", "N", "D", "UP", "B", "SIM", "RUF", "ANN", "PTH", "PERF", "PL", "S",
+  "C4", "RET", "TID", "TRY", "FBT",
+]
+ignore = [
+  "D105",     # magic methods document themselves
+  "D107",     # __init__ is documented on the class
+  "PLR2004",  # named constants are enforced by review, with the unit in the name
+  "TRY003",   # messages are written where the error is raised
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "D103", "PLR2004", "ANN201"]
+"scripts/**" = ["S603", "S607"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["scripts"]
+addopts = "-q --strict-markers"
+markers = [
+  "media: needs ffmpeg on PATH or bundled with Hermes",
+  "native: needs a built freerund binary",
+]

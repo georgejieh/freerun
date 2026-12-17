@@ -1,0 +1,53 @@
+# Architecture
+
+freerun is under construction. This document describes the design the code is being built to; the README says which parts work today.
+
+## What it does
+
+freerun gives a Hermes Agent the ability to watch and listen. It records the screen and the sound of the computer into a replay buffer, and gives the agent tools to look back over any stretch of it at the frame rate, size and crop it chooses, with the audio of the same stretch. It can act on the desktop and watch what happens next in one step, watch alongside the user between turns, and draw highlights and notes over other applications. The same read tool works on any video file.
+
+## Why a replay buffer
+
+No public model interface accepts a live video stream as input. A model does accept a batch of images and an audio clip with a request. freerun therefore records continuously and lets the model decide what to look at: a read asks for a time range, a frame rate, a size, a crop and whether to include audio, the same shape as the `video_read` tool OpenAI defines for its own models. The model gets the moment it asked about, at the detail it asked for, and an idle screen costs nothing.
+
+## Parts
+
+```
+Hermes process                                 freerund (one per user session)
++-------------------------------+   pipe     +----------------------------------+
+| plugin (Python, stdlib only)  | <--------> | capture: video, app/system/mic   |
+|  tools, hooks, /freerun       |  framed    |   audio on one monotonic clock   |
+|  budget, route, companion     |  messages  | replay buffer: hot tier (memory) |
+|  video files via ffmpeg       |            |   + cold tier (disk segments)    |
++-------------------------------+            | reads, change scores, timeline   |
+                                             | overlay window, global hotkeys   |
+                                             +----------------------------------+
+```
+
+- **The plugin** is a native Hermes plugin: `plugin.yaml` and `register(ctx)`. It registers the tools, hooks and the `/freerun` command, decides how media reaches the current model, keeps the conversation inside the provider's media limits, and reads video files through ffmpeg. It uses the Python standard library only, so installing it adds nothing to Hermes's environment.
+- **freerund** is a Rust program. Everything that runs per frame or per audio sample lives here. It runs as its own process, so a capture fault never takes Hermes down, and one instance serves every Hermes process of the user, so two sessions never fight over the screen.
+- **The pipe** is a Windows named pipe or a Unix domain socket that only the user can open. Each message is a length-prefixed JSON header followed by zero or more binary blobs, so frames and audio travel without base64 or copies through JSON.
+
+## Capture
+
+| | Windows 10 2004 and later | macOS | Linux |
+| --- | --- | --- | --- |
+| Screen and window | Windows Graphics Capture; DXGI Desktop Duplication as the fallback | ScreenCaptureKit | xdg-desktop-portal ScreenCast and PipeWire |
+| Application and system audio | WASAPI process loopback; system loopback as the fallback | ScreenCaptureKit audio | PipeWire |
+| Microphone | WASAPI | ScreenCaptureKit or AVFoundation | PipeWire |
+| Cold tier encoding | Media Foundation hardware H.264, software fallback | VideoToolbox | VA-API, software fallback |
+| Overlay | Layered click-through window, excluded from capture | Window excluded through the capture filter | Layer-shell surface where the compositor supports it |
+
+Every frame is scaled and JPEG-encoded once, as it is captured, into the hot tier. A read from the hot tier selects frames by timestamp and copies bytes; it scales again only when the model asks for a smaller size. Audio is kept as PCM on the same clock and cut into a WAV per read.
+
+## How media reaches the model
+
+| Route | When | How |
+| --- | --- | --- |
+| `codex` | The user signs in to Hermes with ChatGPT | Frames and the clip go back in the tool result; Hermes sends images and audio inside tool output to the Codex backend |
+| `openai_api` | An OpenAI API key with a model that reads video | Recordings are handed to Hermes's own `video_read` support |
+| `frames_only` | Any other model that reads images | Frames only, and the tool result says the audio was left out |
+
+## Privacy
+
+Recording starts only with the user's approval and shows an indicator while it runs. Recordings stay on the machine and expire. Only the frames and audio of a read leave it, to the model provider the user already chose, and they stay in the Hermes session history like any other attachment. Excluded applications are blacked out before encoding.

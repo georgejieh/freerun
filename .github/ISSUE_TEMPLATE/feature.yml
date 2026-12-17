@@ -1,0 +1,9 @@
+name: Feature
+description: Something freerun should do.
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you want to do, and what stops you today
+    validations:
+      required: true
