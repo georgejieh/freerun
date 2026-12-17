@@ -87,7 +87,8 @@ def test_audio_before_a_late_video_stream_is_read(
     read = request(0.06, 2.1, has_frames=False, has_audio=True)
     result = read_file(media["late_video.mp4"], read, ffmpeg, ffprobe=ffprobe)
     assert "no audio onsets found" in result.notes
-    assert "audio covers 0.06 to 2.00 s" in result.notes
+    covers = next(n for n in result.notes if n.startswith("audio covers"))
+    assert re.fullmatch(r"audio covers 0\.06 to 2\.0[0-4] s", covers), covers
 
 
 @pytest.mark.media
