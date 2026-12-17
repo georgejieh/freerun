@@ -27,8 +27,9 @@ convention = "google"
 "tests/**" = ["S101", "S603", "S607", "D102", "D103", "PLR2004", "ANN201"]
 "scripts/**" = ["S603", "S607"]
 "__init__.py" = ["N999"]
-# This module starts ffmpeg and ffprobe with argument lists, never through a shell.
+# These modules start ffmpeg and ffprobe with argument lists, never through a shell.
 "plugin/process.py" = ["S603"]
+"plugin/windows_job.py" = ["S603"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -37,6 +38,8 @@ quote-style = "double"
 testpaths = ["tests"]
 pythonpath = ["scripts"]
 addopts = "-q --strict-markers"
+# A reader thread that dies with an exception fails the test that started it.
+filterwarnings = ["error::pytest.PytestUnhandledThreadExceptionWarning"]
 markers = [
   "media: needs ffmpeg on PATH or bundled with Hermes",
   "native: needs a built freerund binary",

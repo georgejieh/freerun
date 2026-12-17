@@ -7,22 +7,16 @@ import math
 import re
 import struct
 import subprocess
-import time
 import wave
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from freerun.plugin import video_file
-from freerun.plugin.probe import probe
+from freerun.plugin.probe import VideoInfo, probe
 from freerun.plugin.read_request import ReadRequest
 from freerun.plugin.results import Frame, ReadResult
-from freerun.plugin.video_file import (
-    SHOWINFO_PATTERN,
-    audio_onsets,
-    read_video_file,
-    split_jpegs,
-)
+from freerun.plugin.video_file import frame_times, read_video_file, split_jpegs
 
 RATE_HZ = 16_000
 SOF_MARKERS = {0xC0, 0xC1, 0xC2}
@@ -44,7 +38,7 @@ BASE_REQUEST = ReadRequest(
 
 def read_file(path: Path, request: ReadRequest, ffmpeg: str, *, ffprobe: str) -> ReadResult:
     """Probe `path`, then read it."""
-    return read_video_file(path, request, ffmpeg, info=probe(path, ffprobe))
+    return read_video_file(path, request, ffmpeg, ffprobe=ffprobe, info=probe(path, ffprobe))
 
 
 def request(start_s: float = 0.0, end_s: float = 2.0, **changes: object) -> ReadRequest:
@@ -84,37 +78,6 @@ def tone(duration_s: float, amplitude: float = 0.5, hertz: float = 1000.0) -> by
 
 def silence(duration_s: float) -> bytes:
     return bytes(round(duration_s * RATE_HZ) * 2)
-
-
-def test_audio_onsets_finds_each_tone_burst_after_silence() -> None:
-    pcm = silence(1.0) + tone(0.2) + silence(0.5) + tone(0.2) + silence(0.5)
-    onsets = audio_onsets(pcm, RATE_HZ)
-    assert onsets == pytest.approx((1.0, 1.7), abs=0.01)
-
-
-def test_audio_onsets_gives_one_onset_for_a_long_tone() -> None:
-    assert len(audio_onsets(silence(0.5) + tone(2.0) + silence(0.5), RATE_HZ)) == 1
-
-
-def test_audio_onsets_ignores_sound_present_from_the_start() -> None:
-    assert audio_onsets(tone(2.0) + silence(1.0), RATE_HZ) == ()
-
-
-def test_audio_onsets_ignores_sound_below_the_minimum_level() -> None:
-    assert audio_onsets(silence(0.5) + tone(0.5, amplitude=0.005), RATE_HZ) == ()
-
-
-def test_audio_onsets_of_empty_audio_is_empty() -> None:
-    assert audio_onsets(b"", RATE_HZ) == ()
-
-
-def test_audio_onsets_handles_ten_minutes_in_under_a_second() -> None:
-    pattern = silence(0.7) + tone(0.1) + silence(0.2)
-    pcm = pattern * 600
-    started_s = time.perf_counter()
-    onsets = audio_onsets(pcm, RATE_HZ)
-    assert time.perf_counter() - started_s < 1.0
-    assert len(onsets) == 600
 
 
 def test_split_jpegs_separates_concatenated_images() -> None:
@@ -276,7 +239,12 @@ def test_range_outside_the_file_raises(media: dict[str, Path], ffmpeg: str, ffpr
 @pytest.mark.parametrize("fps", [1.0, 7.0, 10.0, 60.0])
 @pytest.mark.parametrize(
     "case",
-    [("loop60.avi", 0.25, 1.9), ("vfr_mjpeg.mkv", 0.25, 7.5), ("vfr_mjpeg.mov", 0.25, 7.5)],
+    [
+        ("loop60.avi", 0.25, 1.9),
+        ("vfr_mjpeg.mkv", 0.25, 7.5),
+        ("vfr_mjpeg.mov", 0.25, 7.5),
+        ("vfr_mjpeg.avi", 0.25, 7.5),
+    ],
     ids=lambda case: case[0],
 )
 def test_packet_filter_keeps_the_frames_select_picks(
@@ -287,8 +255,8 @@ def test_packet_filter_keeps_the_frames_select_picks(
     info = probe(path, ffprobe)
     assert info.codec == "mjpeg"
     read = request(*span_s, fps=fps)
-    filtered = read_video_file(path, read, ffmpeg, info=info)
-    decoded = read_video_file(path, read, ffmpeg, info=replace(info, codec=""))
+    filtered = read_video_file(path, read, ffmpeg, ffprobe=ffprobe, info=info)
+    decoded = read_video_file(path, read, ffmpeg, ffprobe=ffprobe, info=replace(info, codec=""))
     assert [f.t_s for f in filtered.frames] == [f.t_s for f in decoded.frames]
     assert [f.jpeg_b64 for f in filtered.frames] == [f.jpeg_b64 for f in decoded.frames]
 
@@ -300,7 +268,9 @@ def test_packet_filter_is_skipped_before_ffmpeg_7(
     commands = record_commands(monkeypatch)
     monkeypatch.setattr(video_file, "ffmpeg_version", lambda _: (6, 1))
     path = media["loop60.avi"]
-    result = read_video_file(path, request(0.25, 1.9, fps=7.0), ffmpeg, info=probe(path, ffprobe))
+    result = read_video_file(
+        path, request(0.25, 1.9, fps=7.0), ffmpeg, ffprobe=ffprobe, info=probe(path, ffprobe)
+    )
     assert len(result.frames) == 12
     assert all("-bsf:v" not in command for command in commands)
 
@@ -340,9 +310,25 @@ def record_processes(monkeypatch: pytest.MonkeyPatch) -> list[subprocess.Popen[b
     return processes
 
 
-def test_showinfo_pattern_reads_exponents() -> None:
+def test_frame_times_read_exponents_without_a_time_base() -> None:
     line = "[Parsed_showinfo_3 @ 0x1] n:   0 pts:      1 pts_time:1.11111e-05 duration: 1"
-    assert [float(t) for t in SHOWINFO_PATTERN.findall(line)] == [1.11111e-05]
+    assert frame_times(line) == [1.11111e-05]
+
+
+def test_frame_times_come_from_pts_and_the_time_base() -> None:
+    stderr = (
+        "[Parsed_showinfo_3 @ 000001fe6e35fa40] config in time_base: 1/90000, frame_rate: 30/1\n"
+        "[Parsed_showinfo_3 @ 000001fe6e35fa40] n:   0 pts:3240126000 pts_time:36001.4\n"
+    )
+    assert frame_times(stderr) == [3240126000 / 90000]
+
+
+def test_frame_times_ignore_lines_that_do_not_start_with_showinfo() -> None:
+    stderr = (
+        "    title           : x] n: 0 pts: 0 pts_time:99.5 \n"
+        "[Parsed_showinfo_0 @ 0x1] n:   0 pts:      0 pts_time:0\n"
+    )
+    assert frame_times(stderr) == [0.0]
 
 
 @pytest.mark.media
@@ -423,7 +409,9 @@ def test_frames_of_a_transport_stream_lie_in_the_range(
     path = media["gop2.ts"]
     info = probe(path, ffprobe)
     start_s = info.start_s + offset_s
-    result = read_video_file(path, request(start_s, start_s + 1.0, fps=10.0), ffmpeg, info=info)
+    result = read_video_file(
+        path, request(start_s, start_s + 1.0, fps=10.0), ffmpeg, ffprobe=ffprobe, info=info
+    )
     times_s = [frame.t_s for frame in result.frames]
     assert times_s == pytest.approx([start_s + 0.1 * i for i in range(10)], abs=FRAME_30_S)
     assert not any(note.startswith("the first frame") for note in result.notes)
@@ -434,7 +422,9 @@ def test_late_first_frame_is_noted(media: dict[str, Path], ffmpeg: str, ffprobe:
     path = media["gop2.ts"]
     info = replace(probe(path, ffprobe), container="")
     start_s = info.start_s + 2.5
-    result = read_video_file(path, request(start_s, start_s + 2.0, fps=10.0), ffmpeg, info=info)
+    result = read_video_file(
+        path, request(start_s, start_s + 2.0, fps=10.0), ffmpeg, ffprobe=ffprobe, info=info
+    )
     assert result.frames
     assert all(start_s <= frame.t_s < start_s + 2.0 for frame in result.frames)
     first_s = result.frames[0].t_s
@@ -460,14 +450,25 @@ def test_reads_decode_the_first_video_and_audio_streams(
 
 
 @pytest.mark.media
-def test_timeout_says_to_shorten_the_range_or_lower_fps(
-    media: dict[str, Path], ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "case",
+    [
+        ("count.mp4", r"read a shorter range$"),
+        ("loop60.avi", r"read a shorter range or lower fps$"),
+    ],
+    ids=lambda case: case[0],
+)
+def test_timeout_advice_names_what_shortens_the_read(
+    media: dict[str, Path],
+    ffmpeg: str,
+    ffprobe: str,
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[str, str],
 ) -> None:
+    name, advice = case
     monkeypatch.setattr(video_file, "PROCESS_TIMEOUT_S", 0.001)
-    with pytest.raises(
-        ValueError, match=r"took longer than 0.001 s.*read a shorter range or lower fps"
-    ):
-        read_file(media["count.mp4"], request(0.0, 10.0), ffmpeg, ffprobe=ffprobe)
+    with pytest.raises(ValueError, match=rf"took longer than 0.001 s.*; {advice}"):
+        read_file(media[name], request(0.0, 1.5), ffmpeg, ffprobe=ffprobe)
 
 
 @pytest.mark.media
@@ -498,7 +499,7 @@ def test_every_process_is_reaped_and_its_pipes_closed(
         monkeypatch.setattr(video_file, *change)
     read = request(0.0, 5.0, has_audio=True)
     try:
-        read_video_file(media["count.mp4"], read, ffmpeg, info=info)
+        read_video_file(media["count.mp4"], read, ffmpeg, ffprobe=ffprobe, info=info)
     except ValueError:
         assert change is not None
     assert len(processes) == 2
@@ -506,3 +507,104 @@ def test_every_process_is_reaped_and_its_pipes_closed(
         assert process.returncode is not None
         assert process.stdout.closed
         assert process.stderr.closed
+
+
+INFO = VideoInfo(
+    duration_s=1.0, width=320, height=180, fps=30.0, start_s=0.0, rotation=0, audio_stream=1
+)
+
+
+def wav_frame_count(wav_b64: str) -> int:
+    with wave.open(io.BytesIO(base64.b64decode(wav_b64))) as wav:
+        return wav.getnframes()
+
+
+def test_a_40_ms_clip_is_returned() -> None:
+    wav_b64, notes = video_file._clip(tone(0.04), (0.0, 0.04), INFO)
+    assert wav_b64 is not None
+    assert wav_frame_count(wav_b64) == round(0.04 * RATE_HZ)
+    assert not any(note.startswith(("no audio between", "audio covers")) for note in notes)
+
+
+def test_a_range_with_40_ms_of_audio_returns_it_padded() -> None:
+    wav_b64, notes = video_file._clip(tone(0.04), (0.0, 1.0), INFO)
+    assert wav_b64 is not None
+    assert wav_frame_count(wav_b64) == RATE_HZ
+    assert "audio covers 0.00 to 0.04 s" in notes
+
+
+@pytest.mark.media
+@pytest.mark.parametrize("name", ["gop5.ts", "gop5.mpg"])
+@pytest.mark.parametrize("offset_s", [0.5, 3.9, 4.95, 7.0, 9.95, 11.0])
+def test_frames_after_a_long_gop_lie_in_the_range(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, name: str, offset_s: float
+) -> None:
+    path = media[name]
+    info = probe(path, ffprobe)
+    start_s = info.start_s + offset_s
+    end_s = min(start_s + 1.0, info.end_s)
+    result = read_video_file(
+        path, request(start_s, end_s, fps=10.0), ffmpeg, ffprobe=ffprobe, info=info
+    )
+    step_count = math.ceil((end_s - start_s) * 10 - 0.01)
+    times_s = [frame.t_s for frame in result.frames]
+    assert times_s == pytest.approx([start_s + 0.1 * i for i in range(step_count)], abs=FRAME_30_S)
+
+
+@pytest.mark.media
+@pytest.mark.parametrize("name", ["late_audio.ts", "late_audio.mkv"])
+@pytest.mark.parametrize(
+    "case",
+    [((0.0, 7.0), [1.3, 3.3, 5.3]), ((0.02, 4.0), [1.3, 3.3]), ((2.9, 3.6), [3.3])],
+    ids=["whole", "near the start", "one beep"],
+)
+def test_onsets_of_late_audio_are_in_file_time_in_every_container(
+    media: dict[str, Path],
+    ffmpeg: str,
+    ffprobe: str,
+    name: str,
+    case: tuple[tuple[float, float], list[float]],
+) -> None:
+    span_s, beeps_s = case
+    path = media[name]
+    info = probe(path, ffprobe)
+    start_s, end_s = (info.start_s + t for t in span_s)
+    read = request(start_s, end_s, has_frames=False, has_audio=True)
+    result = read_video_file(path, read, ffmpeg, ffprobe=ffprobe, info=info)
+    expected_s = [info.start_s + beep_s for beep_s in beeps_s]
+    assert onset_times(result.notes) == pytest.approx(expected_s, abs=FRAME_30_S)
+
+
+@pytest.mark.media
+@pytest.mark.parametrize(
+    "case",
+    [
+        ("vfr.mkv", (2.02, 2.07), False),
+        ("count.mp4", (5.005, 5.03), True),
+        ("late_video.mp4", (0.0, 0.4), True),
+    ],
+    ids=lambda case: case[0],
+)
+def test_a_range_without_a_frame_gets_a_note_and_keeps_its_audio(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, case: tuple[str, tuple[float, float], bool]
+) -> None:
+    name, span_s, has_audio = case
+    read = request(*span_s, fps=30.0, has_audio=has_audio)
+    result = read_file(media[name], read, ffmpeg, ffprobe=ffprobe)
+    assert result.frames == ()
+    assert f"no frame could be read between {span_s[0]:.2f} and {span_s[1]:.2f} s" in result.notes
+    assert (result.wav_b64 is not None) == has_audio
+
+
+@pytest.mark.media
+def test_metadata_that_looks_like_a_frame_line_is_ignored(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str
+) -> None:
+    result = read_file(media["showinfo_title.mp4"], request(0.0, 2.0), ffmpeg, ffprobe=ffprobe)
+    assert [frame.t_s for frame in result.frames] == pytest.approx([0.0, 0.5, 1.0, 1.5])
+
+
+def test_ffmpeg_before_5_1_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(video_file, "ffmpeg_version", lambda _: (5, 0))
+    with pytest.raises(ValueError, match=r"ffmpeg 5\.0 is installed; freerun needs ffmpeg 5\.1"):
+        read_video_file(Path("clip.mp4"), request(), "ffmpeg", ffprobe="ffprobe", info=INFO)

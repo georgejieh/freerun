@@ -140,8 +140,8 @@ PRESS = {"t_s": 0.5, "pressed": True}
         (_with_inputs({**PRESS, "key": "NOT_A_KEY"}), "unknown key"),
         (
             _with_inputs(
-                {"t_s": 2.0, "action": "ui_accept", "pressed": True},
-                {"t_s": 1.0, "action": "ui_accept", "pressed": False},
+                {"t_s": 0.6, "action": "ui_accept", "pressed": True},
+                {"t_s": 0.4, "action": "ui_accept", "pressed": False},
             ),
             "before the previous",
         ),
@@ -155,6 +155,9 @@ PRESS = {"t_s": 0.5, "pressed": True}
         (_with_inputs({**PRESS, "mouse_button": 0, "position": [0, 0]}), "positive integer"),
         (_with_inputs({**PRESS, "mouse_button": 1.5, "position": [0, 0]}), "positive integer"),
         (_with_inputs({**PRESS, "mouse_button": "left", "position": [0, 0]}), "positive integer"),
+        (_with_inputs({**PRESS, "t_s": -0.5, "action": "ui_accept"}), "negative t_s"),
+        (_with_inputs({**PRESS, "t_s": 1.0, "action": "ui_accept"}), "at or after quit_after_s"),
+        (_with_inputs({**PRESS, "t_s": 1.5, "action": "ui_accept"}), "at or after quit_after_s"),
     ],
     ids=[
         "bad-json",
@@ -174,6 +177,9 @@ PRESS = {"t_s": 0.5, "pressed": True}
         "mouse-button-zero",
         "mouse-button-fraction",
         "mouse-button-string",
+        "negative-time",
+        "time-at-quit",
+        "time-after-quit",
     ],
 )
 def test_invalid_script_exits_with_code_1(

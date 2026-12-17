@@ -1,6 +1,7 @@
 """Locating ffmpeg and ffprobe, and reading a video file's stream metadata."""
 
 import json
+import math
 import re
 import shutil
 import threading
@@ -17,7 +18,7 @@ VERSION_CEILING_BYTES = 64 * 1024
 PROBE_ENTRIES = (
     "format=format_name,start_time,duration"
     ":stream=index,codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,nb_frames,"
-    "start_time"
+    "start_time,duration"
     ":stream_disposition=attached_pic"
     ":stream_side_data=rotation"
 )
@@ -37,9 +38,10 @@ class VideoInfo:
     the two are equal and the average comes from a frame count in the container's index.
     `video_stream` and `audio_stream` are the stream indexes a read decodes; `audio_stream` is
     None when the file has no audio, and `audio_start_s` is where the audio stream starts.
+    `duration_s` is None when neither the container nor the video stream states one.
     """
 
-    duration_s: float
+    duration_s: float | None
     width: int
     height: int
     fps: float
@@ -51,6 +53,11 @@ class VideoInfo:
     video_stream: int = 0
     audio_stream: int | None = None
     audio_start_s: float = 0.0
+
+    @property
+    def end_s(self) -> float | None:
+        """Time in seconds where the file ends; None when its duration is unknown."""
+        return None if self.duration_s is None else self.start_s + self.duration_s
 
     @property
     def has_audio(self) -> bool:
@@ -93,15 +100,16 @@ def probe(path: Path, ffprobe: str) -> VideoInfo:
     width, height = int(video["width"]), int(video["height"])
     if rotation in {90, 270}:
         width, height = height, width
+    container = str(file_format.get("format_name") or "")
     return VideoInfo(
-        duration_s=float(file_format.get("duration") or 0.0),
+        duration_s=duration(file_format, video, container, start_s),
         width=width,
         height=height,
         fps=frame_rate(video),
         start_s=start_s,
         rotation=rotation,
         codec=str(video.get("codec_name") or ""),
-        container=str(file_format.get("format_name") or ""),
+        container=container,
         is_constant_rate=is_constant_rate(video),
         video_stream=int(video["index"]),
         audio_stream=None if audio is None else int(audio["index"]),
@@ -113,6 +121,31 @@ def is_main_video(stream: dict[str, object]) -> bool:
     """Whether `stream` is video and not a cover image attached to the file."""
     disposition = stream.get("disposition") or {}
     return stream.get("codec_type") == "video" and not disposition.get("attached_pic")
+
+
+def duration(
+    file_format: dict[str, object], video: dict[str, object], container: str, start_s: float
+) -> float | None:
+    """Length of the file in seconds, or None when neither it nor its video stream states one.
+
+    ffmpeg writes a Matroska segment duration that counts from time 0, so for a file whose
+    timestamps start later, the stated duration is the time where the file ends.
+    """
+    stated_s = _seconds(file_format.get("duration")) or _seconds(video.get("duration"))
+    if stated_s is None:
+        return None
+    if "matroska" in container and stated_s > start_s > 0:
+        return stated_s - start_s
+    return stated_s
+
+
+def _seconds(value: object) -> float | None:
+    """A positive time from ffprobe's JSON, which writes N/A or nothing when there is none."""
+    try:
+        seconds = float(value)
+    except TypeError, ValueError:
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
 
 
 def stream_rotation(video: dict[str, object]) -> int:

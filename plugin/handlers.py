@@ -3,7 +3,6 @@
 import dataclasses
 import json
 import logging
-import subprocess
 from pathlib import Path
 
 from .budget import Limits, fit_request, fit_result
@@ -20,8 +19,9 @@ NO_LIVE_RECORDING = (
     "No live recording is running. Pass the absolute path of a video file as `source`."
 )
 # Failures a read can meet: bad arguments and unreadable files raise ValueError, a child process
-# that cannot start raises OSError, and a deadline missed while waiting raises TimeoutExpired.
-READ_ERRORS = (ValueError, OverflowError, OSError, subprocess.TimeoutExpired)
+# that cannot start raises OSError, and one that runs past its deadline raises
+# ProcessTimeoutError, a ValueError.
+READ_ERRORS = (ValueError, OverflowError, OSError)
 
 
 class FileTools:
@@ -47,7 +47,7 @@ class FileTools:
             {
                 "source": args["source"],
                 "start_s": info.start_s,
-                "end_s": info.start_s + info.duration_s,
+                "end_s": info.end_s,
                 "duration_s": info.duration_s,
                 "width": info.width,
                 "height": info.height,
@@ -60,17 +60,21 @@ class FileTools:
         """Frames and audio of a range of the video file named by `source`."""
         try:
             path = video_path(args)
-            info = probe(path, required_tool("ffprobe"))
+            ffprobe = required_tool("ffprobe")
+            info = probe(path, ffprobe)
+            if info.end_s is None:
+                raise ValueError(f"{path} has no known duration, so no range of it can be read")
             request, notes = parse_read_args(
                 args,
                 self._settings,
-                duration_s=info.start_s + info.duration_s,
+                recording_span_s=(info.start_s, info.end_s),
                 capture_fps=info.fps,
                 frame_size=(info.width, info.height),
             )
             route = self._routes.route_for(str(context.get("session_id") or ""))
             request, fit_notes = fit_request(request, route, self._limits)
-            result = read_video_file(path, request, required_tool("ffmpeg"), info=info)
+            ffmpeg = required_tool("ffmpeg")
+            result = read_video_file(path, request, ffmpeg, ffprobe=ffprobe, info=info)
         except READ_ERRORS as error:
             return failure(args, error)
         result = dataclasses.replace(result, notes=(*notes, *fit_notes, *result.notes))

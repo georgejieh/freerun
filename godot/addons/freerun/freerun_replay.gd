@@ -5,8 +5,8 @@ extends Node
 ## `--` on the command line. Without it the node disables its processing and does nothing.
 ## Elapsed time is the sum of the deltas of the frames before the current one, which is the
 ## current frame's recording time: with `--fixed-fps` the frame with index k is at k / fps, and an
-## input with `t_s` is injected on the frame whose time is `t_s`. A run repeats frame for frame. A script that cannot be read or fails validation prints an error and quits with
-## exit code 1.
+## input with `t_s` is injected on the frame whose time is `t_s`. A script that cannot be read or
+## fails validation prints an error and quits with exit code 1.
 
 const SCRIPT_ARGUMENT := "--freerun-script"
 const FAILURE_EXIT_CODE := 1
@@ -79,6 +79,10 @@ func _load_script(path: String) -> String:
 		if not _is_number(entry.get("t_s")):
 			return "input %d has no numeric t_s" % index
 		var time_s := float(entry["t_s"])
+		if time_s < 0.0:
+			return "input %d has a negative t_s %s" % [index, time_s]
+		if time_s + TIME_TOLERANCE_S >= _quit_after_s:
+			return "input %d has t_s %s, at or after quit_after_s" % [index, time_s]
 		if time_s < previous_time_s:
 			return "input %d has t_s %s before the previous input" % [index, time_s]
 		previous_time_s = time_s

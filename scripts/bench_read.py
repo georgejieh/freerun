@@ -20,6 +20,7 @@ import platform
 import shutil
 import statistics
 import sys
+import tempfile
 import time
 import types
 from collections.abc import Sequence
@@ -57,16 +58,17 @@ def source_file(ffmpeg: str, name: str) -> Path:
     path = BENCH_DIR / name
     if not path.exists():
         BENCH_DIR.mkdir(parents=True, exist_ok=True)
-        partial = path.with_name(f"partial_{name}")
-        video, codecs = SOURCES[name]
-        run_ffmpeg(
-            ffmpeg,
-            *lavfi(video),
-            *lavfi("sine=frequency=440:sample_rate=48000:duration=30"),
-            *codecs,
-            str(partial),
-        )
-        partial.replace(path)
+        with tempfile.TemporaryDirectory(dir=BENCH_DIR) as scratch:
+            built = Path(scratch) / name
+            video, codecs = SOURCES[name]
+            run_ffmpeg(
+                ffmpeg,
+                *lavfi(video),
+                *lavfi("sine=frequency=440:sample_rate=48000:duration=30"),
+                *codecs,
+                str(built),
+            )
+            built.replace(path)
     return path
 
 

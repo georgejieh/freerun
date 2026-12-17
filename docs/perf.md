@@ -6,13 +6,15 @@ The paths a user waits on, the time or space each may take, and what was last me
 | --- | --- | --- | --- |
 | Read, 10 s of the hot tier at 10 fps, 768 px, with audio: from tool call to the result handed to Hermes | 40 ms | not yet | |
 | Read, 10 s of the cold tier, same request | 400 ms | not yet | |
-| Read, 10 s of a 1080p video file, same request | 600 ms | median 426 ms for MPEG-4 at 30 fps, 472 ms for MJPEG at 60 fps; 50 frames delivered, the per-read cap (Windows 10, Core i7-6700K, measured while another process was encoding video, so the times carry noise) | `scripts/bench_read.py` |
+| Read, 10 s of a 1080p video file, same request | 600 ms | median 335 ms for MPEG-4 at 30 fps, 399 ms for MJPEG AVI at 60 fps, over 10 runs; 50 frames delivered, the per-read cap (Windows 10, Core i7-6700K, with other processes using about 25% of the CPU, so the times carry noise) | `scripts/bench_read.py` |
 | Plugin to daemon round trip for a control message | 1 ms | not yet | |
 | Capture of a 1440p monitor at 30 fps into the hot tier at 1280 px | 10% of one CPU core | not yet | |
 | Change score for one frame | 0.2 ms | not yet | |
 | Hot tier memory at 60 s, 30 fps, 1280 px, with stereo audio | 220 MB | not yet | |
 | Daemon start to first frame | 300 ms | not yet | |
 | Overlay item drawn after the tool call | 16 ms (one frame at 60 Hz) | not yet | |
+
+Two kinds of read also list the packets around the range with ffprobe. An AVI read that skips packets before decoding (intra-only video on ffmpeg 7.0 or later) checks whether the file left out skipped frames, and an MPEG-TS or MPEG-PS read finds the keyframe before the range. The listing runs while the frames decode, and the read starts again only when the listing changes how it must decode. The listing alone takes 35 to 75 ms. Over 12 timed reads each, it added no measurable time to a 10 s read of the 1080p MJPEG AVI at 5 fps without audio (median 343 ms, against 348 ms without it) and 5 to 14 ms to short reads of small AVI and MPEG-TS files.
 
 ## Size of a read
 

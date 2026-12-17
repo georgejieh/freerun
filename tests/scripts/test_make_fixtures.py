@@ -6,20 +6,23 @@ import make_fixtures
 import pytest
 
 
+def make_with_side_file(_: str, out: Path) -> None:
+    """A maker that leaves an intermediate file next to the fixture it writes."""
+    out.with_name(f"{out.stem}_intermediate{out.suffix}").write_bytes(b"partial")
+    out.write_bytes(b"fixture")
+
+
 def test_only_the_fixtures_are_left_in_the_output_folder(
-    tmp_path: Path, ffmpeg: str, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
         make_fixtures,
         "FIXTURES",
-        {
-            "rotated.mp4": make_fixtures.make_rotated,
-            "broken.mp4": make_fixtures.make_broken,
-        },
+        {"first.mp4": make_with_side_file, "second.mkv": make_with_side_file},
     )
-    paths = make_fixtures.make_all(tmp_path / "out", ffmpeg)
+    paths = make_fixtures.make_all(tmp_path / "out", "ffmpeg")
     assert sorted(path.name for path in (tmp_path / "out").iterdir()) == [
-        "broken.mp4",
-        "rotated.mp4",
+        "first.mp4",
+        "second.mkv",
     ]
-    assert all(path.stat().st_size > 0 for path in paths.values())
+    assert all(path.read_bytes() == b"fixture" for path in paths.values())

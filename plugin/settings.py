@@ -41,11 +41,15 @@ class Settings:
 def coerce(value: object, default: object) -> object | None:
     """`value` as the type of `default` when it is a positive finite number, else None.
 
-    True and False are not numbers.
+    True and False are not numbers, and an integer too large for a float is not finite.
     """
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    if not math.isfinite(value) or value <= 0:
+    try:
+        is_finite = math.isfinite(value)
+    except OverflowError:
+        return None
+    if not is_finite or value <= 0:
         return None
     if isinstance(default, float):
         return float(value)

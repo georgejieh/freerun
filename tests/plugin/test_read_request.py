@@ -12,12 +12,16 @@ SETTINGS = Settings()
 def parse(
     args: dict[str, object],
     *,
-    duration_s: float = 30.0,
+    recording_span_s: tuple[float, float] = (0.0, 30.0),
     capture_fps: float = 30.0,
     frame_size: tuple[int, int] = (3840, 2160),
 ) -> tuple[ReadRequest, tuple[str, ...]]:
     return parse_read_args(
-        args, SETTINGS, duration_s=duration_s, capture_fps=capture_fps, frame_size=frame_size
+        args,
+        SETTINGS,
+        recording_span_s=recording_span_s,
+        capture_fps=capture_fps,
+        frame_size=frame_size,
     )
 
 
@@ -43,6 +47,18 @@ def test_range_beyond_the_recording_is_clamped_with_a_note() -> None:
     request, notes = parse({"start_s": -2, "end_s": 40})
     assert (request.start_s, request.end_s) == (0.0, 30.0)
     assert any("clamped" in note for note in notes)
+
+
+def test_range_is_clamped_to_a_recording_that_starts_late_before_fps_is_fitted() -> None:
+    request, notes = parse({"start_s": 0, "end_s": 36004.4}, recording_span_s=(36001.4, 36031.4))
+    assert (request.start_s, request.end_s, request.fps) == (36001.4, 36004.4, 2.0)
+    assert "range clamped to the recording: 36001.40 to 36004.40 s" in notes
+    assert not any(note.startswith("fps lowered") for note in notes)
+
+
+def test_range_before_the_recording_is_rejected() -> None:
+    with pytest.raises(ValueError, match="before the recording starts"):
+        parse({"start_s": 0, "end_s": 1}, recording_span_s=(1.5, 4.5))
 
 
 def test_fps_above_the_capture_rate_is_lowered() -> None:
