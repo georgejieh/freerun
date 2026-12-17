@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 from freerun.plugin.audio import clip, collect_pcm
 from freerun.plugin.probe import VideoInfo, probe
-from freerun.plugin.process import SeekFailedError
+from freerun.plugin.process import ProcessFailedError
+from freerun.plugin.seek_failure import SeekFailedError
 from freerun.plugin.video_file import read_video_file
 from media_reads import (
     FRAME_30_S,
@@ -24,6 +25,10 @@ from media_reads import (
 INFO = VideoInfo(
     duration_s=1.0, width=320, height=180, fps=30.0, start_s=0.0, rotation=0, audio_stream=1
 )
+PATH = Path("clip.vob")
+SEEK_FAILED_LINE = "[in#0/mpeg @ 0000012b2e5e7d80] could not seek to position 5.528\n"
+# The fake jobs below finish at once and ignore the deadline they are given.
+DEADLINE_S = 0.0
 
 
 class FinishedJob:
@@ -32,8 +37,18 @@ class FinishedJob:
     def __init__(self, pcm: bytes, stderr: str) -> None:
         self.output = (pcm, stderr)
 
-    def finish(self) -> tuple[bytes, str]:
+    def finish(self, _: float) -> tuple[bytes, str]:
         return self.output
+
+
+class FailedJob:
+    """A finished audio process that exited with an error after writing `stderr`."""
+
+    def __init__(self, stderr: str) -> None:
+        self.stderr = stderr
+
+    def finish(self, _: float) -> tuple[bytes, str]:
+        raise ProcessFailedError("clip.vob could not be read", self.stderr)
 
 
 def test_a_40_ms_clip_is_returned() -> None:
@@ -51,9 +66,29 @@ def test_a_range_with_40_ms_of_audio_returns_it_padded() -> None:
 
 
 def test_a_failed_seek_is_not_read_as_silence() -> None:
-    job = FinishedJob(b"", "[in#0/mpeg @ 0000012b2e5e7d80] could not seek to position 5.528\n")
     with pytest.raises(SeekFailedError, match=r"could not seek to position 5\.528"):
-        collect_pcm(job)
+        collect_pcm(FinishedJob(b"", SEEK_FAILED_LINE), PATH, deadline_s=DEADLINE_S)
+
+
+def test_a_failed_seek_is_found_when_ffmpeg_exits_with_an_error() -> None:
+    with pytest.raises(SeekFailedError, match=r"could not seek to position 5\.528"):
+        collect_pcm(FailedJob(SEEK_FAILED_LINE), PATH, deadline_s=DEADLINE_S)
+
+
+def test_an_audio_process_that_fails_without_a_failed_seek_is_an_error() -> None:
+    with pytest.raises(ProcessFailedError):
+        collect_pcm(FailedJob("Error while decoding stream #0:1\n"), PATH, deadline_s=DEADLINE_S)
+
+
+@pytest.mark.media
+def test_audio_before_a_late_video_stream_is_read(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str
+) -> None:
+    read = request(0.06, 2.1, has_frames=False, has_audio=True)
+    result = read_file(media["late_video.mp4"], read, ffmpeg, ffprobe=ffprobe)
+    assert "no audio onsets found" in result.notes
+    covers = next(n for n in result.notes if n.startswith("audio covers"))
+    assert re.fullmatch(r"audio covers 0\.06 to 2\.0[0-4] s", covers), covers
 
 
 @pytest.mark.media

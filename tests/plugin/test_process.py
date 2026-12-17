@@ -20,9 +20,6 @@ if sys.platform == "win32":
 CLEANUP_BOUND_S = 4.0
 # A cleanup that does not wait out `CLEANUP_WAIT_S` for readers ends well within this.
 PROMPT_CLEANUP_S = 2.0
-# A virtual environment's python.exe on Windows runs the base interpreter as its child; the base
-# interpreter runs as one process.
-BASE_PYTHON = getattr(sys, "_base_executable", sys.executable)
 CHILD_SLEEP_S = 20
 SYNCHRONIZE = 0x00100000
 WAIT_OBJECT_0 = 0
@@ -31,6 +28,9 @@ IS_HANDLE_INHERITED = False
 windows_only = pytest.mark.skipif(sys.platform != "win32", reason="launchers are a Windows case")
 job_objects_only = pytest.mark.skipif(
     sys.platform != "win32", reason="job objects are a Windows feature"
+)
+process_groups_only = pytest.mark.skipif(
+    sys.platform == "win32", reason="process groups stand in for jobs outside Windows"
 )
 
 
@@ -254,28 +254,57 @@ def test_a_job_that_cannot_be_terminated_is_closed_at_once(
 
 
 @job_objects_only
-@pytest.mark.parametrize(
-    "make_launcher", [exiting_launcher, detached_launcher], ids=["holding the pipes", "detached"]
-)
-def test_without_a_job_the_child_of_a_launcher_that_has_exited_is_stopped(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-    make_launcher: object,
+def test_a_process_that_cannot_be_put_in_a_job_is_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     def failing_assign(*_: object) -> None:
         raise OSError("assignment refused")
 
     monkeypatch.setattr(windows_job.Job, "assign", failing_assign)
-    command, pid_file = make_launcher(tmp_path)
-    command[0] = BASE_PYTHON
-    timeout_s = 3.0
-    started = time.monotonic()
+    marker = tmp_path / "ran"
+    command = [sys.executable, "-c", f"open({str(marker)!r}, 'w').close()"]
+    with pytest.raises(ValueError, match="could not contain python in a Windows job"):
+        process.run(command, limit_bytes=1000, timeout_s=CHILD_SLEEP_S, label="test source")
+    assert not marker.exists()
+
+
+def wait_until_exited_unreaped(pid: int) -> None:
+    """Wait for process `pid` to exit, and leave it unreaped, so its group holds only it."""
+    os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+
+
+@process_groups_only
+def test_closing_a_process_that_exited_unreaped_logs_no_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    children = record_children(monkeypatch)
+    job = process.ChildProcess([sys.executable, "-c", "pass"], limit_bytes=1000, label="test")
+    ((child, _),) = children
+    wait_until_exited_unreaped(child.pid)
     with caplog.at_level(logging.WARNING):
-        try:
-            process.run(command, limit_bytes=1000, timeout_s=timeout_s, label="test source")
-        except process.ProcessTimeoutError:
-            assert make_launcher is exiting_launcher
-    assert time.monotonic() - started < timeout_s + PROMPT_CLEANUP_S
-    assert any("outside a job object" in record.getMessage() for record in caplog.records)
-    assert has_exited(int(pid_file.read_text()), timeout_s=CLEANUP_BOUND_S)
+        job.close()
+    assert child.returncode == 0
+    assert not caplog.records
+
+
+@process_groups_only
+@pytest.mark.parametrize("state", ["exited", "running"])
+def test_a_refused_group_kill_on_macos_counts_as_done_once_the_process_exited(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, state: str
+) -> None:
+    def refusing_killpg(*_: object) -> None:
+        raise PermissionError("operation not permitted")
+
+    children = record_children(monkeypatch)
+    has_exited = state == "exited"
+    script = "pass" if has_exited else f"import time; time.sleep({CHILD_SLEEP_S})"
+    job = process.ChildProcess([sys.executable, "-c", script], limit_bytes=1000, label="test")
+    ((child, _),) = children
+    if has_exited:
+        wait_until_exited_unreaped(child.pid)
+    monkeypatch.setattr(process, "IS_MACOS", True)
+    monkeypatch.setattr(process.os, "killpg", refusing_killpg)
+    with caplog.at_level(logging.WARNING):
+        job.close()
+    is_logged = any("operation not permitted" in r.getMessage() for r in caplog.records)
+    assert is_logged != has_exited

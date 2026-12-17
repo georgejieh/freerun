@@ -4,6 +4,7 @@ import contextlib
 import subprocess
 import sys
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -85,3 +86,64 @@ def test_a_process_that_cannot_be_resumed_is_killed_and_its_pipes_closed(
     assert child.returncode is not None
     assert child.stdout.closed
     assert child.stderr.closed
+
+
+def record_handles(monkeypatch: pytest.MonkeyPatch) -> tuple[list[int], list[int]]:
+    """The process and job handles opened from now on, and every handle closed."""
+    opened: list[int] = []
+    closed: list[int] = []
+
+    def recording(function: object, handles: list[int]) -> object:
+        def call(*args: object) -> object:
+            result = function(*args)
+            if result:
+                handles.append(result)
+            return result
+
+        return call
+
+    monkeypatch.setattr(windows_job, "_open_process", recording(windows_job._open_process, opened))
+    monkeypatch.setattr(windows_job, "_create_job", recording(windows_job._create_job, opened))
+    real_close = windows_job._close_handle
+
+    def recording_close(handle: int) -> bool:
+        closed.append(handle)
+        return real_close(handle)
+
+    monkeypatch.setattr(windows_job, "_close_handle", recording_close)
+    return opened, closed
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ("_open_process", lambda *_: None),
+        ("_create_job", lambda *_: None),
+        ("_set_job_limits", lambda *_: False),
+        ("_assign_process", lambda *_: False),
+    ],
+    ids=["open", "create", "limits", "assign"],
+)
+def test_a_process_that_cannot_be_put_in_a_job_never_runs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: tuple[str, object]
+) -> None:
+    started: list[subprocess.Popen[bytes]] = []
+    real_popen = subprocess.Popen
+
+    def recording_popen(command: list[str], **options: object) -> subprocess.Popen[bytes]:
+        started.append(real_popen(command, **options))
+        return started[-1]
+
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
+    opened, closed = record_handles(monkeypatch)
+    monkeypatch.setattr(windows_job, *failure)
+    marker = tmp_path / "ran"
+    command = [sys.executable, "-c", f"open({str(marker)!r}, 'w').close()"]
+    with pytest.raises(ValueError, match="could not contain python in a Windows job"):
+        windows_job.start_in_job(command, **PIPES)
+    ((child,),) = [started]
+    assert child.returncode is not None
+    assert child.stdout.closed
+    assert child.stderr.closed
+    assert not marker.exists()
+    assert sorted(opened) == sorted(closed)

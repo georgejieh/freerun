@@ -6,8 +6,8 @@ Every fixture is built from fixed settings, so two runs give the same timing and
 that already exists is kept.
 
 Built-in encoders only (MPEG-4 part 2, MPEG-2, MJPEG, PNG, AAC, AC-3, PCM), apart from the H.264
-fixtures (`gop2.ts`, `gop5.ts`, `gop70.ts`, `gop70.mpg` and `no_duration.h264`), which need
-libx264, as in the ffmpeg builds of Hermes, Debian, Homebrew and Chocolatey.
+fixtures (`gop2.ts`, `gop5.ts`, `gop70.ts`, `gop70.mpg`, `h264_aac.flv` and `no_duration.h264`),
+which need libx264, as in the ffmpeg builds of Hermes, Debian, Homebrew and Chocolatey.
 """
 
 # One builder per fixture, each a few lines of ffmpeg arguments, so the file runs past 400 lines.
@@ -48,6 +48,8 @@ LATE_VIDEO_S = 0.5
 LATE_START_S = 12000.0
 # A title that looks like a `showinfo` frame line when ffmpeg prints the file's metadata.
 SHOWINFO_LOOKALIKE = "x] n: 0 pts: 0 pts_time:99.5 "
+# A title that holds the words ffmpeg writes when an input seek fails.
+SEEK_FAILURE_LOOKALIKE = "could not seek to position 1.0"
 # The second stream of each kind in `multi_stream.mp4` is marked default, so ffmpeg's own
 # stream choice picks it; the first audio stream has a beep at this time.
 MULTI_STREAM_BEEP_S = 1.0
@@ -364,6 +366,49 @@ def make_showinfo_title(ffmpeg: str, out: Path) -> None:
     )
 
 
+def make_seek_title(ffmpeg: str, out: Path) -> None:
+    """2 s of test pattern and tone whose title holds the words of a failed seek."""
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc=size=160x90:rate=30:duration=2"),
+        *lavfi("sine=frequency=440:sample_rate=48000:duration=2"),
+        *VIDEO,
+        *AUDIO,
+        *("-metadata", f"title={SEEK_FAILURE_LOOKALIKE}"),
+        str(out),
+    )
+
+
+def make_h264_flv(ffmpeg: str, out: Path) -> None:
+    """4 s of test pattern and tone, H.264 with B-frames and AAC in FLV.
+
+    The audio starts at the file's start, 44 ms, and the video 23 ms after it. ffmpeg cannot
+    seek to the file's start in it.
+    """
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc=size=160x90:rate=30:duration=4"),
+        *lavfi("sine=frequency=440:sample_rate=44100:duration=4"),
+        *("-c:v", "libx264", "-preset", "veryfast", "-g", "60", "-pix_fmt", "yuv420p"),
+        *AUDIO,
+        str(out),
+    )
+
+
+def make_bframes_ts(ffmpeg: str, out: Path) -> None:
+    """12 s, 160x90, 10 fps MPEG-2 with two B-frames between references, in MPEG-TS.
+
+    Keyframes after the first are decoded 0.3 s before they are shown; a seek to the time one
+    is shown lands after it.
+    """
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc=size=160x90:rate=10:duration=12"),
+        *("-c:v", "mpeg2video", "-q:v", "5", "-bf", "2", "-g", "50", "-pix_fmt", "yuv420p"),
+        str(out),
+    )
+
+
 def make_multi_stream(ffmpeg: str, out: Path) -> None:
     """2 s with two video streams, two audio streams and a cover image.
 
@@ -452,6 +497,9 @@ FIXTURES: dict[str, Callable[[str, Path], None]] = {
     "no_duration.h264": make_no_duration,
     "late_start.mkv": make_late_start,
     "showinfo_title.mp4": make_showinfo_title,
+    "seek_title.mp4": make_seek_title,
+    "h264_aac.flv": make_h264_flv,
+    "bframes.ts": make_bframes_ts,
     "multi_stream.mp4": make_multi_stream,
 }
 

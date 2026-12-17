@@ -36,7 +36,8 @@ class VideoInfo:
     reports them swapped. `start_s` is the first timestamp in the file, which is not always 0.
     `fps` is the larger of the stream's nominal and average rates.
     `video_stream` and `audio_stream` are the stream indexes a read decodes; `audio_stream` is
-    None when the file has no audio, and `audio_start_s` is where the audio stream starts.
+    None when the file has no audio. `video_start_s` and `audio_start_s` are where those streams
+    start; each is `start_s` when ffprobe states none.
     `duration_s` is None when neither the container nor the video stream states one.
     """
 
@@ -50,6 +51,7 @@ class VideoInfo:
     container: str = ""
     video_stream: int = 0
     audio_stream: int | None = None
+    video_start_s: float = 0.0
     audio_start_s: float = 0.0
 
     @property
@@ -110,6 +112,7 @@ def probe(path: Path, ffprobe: str) -> VideoInfo:
         container=container,
         video_stream=int(video["index"]),
         audio_stream=None if audio is None else int(audio["index"]),
+        video_start_s=float(video.get("start_time") or start_s),
         audio_start_s=start_s if audio is None else float(audio.get("start_time") or start_s),
     )
 

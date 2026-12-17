@@ -1,6 +1,5 @@
 """ffmpeg and ffprobe child processes with a deadline, an output ceiling and one cleanup path."""
 
-import contextlib
 import logging
 import os
 import signal
@@ -11,15 +10,14 @@ import time
 from pathlib import Path
 
 if sys.platform == "win32":
-    from .windows_job import Job, ProcessTree, start_in_job
+    from .windows_job import Job, start_in_job
 
 logger = logging.getLogger(__name__)
 
 PIPE_CHUNK_BYTES = 64 * 1024
 STDERR_CEILING_BYTES = 8 * 1024 * 1024
 CLEANUP_WAIT_S = 5.0
-# What ffmpeg writes when its input seek fails. It goes on reading and can exit with code 0.
-SEEK_FAILED_MESSAGE = "could not seek to position"
+IS_MACOS = sys.platform == "darwin"
 
 
 class ProcessTimeoutError(ValueError):
@@ -34,41 +32,28 @@ class ProcessFailedError(ValueError):
         self.stderr = stderr
 
 
-class SeekFailedError(ValueError):
-    """ffmpeg could not seek to the input position it was given, so its output misses the range."""
-
-
-def check_seek(stderr: str) -> None:
-    """Raise SeekFailedError when ffmpeg's `stderr` says an input seek failed."""
-    if SEEK_FAILED_MESSAGE in stderr:
-        lines = [line for line in stderr.splitlines() if SEEK_FAILED_MESSAGE in line]
-        raise SeekFailedError(f"ffmpeg {lines[0].split('] ', 1)[-1]}")
-
-
 class ChildProcess:
     """A child process whose stdout is read up to a byte limit and whose stderr is kept.
 
     The process runs in its own job object on Windows and its own session on other systems, so
-    that the processes it starts, such as the program a launcher runs, are stopped with it.
+    that the processes it starts, such as the program a launcher runs, are stopped with it. On
+    Windows a process that cannot be put in a job is killed before it runs, with ValueError.
     `close` is the one cleanup path, bounded by `CLEANUP_WAIT_S`: it stops the process tree,
-    waits for it, joins the reader threads and closes the pipes. `finish` calls it; calling it
-    again does nothing, so callers also call it in a `finally` block. A reader thread that
-    cannot start stops the process and raises ValueError.
+    waits for it, joins the reader threads and closes the pipes. `finish` waits for the process
+    up to a deadline and calls it; calling it again does nothing, so callers also call it in a
+    `finally` block. A reader thread that cannot start stops the process and raises ValueError.
     """
 
-    def __init__(
-        self, command: list[str], *, limit_bytes: int, timeout_s: float, label: str
-    ) -> None:
+    def __init__(self, command: list[str], *, limit_bytes: int, label: str) -> None:
         self._program = Path(command[0]).stem
         self._limit_bytes = limit_bytes
-        self._timeout_s = timeout_s
         self._label = label
         self._stdout = bytearray()
         self._stderr = bytearray()
         self._is_over_limit = False
         self._is_closed = False
-        self._process, self._tree = _start(command)
-        self._deadline_s = time.monotonic() + timeout_s
+        self._process, self._job = _start(command)
+        self._started_s = time.monotonic()
         self._threads: list[threading.Thread] = []
         try:
             for read in (self._read_stdout, self._read_stderr):
@@ -104,19 +89,20 @@ class ChildProcess:
         except OSError, ValueError:
             return
 
-    def finish(self) -> tuple[bytes, str]:
-        """Wait for the process and return its stdout and stderr.
+    def finish(self, deadline_s: float) -> tuple[bytes, str]:
+        """Wait for the process until `deadline_s`, a `time.monotonic` time; return its output.
 
-        Raises ProcessTimeoutError past the deadline, ProcessFailedError on a non-zero exit code,
-        and ValueError when the output passes its limit.
+        Returns stdout and stderr. Raises ProcessTimeoutError past the deadline,
+        ProcessFailedError on a non-zero exit code, and ValueError when the output passes its
+        limit.
         """
         try:
             for thread in self._threads:
-                thread.join(max(0.0, self._deadline_s - time.monotonic()))
+                thread.join(max(0.0, deadline_s - time.monotonic()))
             if any(thread.is_alive() for thread in self._threads):
                 raise self._timeout_error()
             try:
-                self._process.wait(max(0.0, self._deadline_s - time.monotonic()))
+                self._process.wait(max(0.0, deadline_s - time.monotonic()))
             except subprocess.TimeoutExpired as error:
                 raise self._timeout_error() from error
         finally:
@@ -151,8 +137,8 @@ class ChildProcess:
         for thread in self._threads:
             thread.join(max(0.0, deadline_s - time.monotonic()))
         is_reading = any(thread.is_alive() for thread in self._threads)
-        if self._tree is not None:
-            self._tree.close()
+        if self._job is not None:
+            self._job.close()
         if is_reading:
             logger.warning("%s on %s left its output pipes open", self._program, self._label)
             return
@@ -165,32 +151,34 @@ class ChildProcess:
         When a job cannot be terminated, its handle is closed, which kills what is in it.
         """
         try:
-            _kill_tree(self._process, self._tree)
+            _kill_tree(self._process, self._job)
         except OSError as error:
             logger.warning("stopping %s on %s failed: %s", self._program, self._label, error)
-            if self._tree is not None:
-                self._tree.close()
+            if self._job is not None:
+                self._job.close()
         try:
             self._process.kill()
         except OSError as error:
             logger.warning("killing %s on %s failed: %s", self._program, self._label, error)
 
     def _timeout_error(self) -> ProcessTimeoutError:
+        elapsed_s = time.monotonic() - self._started_s
         return ProcessTimeoutError(
-            f"{self._program} took longer than {self._timeout_s:g} s on {self._label}"
+            f"{self._program} took longer than {elapsed_s:.3g} s on {self._label}"
         )
 
 
 def run(command: list[str], *, limit_bytes: int, timeout_s: float, label: str) -> tuple[bytes, str]:
     """Run `command` to completion; return its stdout and stderr, or raise ValueError."""
-    return ChildProcess(command, limit_bytes=limit_bytes, timeout_s=timeout_s, label=label).finish()
+    job = ChildProcess(command, limit_bytes=limit_bytes, label=label)
+    return job.finish(time.monotonic() + timeout_s)
 
 
-def _start(command: list[str]) -> tuple[subprocess.Popen[bytes], Job | ProcessTree | None]:
+def _start(command: list[str]) -> tuple[subprocess.Popen[bytes], Job | None]:
     """Start `command` with piped output, in a job object on Windows and a new session elsewhere.
 
-    Returns the process and what stops the processes it starts: a job, or a `ProcessTree` when
-    no job could be set up, on Windows; None elsewhere, where its process group is used.
+    Returns the process and its job on Windows; elsewhere the job is None and the process group
+    stands in for it.
     """
     options = {
         "stdin": subprocess.DEVNULL,
@@ -203,13 +191,21 @@ def _start(command: list[str]) -> tuple[subprocess.Popen[bytes], Job | ProcessTr
     return subprocess.Popen(command, start_new_session=True, **options), None
 
 
-def _kill_tree(process: subprocess.Popen[bytes], tree: Job | ProcessTree | None) -> None:
-    """Kill every process in `tree`, or in the process group of `process` when it is None."""
-    if tree is not None:
-        tree.terminate()
-    elif sys.platform != "win32":
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
+def _kill_tree(process: subprocess.Popen[bytes], job: Job | None) -> None:
+    """Kill every process in `job`, or in the process group of `process` when it is None."""
+    if job is not None:
+        job.terminate()
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        # macOS refuses to signal a group that holds no running process this one may signal, such
+        # as a group whose processes have all exited and not been waited for. Once `process` has
+        # exited, the refusal leaves nothing in its group that could be stopped.
+        if not (IS_MACOS and process.poll() is not None):
+            raise
 
 
 def environment() -> dict[str, str]:
