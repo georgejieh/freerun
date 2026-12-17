@@ -26,7 +26,7 @@ Hermes process                                 freerund (one per signed-in user)
 
 - **The plugin** is a native Hermes plugin: `plugin.yaml` and `register(ctx)`. It registers the tools, hooks and the `/freerun` command, decides how media reaches the current model, keeps the conversation inside the provider's media limits, and reads video files through ffmpeg. It uses the Python standard library only, so installing it adds nothing to Hermes's environment.
 - **freerund** is a Rust program. Everything that runs per frame or per audio sample lives here. It runs as its own process, so a capture fault stays out of the Hermes process. One instance serves all of the user's Hermes processes, so two sessions share one capture.
-- **The pipe** is a Windows named pipe or a Unix domain socket that only the user can open. Each message is a length-prefixed JSON header followed by zero or more binary blobs, so frames and audio travel without base64 or copies through JSON.
+- **The pipe** is a Windows named pipe or a Unix domain socket that only the user can open. Each message is a length-prefixed JSON header followed by zero or more binary blobs, so frames and audio never pass through a JSON parser. The daemon base64-encodes each JPEG and WAV once, so the plugin joins strings and encodes nothing.
 
 ## Capture
 
@@ -45,7 +45,6 @@ Every frame is scaled and JPEG-encoded once, as it is captured, into the hot tie
 | Route | When | How |
 | --- | --- | --- |
 | `codex` | The user signs in to Hermes with ChatGPT | Frames and the clip go back in the tool result; Hermes sends images and audio inside tool output to the Codex backend |
-| `openai_api` | An OpenAI API key with a model that accepts video input | Recordings are handed to Hermes's own `video_read` support |
 | `frames_only` | Another model that accepts images in tool results | Frames only, and the tool result says the audio was left out |
 
 ## Privacy

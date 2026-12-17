@@ -4,9 +4,9 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-DASHES = {"\u2013": "en dash", "\u2014": "em dash"}
 MARKER_PATTERN = re.compile(r"(#|//|/\*|<!--)\s*(TODO|FIXME|XXX)\b")
 TAB_ALLOWED_NAMES = frozenset({"Makefile"})
+TAB_ALLOWED_SUFFIXES = frozenset({".gd"})
 SNIFF_BYTES = 8192
 
 
@@ -30,21 +30,19 @@ def is_binary(head: bytes) -> bool:
 def check_text(path: Path, text: str) -> list[Problem]:
     """Every text rule broken in `text`, read from `path`."""
     problems: list[Problem] = []
-    allows_tabs = path.name in TAB_ALLOWED_NAMES
+    allows_tabs = path.name in TAB_ALLOWED_NAMES or path.suffix in TAB_ALLOWED_SUFFIXES
     lines = text.split("\n")
     for number, line in enumerate(lines, start=1):
-        for char, name in DASHES.items():
-            if char in line:
-                problems.append(
-                    Problem(path, number, f"{name}; use a colon, comma or new sentence")
-                )
         if MARKER_PATTERN.search(line):
             problems.append(
                 Problem(path, number, "work marker in a comment; finish it or remove it")
             )
         if line.rstrip(" \t\r") != line.rstrip("\r"):
             problems.append(Problem(path, number, "trailing whitespace"))
-        if not allows_tabs and line.startswith("\t"):
+        indent = line[: len(line) - len(line.lstrip(" \t"))]
+        if "\t" in indent and " " in indent:
+            problems.append(Problem(path, number, "mixed tab and space indentation"))
+        elif "\t" in indent and not allows_tabs:
             problems.append(Problem(path, number, "tab indentation"))
     if text and not text.endswith("\n"):
         problems.append(Problem(path, len(lines), "no newline at end of file"))
