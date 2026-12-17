@@ -26,5 +26,5 @@ jobs:
             build
             ci
             chore
-          subjectPattern: ^[a-z].*[^.]$
-          subjectPatternError: The subject after the colon starts in lower case and has no full stop.
+          subjectPattern: ^[a-z].{0,58}[^.]$
+          subjectPatternError: The subject after the colon starts in lower case, has no full stop and is at most 60 characters.

@@ -4,7 +4,7 @@ Every name that crosses a file means one thing, in Python, Rust, the wire protoc
 
 | Name | Meaning |
 | --- | --- |
-| `freerund` | The native daemon that captures, buffers, reads and draws. One per user session; plugins attach to it over a local pipe |
+| `freerund` | The native daemon that captures, buffers, reads and draws. One per signed-in user; plugins attach to it over a local pipe |
 | plugin | The Python package Hermes loads (`plugin.yaml` and `register(ctx)`) |
 | source | What a read is taken from: `live` (the replay buffer) or a video file path |
 | target | What a recording captures: a monitor, a window or an application |

@@ -11,7 +11,7 @@ Make the tool pass; do not review for these by eye.
 - `python scripts/check.py` runs every check below and exits non-zero on the first failure. CI runs the same script.
 - Python: `ruff format --check` and `ruff check` with the rule set in `pyproject.toml` (PEP 8 at 100 columns, Google docstrings, type annotations on every signature, import order, the security and complexity rules).
 - Rust: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`.
-- Text: no tab indentation outside Makefiles, no trailing whitespace, no em or en dashes, and no `TODO`, `FIXME` or `XXX` in tracked files.
+- Text: no tab indentation outside Makefiles, no trailing whitespace, no em or en dashes, and no `TODO`, `FIXME` or `XXX` work markers in comments.
 
 ## Priorities
 
@@ -77,7 +77,7 @@ Make the tool pass; do not review for these by eye.
 - No `unwrap` or `expect` outside tests and `main`'s startup. Errors are `thiserror` enums at module edges.
 - `unsafe` only in the platform modules, each block with its `// SAFETY:` comment.
 - No global mutable state. Threads own their data and talk over channels.
-- Dependencies are permissively licensed (MIT, Apache-2.0, BSD, Zlib, ISC). `cargo deny check` enforces it in CI.
+- Dependencies are permissively licensed (MIT, Apache-2.0, BSD, Zlib, ISC), checked by `cargo deny`.
 
 ## Tests
 
