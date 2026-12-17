@@ -22,7 +22,7 @@ def require_tool(name: str) -> str:
     """Path of an ffmpeg tool; skips the test without it, and fails it in CI."""
     path = find_tool(name)
     if path is None:
-        message = f"{name} not found on PATH or in Hermes's tool folders"
+        message = f"{name} not found on PATH"
         if os.environ.get("CI"):
             pytest.fail(message)
         pytest.skip(message)
@@ -43,3 +43,30 @@ def ffprobe() -> str:
 def media(ffmpeg: str) -> dict[str, Path]:
     """Every media fixture by file name, built on first use."""
     return make_all(FIXTURE_DIR, ffmpeg)
+
+
+class FakeContext:
+    """Records what a plugin registers, and serves settings from a dictionary."""
+
+    def __init__(self, config: dict[str, object] | None = None) -> None:
+        self.config = config or {}
+        self.tools: dict[str, dict[str, object]] = {}
+        self.hooks: dict[str, object] = {}
+        self.skills: dict[str, Path] = {}
+
+    def get_config(self, key: str, default: object = None) -> object:
+        return self.config.get(key, default)
+
+    def register_tool(self, **entry: object) -> None:
+        self.tools[str(entry["name"])] = entry
+
+    def register_hook(self, name: str, callback: object) -> None:
+        self.hooks[name] = callback
+
+    def register_skill(self, name: str, path: Path) -> None:
+        self.skills[name] = path
+
+
+@pytest.fixture
+def fake_ctx() -> FakeContext:
+    return FakeContext()

@@ -28,13 +28,8 @@ class VideoInfo:
 
 
 def find_tool(name: str) -> str | None:
-    """Path of `name` (`ffmpeg` or `ffprobe`), searching where Hermes searches when it runs."""
-    try:
-        from hermes_platform.resolver import locate_command  # noqa: PLC0415
-    except ImportError:
-        return shutil.which(name)
-    command = locate_command(name).command
-    return command[0] if command else None
+    """Path of `name` (`ffmpeg` or `ffprobe`) on PATH, which includes the tools Hermes manages."""
+    return shutil.which(name)
 
 
 def probe(path: Path, ffprobe: str) -> VideoInfo:
