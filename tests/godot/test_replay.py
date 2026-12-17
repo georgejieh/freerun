@@ -88,7 +88,7 @@ def test_inputs_arrive_at_the_frame_of_their_time(project: Path, tmp_path: Path)
     assert result.returncode == 0, result.stderr
     received = recorded["received"]
     assert [entry["kind"] for entry in received] == ["action", "action", "key", "mouse_button"]
-    assert [entry["frame"] for entry in received] == [59, 65, 119, 149]
+    assert [entry["frame"] for entry in received] == [60, 66, 120, 150]
     assert received[2]["key"] == "Space"
     assert received[3]["position"] == [640, 360]
     assert received[1]["pressed"] is False
@@ -119,27 +119,70 @@ def test_without_a_script_nothing_is_injected_and_the_run_does_not_quit(
     assert recorded["frames"] == 180
 
 
+def _with_inputs(*inputs: dict) -> dict:
+    return {"quit_after_s": 1.0, "inputs": list(inputs)}
+
+
+PRESS = {"t_s": 0.5, "pressed": True}
+
+
 @pytest.mark.parametrize(
-    "script",
+    ("script", "message"),
     [
-        "not json",
-        "[1, 2]",
-        {"inputs": [{"action": "ui_accept", "pressed": True}]},
-        {"inputs": [{"t_s": 1.0, "pressed": True}]},
-        {"inputs": [{"t_s": 1.0, "key": "NOT_A_KEY", "pressed": True}]},
-        {
-            "inputs": [
+        ("not json", "not a JSON object"),
+        ("[1, 2]", "not a JSON object"),
+        ({"inputs": []}, "quit_after_s"),
+        ({"quit_after_s": "soon", "inputs": []}, "quit_after_s"),
+        ({"quit_after_s": 0, "inputs": []}, "quit_after_s"),
+        ({"quit_after_s": -1.0, "inputs": []}, "quit_after_s"),
+        (_with_inputs({"action": "ui_accept", "pressed": True}), "no numeric t_s"),
+        (_with_inputs(PRESS), "needs one of"),
+        (_with_inputs({**PRESS, "key": "NOT_A_KEY"}), "unknown key"),
+        (
+            _with_inputs(
                 {"t_s": 2.0, "action": "ui_accept", "pressed": True},
                 {"t_s": 1.0, "action": "ui_accept", "pressed": False},
-            ]
-        },
+            ),
+            "before the previous",
+        ),
+        (_with_inputs({**PRESS, "action": "ui_accept", "key": "SPACE"}), "only one of"),
+        (
+            _with_inputs({**PRESS, "action": "ui_accept", "mouse_button": 1, "position": [0, 0]}),
+            "only one of",
+        ),
+        (_with_inputs({**PRESS, "action": ""}), "non-empty string"),
+        (_with_inputs({**PRESS, "action": 5}), "non-empty string"),
+        (_with_inputs({**PRESS, "mouse_button": 0, "position": [0, 0]}), "positive integer"),
+        (_with_inputs({**PRESS, "mouse_button": 1.5, "position": [0, 0]}), "positive integer"),
+        (_with_inputs({**PRESS, "mouse_button": "left", "position": [0, 0]}), "positive integer"),
     ],
-    ids=["bad-json", "not-object", "no-time", "no-kind", "unknown-key", "unsorted"],
+    ids=[
+        "bad-json",
+        "not-object",
+        "no-quit-time",
+        "quit-time-not-number",
+        "quit-time-zero",
+        "quit-time-negative",
+        "no-time",
+        "no-kind",
+        "unknown-key",
+        "unsorted",
+        "action-and-key",
+        "action-and-mouse",
+        "empty-action",
+        "numeric-action",
+        "mouse-button-zero",
+        "mouse-button-fraction",
+        "mouse-button-string",
+    ],
 )
-def test_invalid_script_exits_with_code_1(project: Path, tmp_path: Path, script: object):
+def test_invalid_script_exits_with_code_1(
+    project: Path, tmp_path: Path, script: object, message: str
+):
     _, result = _replay(project, tmp_path, script)
     assert result.returncode == 1
     assert "freerun:" in result.stderr
+    assert message in result.stderr
 
 
 def test_missing_script_file_exits_with_code_1(project: Path, tmp_path: Path):
