@@ -1,12 +1,10 @@
 # Code standard
 
-The rules every file in freerun follows. [DEVELOPMENT.md](DEVELOPMENT.md) has the commands, [ARCHITECTURE.md](ARCHITECTURE.md) the design and [GLOSSARY.md](GLOSSARY.md) the meaning of every name that crosses a file.
+The rules the code in freerun follows. [DEVELOPMENT.md](DEVELOPMENT.md) has the commands, [ARCHITECTURE.md](ARCHITECTURE.md) the design and [GLOSSARY.md](GLOSSARY.md) the meaning of each name used in more than one file.
 
-The tools enforce the first section. A reviewer checks the rest.
+The checks in the first section run locally and in CI. They catch mistakes a reviewer can miss; they do not replace reading the code. A reviewer checks every section.
 
-## What the tools hold
-
-Make the tool pass; do not review for these by eye.
+## Automated checks
 
 - `python scripts/check.py` runs every check below and exits non-zero on the first failure. CI runs the same script.
 - Python: `ruff format --check` and `ruff check` with the rule set in `pyproject.toml` (PEP 8 at 100 columns, Google docstrings, type annotations on every signature, import order, the security and complexity rules).
@@ -15,9 +13,9 @@ Make the tool pass; do not review for these by eye.
 
 ## Priorities
 
-1. **Speed on the paths a user waits for.** freerun is an interface between a person, the screen and an agent; every millisecond between "look at this" and the model seeing it is felt. Those paths are: a read from the replay buffer, the capture loop, change detection, the overlay, and the round trip between the plugin and the daemon. They have budgets in [perf.md](perf.md), measured, not guessed.
-2. **Maintainability everywhere else.** Code that runs once per tool call or per session is written to be read. Do not make it harder to read to save time nobody waits for.
-3. **Security and correctness are not traded for either.** Hermes owns credentials, approvals and the sandbox; freerun never reads a credential, never widens what the user approved, and keeps every recording local until the model reads it.
+1. **Speed on the paths a user waits for.** freerun sits between a person, the screen and an agent, so delay on these paths delays the agent's view of the screen. The paths are a read from the replay buffer, the capture loop, change detection, the overlay, and the round trip between the plugin and the daemon. Each has a budget in [perf.md](perf.md) and a benchmark that measures it.
+2. **Maintainability everywhere else.** Code that runs once per tool call or per session is written to be read. It is not made harder to read to save time that no user waits for.
+3. **Security and correctness, traded for neither.** Hermes owns credentials, approvals and the sandbox. freerun never reads a credential, never widens what the user approved, and keeps each recording on the machine until the model reads it.
 
 ## Where code goes
 
@@ -34,7 +32,7 @@ Make the tool pass; do not review for these by eye.
 - On a hot path nothing is allocated that can be reused, nothing is copied that can be borrowed, and nothing is built that is not read.
 - Work happens once. A frame is scaled and encoded when it is captured, not again on every read of it; a read that asks for the size it was stored at copies bytes and decodes nothing.
 - Nothing polls. Waiting is on an event, a pipe or a condition with a deadline.
-- Do not make a path that runs once a session harder to read to make it faster.
+- A path that runs once per session is not made harder to read to make it faster.
 
 ## Names
 
@@ -55,15 +53,15 @@ Make the tool pass; do not review for these by eye.
 
 ## Comments
 
-- Every module, class and public function has a docstring (Python) or doc comment (Rust). A docstring says what the thing does or holds, with units, in one line when one line is enough. Multi-line only for behaviour a reader could not guess: an ordering rule, a side effect, a limit.
+- Every module, class and public function has a docstring (Python) or doc comment (Rust). A docstring says what the thing does or holds, with units, in one line when one line is enough. It runs to more lines only for behaviour a reader could not guess, such as an ordering rule, a side effect or a limit.
 - A docstring is self-contained. It does not cite an issue, a pull request, a discussion or the history of the code. If a reason matters, state the reason.
 - Inline comments are rare. They explain a number whose origin is not obvious (`# 48 kHz x 2 channels x 2 bytes`), an operating-system quirk, or code that looks wrong but is right. They do not restate the line below or narrate a change.
 - Rust `unsafe` blocks carry a `// SAFETY:` comment saying why the invariant holds.
-- Plain technical English in the present tense.
+- Docstrings, comments and documents use plain technical English in the present tense, in full sentences. A word that adds no information, such as an adjective or adverb a sentence works without, is left out.
 
 ## Python
 
-- Python 3.14, the version Hermes runs. Google style.
+- Code targets Python 3.14, the version Hermes runs, and follows the Google style guide.
 - `from __future__ import annotations` is not needed on 3.14; do not add it.
 - Every signature is annotated on the `def` line. No type comments.
 - `logging.getLogger(__name__)` for diagnostics; never `print` outside scripts.
@@ -84,7 +82,7 @@ Make the tool pass; do not review for these by eye.
 - Python tests mirror the source: `tests/test_read.py` tests `read.py`. Rust unit tests sit beside the code; integration tests live in the crate's `tests/` folder.
 - A test proves one behaviour and its name says which: `test_read_rejects_fps_above_capture_rate`.
 - No fixed sleeps. A test that waits names what it waits for and fails with what never came.
-- Media fixtures are generated from ffmpeg's test sources, deterministic and small, and are not committed.
+- Media fixtures are generated from ffmpeg's test sources with fixed settings. They are small and are not committed.
 - Tests never touch the user's Hermes home: they run against a temporary one.
 - Randomness takes a seed.
 

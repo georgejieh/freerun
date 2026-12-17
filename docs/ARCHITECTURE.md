@@ -8,7 +8,7 @@ freerun gives a Hermes Agent the ability to watch and listen. It records the scr
 
 ## Why a replay buffer
 
-The models freerun targets through Hermes take media as clips in a request: a batch of images and an audio clip. Live streaming interfaces exist for some models, but not for these. freerun therefore records continuously and lets the model decide what to look at: a read asks for a time range, a frame rate, a size, a crop and whether to include audio, modelled on the `video_read` tool OpenAI defines for its own models. The model gets the moment it asked about, at the detail it asked for, and an idle screen makes no model calls.
+The models freerun targets through Hermes take media as clips in a request: a batch of images and an audio clip. Live streaming interfaces exist for some models, but not for these. freerun records all the time and lets the model choose what to look at: a read asks for a time range, a frame rate, a size, a crop and whether to include audio, modelled on the `video_read` tool OpenAI defines for its own models. The model gets the moment it asked about, at the detail it asked for, and an idle screen makes no model calls.
 
 ## Parts
 
@@ -25,7 +25,7 @@ Hermes process                                 freerund (one per signed-in user)
 ```
 
 - **The plugin** is a native Hermes plugin: `plugin.yaml` and `register(ctx)`. It registers the tools, hooks and the `/freerun` command, decides how media reaches the current model, keeps the conversation inside the provider's media limits, and reads video files through ffmpeg. It uses the Python standard library only, so installing it adds nothing to Hermes's environment.
-- **freerund** is a Rust program. Everything that runs per frame or per audio sample lives here. It runs as its own process, so a capture fault stays out of the Hermes process, and one instance serves every Hermes process of the user, so two sessions never fight over the screen.
+- **freerund** is a Rust program. Everything that runs per frame or per audio sample lives here. It runs as its own process, so a capture fault stays out of the Hermes process. One instance serves all of the user's Hermes processes, so two sessions share one capture.
 - **The pipe** is a Windows named pipe or a Unix domain socket that only the user can open. Each message is a length-prefixed JSON header followed by zero or more binary blobs, so frames and audio travel without base64 or copies through JSON.
 
 ## Capture

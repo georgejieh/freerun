@@ -13,7 +13,7 @@ python -m venv .venv
 
 With `uv` instead: `uv venv --python 3.14` and `uv pip install -r requirements-dev.txt`.
 
-## Everyday commands
+## Commands
 
 Run them from the repository root.
 

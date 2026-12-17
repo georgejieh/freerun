@@ -66,7 +66,7 @@ def steps(*, should_fix: bool) -> list[Step]:
 
 
 def check_text_rules() -> bool:
-    """Report text-rule problems in tracked files; whether there were none."""
+    """Print text-rule problems in tracked files and return whether there were none."""
     is_clean = True
     for path in tracked_files():
         for problem in check_file(ROOT / path):
