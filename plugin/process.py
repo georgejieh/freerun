@@ -1,19 +1,23 @@
 """ffmpeg and ffprobe child processes with a deadline, an output ceiling and one cleanup path."""
 
+import contextlib
 import logging
 import os
+import signal
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 
+if sys.platform == "win32":
+    from .windows_job import Job, start_in_job
+
 logger = logging.getLogger(__name__)
 
 PIPE_CHUNK_BYTES = 64 * 1024
 STDERR_CEILING_BYTES = 8 * 1024 * 1024
 CLEANUP_WAIT_S = 5.0
-TASKKILL = str(Path(os.environ.get("SYSTEMROOT", r"C:\Windows"), "System32", "taskkill.exe"))
 
 
 class ProcessTimeoutError(ValueError):
@@ -23,8 +27,10 @@ class ProcessTimeoutError(ValueError):
 class ChildProcess:
     """A child process whose stdout is read up to a byte limit and whose stderr is kept.
 
-    `close` is the one cleanup path: it kills the process if it still runs, waits for it for a
-    bounded time, joins the reader threads and closes the pipes. `finish` calls it; calling it
+    The process runs in its own job object on Windows and its own session on other systems, so
+    that the processes it starts, such as the program a launcher runs, are stopped with it.
+    `close` is the one cleanup path, bounded by `CLEANUP_WAIT_S`: it stops the process tree,
+    waits for it, joins the reader threads and closes the pipes. `finish` calls it; calling it
     again does nothing, so callers also call it in a `finally` block.
     """
 
@@ -39,13 +45,7 @@ class ChildProcess:
         self._stderr = bytearray()
         self._is_over_limit = False
         self._is_closed = False
-        self._process = subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=environment(),
-        )
+        self._process, self._job = _start(command)
         self._deadline_s = time.monotonic() + timeout_s
         self._threads = [
             threading.Thread(target=self._read_stdout, daemon=True),
@@ -102,38 +102,42 @@ class ChildProcess:
         return bytes(self._stdout), text
 
     def close(self) -> None:
-        """Stop the process if it runs, wait for it, join the readers and close the pipes."""
+        """Stop the process tree, wait for it, join the readers and close the pipes.
+
+        A reader still blocked after `CLEANUP_WAIT_S` is left to finish on its own, with its pipe
+        open, because closing a pipe waits for the thread that reads it.
+        """
         if self._is_closed:
             return
         self._is_closed = True
-        if self._process.poll() is None:
+        deadline_s = time.monotonic() + CLEANUP_WAIT_S
+        if self._process.poll() is None or any(thread.is_alive() for thread in self._threads):
             self._kill()
         try:
-            self._process.wait(CLEANUP_WAIT_S)
+            self._process.wait(max(0.0, deadline_s - time.monotonic()))
         except subprocess.TimeoutExpired:
             logger.warning("%s on %s did not exit after kill", self._program, self._label)
         for thread in self._threads:
-            thread.join(CLEANUP_WAIT_S)
+            thread.join(max(0.0, deadline_s - time.monotonic()))
+        is_reading = any(thread.is_alive() for thread in self._threads)
+        if self._job is not None:
+            self._job.close()
+        if is_reading:
+            logger.warning("%s on %s left its output pipes open", self._program, self._label)
+            return
         self._process.stdout.close()
         self._process.stderr.close()
 
     def _kill(self) -> None:
-        """Kill the process and, on Windows, its children.
-
-        A launcher such as a package manager's shim starts the real program as a child that holds
-        the pipes, so killing only the launcher would leave the pipes open.
-        """
-        if sys.platform == "win32":
-            subprocess.run(
-                [TASKKILL, "/T", "/F", "/PID", str(self._process.pid)],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=CLEANUP_WAIT_S,
-                env=environment(),
-                check=False,
-            )
-        if self._process.poll() is None:
+        """Kill the process and every process it started; log a failure and never raise."""
+        try:
+            _kill_tree(self._process, self._job)
+        except OSError as error:
+            logger.warning("stopping %s on %s failed: %s", self._program, self._label, error)
+        try:
             self._process.kill()
+        except OSError as error:
+            logger.warning("killing %s on %s failed: %s", self._program, self._label, error)
 
     def _timeout_error(self) -> ProcessTimeoutError:
         return ProcessTimeoutError(
@@ -144,6 +148,28 @@ class ChildProcess:
 def run(command: list[str], *, limit_bytes: int, timeout_s: float, label: str) -> tuple[bytes, str]:
     """Run `command` to completion; return its stdout and stderr, or raise ValueError."""
     return ChildProcess(command, limit_bytes=limit_bytes, timeout_s=timeout_s, label=label).finish()
+
+
+def _start(command: list[str]) -> tuple[subprocess.Popen[bytes], Job | None]:
+    """Start `command` with piped output, in a job object on Windows and a new session elsewhere."""
+    options = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "env": environment(),
+    }
+    if sys.platform == "win32":
+        return start_in_job(command, **options)
+    return subprocess.Popen(command, start_new_session=True, **options), None
+
+
+def _kill_tree(process: subprocess.Popen[bytes], job: Job | None) -> None:
+    """Kill every process in the job of `process`, or in its process group."""
+    if job is not None:
+        job.terminate()
+    elif sys.platform != "win32":
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
 
 
 def environment() -> dict[str, str]:
