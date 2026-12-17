@@ -17,7 +17,7 @@ VERSION_TIMEOUT_S = 10.0
 VERSION_CEILING_BYTES = 64 * 1024
 PROBE_ENTRIES = (
     "format=format_name,start_time,duration"
-    ":stream=index,codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,nb_frames,"
+    ":stream=index,codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,"
     "start_time,duration"
     ":stream_disposition=attached_pic"
     ":stream_side_data=rotation"
@@ -34,8 +34,7 @@ class VideoInfo:
 
     `width` and `height` are display dimensions: a stream stored with 90 or 270 degree rotation
     reports them swapped. `start_s` is the first timestamp in the file, which is not always 0.
-    `fps` is the larger of the stream's nominal and average rates. `is_constant_rate` holds when
-    the two are equal and the average comes from a frame count in the container's index.
+    `fps` is the larger of the stream's nominal and average rates.
     `video_stream` and `audio_stream` are the stream indexes a read decodes; `audio_stream` is
     None when the file has no audio, and `audio_start_s` is where the audio stream starts.
     `duration_s` is None when neither the container nor the video stream states one.
@@ -49,7 +48,6 @@ class VideoInfo:
     rotation: int
     codec: str = ""
     container: str = ""
-    is_constant_rate: bool = False
     video_stream: int = 0
     audio_stream: int | None = None
     audio_start_s: float = 0.0
@@ -110,7 +108,6 @@ def probe(path: Path, ffprobe: str) -> VideoInfo:
         rotation=rotation,
         codec=str(video.get("codec_name") or ""),
         container=container,
-        is_constant_rate=is_constant_rate(video),
         video_stream=int(video["index"]),
         audio_stream=None if audio is None else int(audio["index"]),
         audio_start_s=start_s if audio is None else float(audio.get("start_time") or start_s),
@@ -160,19 +157,6 @@ def frame_rate(video: dict[str, object]) -> float:
     """The larger of a video stream's nominal and average frames per second; 0 when unknown."""
     rates = [rate for key in ("r_frame_rate", "avg_frame_rate") if (rate := _rate(video, key))]
     return float(max(rates, default=0))
-
-
-def is_constant_rate(video: dict[str, object]) -> bool:
-    """Whether every frame of a stream lasts the same time, as far as the container shows.
-
-    Matroska reports a nominal average rate and no frame count, so a stream without
-    `nb_frames` is not taken as constant.
-    """
-    nominal, average = _rate(video, "r_frame_rate"), _rate(video, "avg_frame_rate")
-    frame_count = str(video.get("nb_frames") or "0")
-    return (
-        nominal is not None and nominal == average and frame_count.isdigit() and frame_count != "0"
-    )
 
 
 def _rate(video: dict[str, object], key: str) -> Fraction | None:

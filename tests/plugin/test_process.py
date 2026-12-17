@@ -4,21 +4,34 @@ import ctypes
 import logging
 import os
 import signal
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 from freerun.plugin import process
 
+if sys.platform == "win32":
+    from freerun.plugin import windows_job
+
 # The longest a run may take past its deadline: the kill, the reap and the reader joins.
 CLEANUP_BOUND_S = 4.0
+# A cleanup that does not wait out `CLEANUP_WAIT_S` for readers ends well within this.
+PROMPT_CLEANUP_S = 2.0
+# A virtual environment's python.exe on Windows runs the base interpreter as its child; the base
+# interpreter runs as one process.
+BASE_PYTHON = getattr(sys, "_base_executable", sys.executable)
 CHILD_SLEEP_S = 20
 SYNCHRONIZE = 0x00100000
 WAIT_OBJECT_0 = 0
 IS_HANDLE_INHERITED = False
 
 windows_only = pytest.mark.skipif(sys.platform != "win32", reason="launchers are a Windows case")
+job_objects_only = pytest.mark.skipif(
+    sys.platform != "win32", reason="job objects are a Windows feature"
+)
 
 
 def launcher(tmp_path: Path, ffmpeg: str) -> str:
@@ -43,6 +56,43 @@ def exiting_launcher(tmp_path: Path) -> tuple[list[str], Path]:
         f"subprocess.Popen([sys.executable, '-c', {child!r}], stdout=sys.stdout, stderr=sys.stderr)"
     )
     return [sys.executable, "-c", script], pid_file
+
+
+def detached_launcher(tmp_path: Path) -> tuple[list[str], Path]:
+    """A command that starts a sleeping child with its output sent nowhere, then exits.
+
+    The launcher exits once the child has written its process id to the returned file.
+    """
+    pid_file = tmp_path / "child.pid"
+    child = (
+        f"import os, time; open({str(pid_file)!r} + '.tmp', 'w').write(str(os.getpid())); "
+        f"os.replace({str(pid_file)!r} + '.tmp', {str(pid_file)!r}); time.sleep({CHILD_SLEEP_S})"
+    )
+    script = "\n".join(
+        [
+            "import os, subprocess, sys, time",
+            f"subprocess.Popen([sys.executable, '-c', {child!r}], "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
+            f"deadline = time.monotonic() + {CHILD_SLEEP_S}",
+            f"while not os.path.exists({str(pid_file)!r}) and time.monotonic() < deadline:",
+            "    time.sleep(0.01)",
+        ]
+    )
+    return [sys.executable, "-c", script], pid_file
+
+
+def record_children(monkeypatch: pytest.MonkeyPatch) -> list[tuple[subprocess.Popen, object]]:
+    """Each process `process` starts from now on, with what stops the processes it starts."""
+    started: list[tuple[subprocess.Popen, object]] = []
+    real_start = process._start
+
+    def recording_start(command: list[str]) -> tuple[subprocess.Popen, object]:
+        child = real_start(command)
+        started.append(child)
+        return child
+
+    monkeypatch.setattr(process, "_start", recording_start)
+    return started
 
 
 def has_exited(pid: int, timeout_s: float) -> bool:
@@ -139,3 +189,93 @@ def test_close_returns_while_a_child_keeps_the_pipes_open(
     finally:
         if sys.platform != "win32" and pid_file.exists():
             os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
+
+def test_a_child_left_running_by_a_launcher_that_has_exited_is_stopped(tmp_path: Path) -> None:
+    command, pid_file = detached_launcher(tmp_path)
+    process.run(command, limit_bytes=1000, timeout_s=CHILD_SLEEP_S, label="test source")
+    assert has_exited(int(pid_file.read_text()), timeout_s=CLEANUP_BOUND_S)
+
+
+@pytest.mark.parametrize("failing_start", [1, 2], ids=["first reader", "second reader"])
+def test_a_reader_that_cannot_start_stops_the_process(
+    monkeypatch: pytest.MonkeyPatch, failing_start: int
+) -> None:
+    children = record_children(monkeypatch)
+    real_start = threading.Thread.start
+    start_count = 0
+
+    def start(thread: threading.Thread) -> None:
+        nonlocal start_count
+        start_count += 1
+        if start_count == failing_start:
+            raise RuntimeError("can't start new thread")
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    command = [sys.executable, "-c", f"import time; time.sleep({CHILD_SLEEP_S})"]
+    with pytest.raises(ValueError, match="can't start new thread"):
+        process.run(command, limit_bytes=1000, timeout_s=CHILD_SLEEP_S, label="test source")
+    ((child, tree),) = children
+    assert child.returncode is not None
+    assert child.stdout.closed
+    assert child.stderr.closed
+    if sys.platform == "win32":
+        with pytest.raises(OSError, match="the job is closed"):
+            tree.assign(0)
+
+
+@job_objects_only
+def test_the_job_is_closed_when_the_run_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    children = record_children(monkeypatch)
+    process.run([sys.executable, "-c", "pass"], limit_bytes=1000, timeout_s=20.0, label="test")
+    ((_, job),) = children
+    with pytest.raises(OSError, match="the job is closed"):
+        job.assign(0)
+
+
+@job_objects_only
+def test_a_job_that_cannot_be_terminated_is_closed_at_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(windows_job, "_terminate_job", lambda *_: False)
+    children = record_children(monkeypatch)
+    command, pid_file = exiting_launcher(tmp_path)
+    timeout_s = 3.0
+    started = time.monotonic()
+    with caplog.at_level(logging.WARNING), pytest.raises(process.ProcessTimeoutError):
+        process.run(command, limit_bytes=1000, timeout_s=timeout_s, label="test source")
+    assert time.monotonic() - started < timeout_s + PROMPT_CLEANUP_S
+    assert any("stopping" in record.getMessage() for record in caplog.records)
+    assert has_exited(int(pid_file.read_text()), timeout_s=CLEANUP_BOUND_S)
+    ((child, _),) = children
+    assert child.stdout.closed
+    assert child.stderr.closed
+
+
+@job_objects_only
+@pytest.mark.parametrize(
+    "make_launcher", [exiting_launcher, detached_launcher], ids=["holding the pipes", "detached"]
+)
+def test_without_a_job_the_child_of_a_launcher_that_has_exited_is_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    make_launcher: object,
+) -> None:
+    def failing_assign(*_: object) -> None:
+        raise OSError("assignment refused")
+
+    monkeypatch.setattr(windows_job.Job, "assign", failing_assign)
+    command, pid_file = make_launcher(tmp_path)
+    command[0] = BASE_PYTHON
+    timeout_s = 3.0
+    started = time.monotonic()
+    with caplog.at_level(logging.WARNING):
+        try:
+            process.run(command, limit_bytes=1000, timeout_s=timeout_s, label="test source")
+        except process.ProcessTimeoutError:
+            assert make_launcher is exiting_launcher
+    assert time.monotonic() - started < timeout_s + PROMPT_CLEANUP_S
+    assert any("outside a job object" in record.getMessage() for record in caplog.records)
+    assert has_exited(int(pid_file.read_text()), timeout_s=CLEANUP_BOUND_S)

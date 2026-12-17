@@ -11,7 +11,7 @@ from .read_request import parse_read_args
 from .results import to_envelope
 from .route import RouteTable
 from .settings import Settings
-from .video_file import read_video_file
+from .video_file import file_span, read_video_file
 
 logger = logging.getLogger(__name__)
 
@@ -62,12 +62,10 @@ class FileTools:
             path = video_path(args)
             ffprobe = required_tool("ffprobe")
             info = probe(path, ffprobe)
-            if info.end_s is None:
-                raise ValueError(f"{path} has no known duration, so no range of it can be read")
             request, notes = parse_read_args(
                 args,
                 self._settings,
-                recording_span_s=(info.start_s, info.end_s),
+                recording_span_s=file_span(path, info),
                 capture_fps=info.fps,
                 frame_size=(info.width, info.height),
             )

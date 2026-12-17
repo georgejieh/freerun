@@ -4,7 +4,7 @@ How to set up, check and contribute to freerun. The rules for the code are in [C
 
 ## Setup
 
-You need Python 3.14 (the version Hermes Agent runs), Git, and ffmpeg on your path or bundled with Hermes. Work on the native daemon also needs Rust through `rustup`. Reads of MJPEG and other intra-only video are faster with ffmpeg 7.0 or later, which can drop unpicked frames before decoding them; older versions decode every frame. One test fixture is H.264, so the ffmpeg build needs libx264.
+You need Python 3.14 (the version Hermes Agent runs), Git, and ffmpeg 5.1 or later on your path or bundled with Hermes. Work on the native daemon also needs Rust through `rustup`. Reads of MJPEG and other intra-only video are faster with ffmpeg 7.0 or later, which can drop unpicked frames before decoding them; older versions decode every frame. The H.264 test fixtures, which `scripts/make_fixtures.py` names, need an ffmpeg build with libx264.
 
 ```bash
 python -m venv .venv
@@ -60,7 +60,7 @@ The Godot addon in `godot/addons/freerun` plays a replay script, so a game recor
    godot --path <game> --write-movie run.avi --fixed-fps 60 -- --freerun-script inputs.json
    ```
 
-Each input has `t_s`, `pressed` and one of `action` (a non-empty input action name), `key` (a key name such as `SPACE`) or `mouse_button` (a positive integer button index, with `position` as `[x, y]`), and never more than one of the three. The addon injects an input on the frame whose recording time is `t_s`: with `--fixed-fps 60`, the frame with index k is at k / 60 s, and the input is injected during that frame. The inputs must be sorted by `t_s`. `seed` seeds the random number generator at start. `quit_after_s` is required and must be a number above 0; the game quits after that many seconds of frames. A file that is missing, is not valid JSON or has an invalid script or input prints an error and exits with code 1. Without `--freerun-script` the addon does nothing.
+Each input has `t_s`, `pressed` and one of `action` (a non-empty input action name), `key` (a key name such as `SPACE`) or `mouse_button` (a positive integer button index, with `position` as `[x, y]`), and never more than one of the three. The addon injects an input on the frame whose recording time is `t_s`: with `--fixed-fps 60`, the frame with index k is at k / 60 s, and the input is injected during that frame. The inputs must be sorted by `t_s`. `seed` seeds the random number generator at start. `quit_after_s` is required and must be a finite number above 0; the game quits after that many seconds of frames. A file that is missing, is not valid JSON or has an invalid script or input prints an error and exits with code 1. Without `--freerun-script` the addon does nothing.
 
 The Godot tests run with `python -m pytest -m godot`. They need Godot 4.7 on `PATH` or named in `FREERUN_GODOT`, and skip without it.
 

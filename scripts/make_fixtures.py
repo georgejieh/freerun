@@ -5,10 +5,12 @@ Usage: python scripts/make_fixtures.py [--out DIR]
 Every fixture is built from fixed settings, so two runs give the same timing and layout. A fixture
 that already exists is kept.
 
-Built-in encoders only (MPEG-4 part 2, MPEG-2, MJPEG, PNG, AAC, PCM), apart from the H.264 fixtures
-(`gop2.ts`, `gop5.ts` and `no_duration.h264`), which need libx264, as in the ffmpeg builds of
-Hermes, Debian, Homebrew and Chocolatey.
+Built-in encoders only (MPEG-4 part 2, MPEG-2, MJPEG, PNG, AAC, AC-3, PCM), apart from the H.264
+fixtures (`gop2.ts`, `gop5.ts`, `gop70.ts`, `gop70.mpg` and `no_duration.h264`), which need
+libx264, as in the ffmpeg builds of Hermes, Debian, Homebrew and Chocolatey.
 """
+
+# One builder per fixture, each a few lines of ffmpeg arguments, so the file runs past 400 lines.
 
 import argparse
 import shutil
@@ -33,6 +35,15 @@ LATE_AUDIO_END_S = 6.5
 VFR_TIMES = "setpts='if(lt(N,60),N/30,2+(N-60)/10)/TB'"
 GOP_S = 2.0
 LONG_GOP_S = 5.0
+# Longer than the 60 s the keyframe search looks back.
+VERY_LONG_GOP_S = 70.0
+VERY_LONG_GOP_DURATION_S = 100
+VERY_LONG_GOP_FPS = 10
+# Past the 5 s that ffprobe analyzes by default in a Matroska file to find each stream's start.
+AUDIO_AFTER_PROBE_S = 5.5
+# How late the video and the audio start in `late_video.vob` and `late_audio.vob`.
+VOB_LATE_VIDEO_S = 0.7
+VOB_LATE_AUDIO_S = 5.5
 LATE_VIDEO_S = 0.5
 LATE_START_S = 12000.0
 # A title that looks like a `showinfo` frame line when ffmpeg prints the file's metadata.
@@ -259,6 +270,68 @@ def make_gop5(ffmpeg: str, out: Path) -> None:
     )
 
 
+def make_gop70(ffmpeg: str, out: Path) -> None:
+    """100 s, 64x36, 10 fps H.264 with a keyframe every 70 s, in MPEG-TS or MPEG-PS by suffix."""
+    keyframe_interval = str(round(VERY_LONG_GOP_S * VERY_LONG_GOP_FPS))
+    source = f"testsrc=size=64x36:rate={VERY_LONG_GOP_FPS}:duration={VERY_LONG_GOP_DURATION_S}"
+    container = ("-f", "mpeg") if out.suffix == ".mpg" else ()
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi(source),
+        *("-c:v", "libx264", "-preset", "ultrafast", "-sc_threshold", "0", "-pix_fmt", "yuv420p"),
+        *("-g", keyframe_interval, "-keyint_min", keyframe_interval),
+        *container,
+        str(out),
+    )
+
+
+def make_seek_fails(ffmpeg: str, out: Path) -> None:
+    """12 s of black MPEG-2 video and AC-3 beeps in a VOB, a layout in which ffmpeg's seeks fail.
+
+    Beeps of 50 ms start at 1 s and repeat every 1.5 s.
+    """
+    beep = "gte(t,1)*lt(mod(t-1,1.5),0.05)"
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("color=c=black:size=160x90:rate=30:duration=12"),
+        *lavfi(f"aevalsrc='0.5*sin(2*PI*1000*t)*{beep}':s=48000:d=12"),
+        *("-c:v", "mpeg2video", "-q:v", "5", "-g", "60", "-c:a", "ac3", "-f", "vob"),
+        str(out),
+    )
+
+
+def make_late_vob(ffmpeg: str, out: Path) -> None:
+    """`seek_fails.vob` remuxed so the video starts late (`late_video.vob`) or the audio does."""
+    source = out.with_name("late_vob_source.vob")
+    make_seek_fails(ffmpeg, source)
+    if out.stem == "late_video":
+        inputs = ("-itsoffset", f"{VOB_LATE_VIDEO_S}", "-i", str(source), "-i", str(source))
+    else:
+        inputs = ("-i", str(source), "-itsoffset", f"{VOB_LATE_AUDIO_S}", "-i", str(source))
+    run_ffmpeg(
+        ffmpeg, *inputs, *("-map", "0:v", "-map", "1:a", "-c", "copy", "-f", "vob"), str(out)
+    )
+    source.unlink()
+
+
+def make_audio_after_probe(ffmpeg: str, out: Path) -> None:
+    """8 s of test pattern in Matroska with a 2 s tone that starts at 5.5 s."""
+    video = out.with_name("audio_after_probe_video.mkv")
+    audio = out.with_name("audio_after_probe_audio.mka")
+    run_ffmpeg(ffmpeg, *lavfi("testsrc=size=160x90:rate=30:duration=8"), *VIDEO, str(video))
+    run_ffmpeg(
+        ffmpeg, *lavfi("sine=frequency=440:sample_rate=48000:duration=2"), *AUDIO, str(audio)
+    )
+    run_ffmpeg(
+        ffmpeg,
+        *("-i", str(video), "-itsoffset", f"{AUDIO_AFTER_PROBE_S}", "-i", str(audio)),
+        *("-map", "0:v", "-map", "1:a", "-c", "copy"),
+        str(out),
+    )
+    video.unlink()
+    audio.unlink()
+
+
 def make_no_duration(ffmpeg: str, out: Path) -> None:
     """1 s of raw H.264, a stream that states no duration."""
     run_ffmpeg(
@@ -370,6 +443,12 @@ FIXTURES: dict[str, Callable[[str, Path], None]] = {
     "gop2.ts": make_gop2,
     "gop5.ts": make_gop5,
     "gop5.mpg": make_gop5,
+    "gop70.ts": make_gop70,
+    "gop70.mpg": make_gop70,
+    "seek_fails.vob": make_seek_fails,
+    "late_video.vob": make_late_vob,
+    "late_audio.vob": make_late_vob,
+    "audio_after_probe.mkv": make_audio_after_probe,
     "no_duration.h264": make_no_duration,
     "late_start.mkv": make_late_start,
     "showinfo_title.mp4": make_showinfo_title,
