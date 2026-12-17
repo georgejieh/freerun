@@ -12,7 +12,7 @@ Early development. There is nothing to install yet. The design is in [docs/ARCHI
 
 | Part | State |
 | --- | --- |
-| Reading video files | Not started |
+| Watching video files | Not started |
 | Recording and the replay buffer (Windows) | Not started |
 | Acting and watching | Not started |
 | Watching alongside you, overlays, voice | Not started |
@@ -20,7 +20,7 @@ Early development. There is nothing to install yet. The design is in [docs/ARCHI
 
 ## Requirements
 
-- Hermes Agent with a model that reads images. Audio needs a model that reads audio, such as GPT-6.3 Astra through a ChatGPT sign-in.
+- Hermes Agent with a model that accepts image input. Sound needs a model that also accepts audio input, such as GPT-6.3 Astra through a ChatGPT sign-in.
 - Windows 10 version 2004 or later first; macOS and Linux later.
 
 ## Contributing
