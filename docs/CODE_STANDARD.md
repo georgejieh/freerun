@@ -57,7 +57,7 @@ The checks in the first section run locally and in CI. They catch mistakes a rev
 - A docstring is self-contained. It does not cite an issue, a pull request, a discussion or the history of the code. If a reason matters, state the reason.
 - Inline comments are rare. They explain a number whose origin is not obvious (`# 48 kHz x 2 channels x 2 bytes`), an operating-system quirk, or code that looks wrong but is right. They do not restate the line below or narrate a change.
 - Rust `unsafe` blocks carry a `// SAFETY:` comment saying why the invariant holds.
-- Plain technical English in the present tense.
+- Docstrings, comments and documents use plain technical English in the present tense, in full sentences. A word that adds no information, such as an adjective or adverb a sentence works without, is left out.
 
 ## Python
 
