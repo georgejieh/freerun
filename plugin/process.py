@@ -3,6 +3,7 @@
 import logging
 import os
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -55,19 +56,25 @@ class ChildProcess:
     def _read_stdout(self) -> None:
         """Collect stdout; kill the process when it passes the byte limit."""
         pipe = self._process.stdout
-        while chunk := pipe.read1(PIPE_CHUNK_BYTES):
-            self._stdout += chunk
-            if len(self._stdout) > self._limit_bytes:
-                self._is_over_limit = True
-                self._process.kill()
-                return
+        try:
+            while chunk := pipe.read1(PIPE_CHUNK_BYTES):
+                self._stdout += chunk
+                if len(self._stdout) > self._limit_bytes:
+                    self._is_over_limit = True
+                    self._kill()
+                    return
+        except (OSError, ValueError):
+            return
 
     def _read_stderr(self) -> None:
         """Collect stderr up to its ceiling and discard the rest."""
         pipe = self._process.stderr
-        while chunk := pipe.read1(PIPE_CHUNK_BYTES):
-            if len(self._stderr) < STDERR_CEILING_BYTES:
-                self._stderr += chunk
+        try:
+            while chunk := pipe.read1(PIPE_CHUNK_BYTES):
+                if len(self._stderr) < STDERR_CEILING_BYTES:
+                    self._stderr += chunk
+        except (OSError, ValueError):
+            return
 
     def finish(self) -> tuple[bytes, str]:
         """Wait for the process and return its stdout and stderr; raise ValueError on failure."""
@@ -99,7 +106,7 @@ class ChildProcess:
             return
         self._is_closed = True
         if self._process.poll() is None:
-            self._process.kill()
+            self._kill()
         try:
             self._process.wait(CLEANUP_WAIT_S)
         except subprocess.TimeoutExpired:
@@ -108,6 +115,24 @@ class ChildProcess:
             thread.join(CLEANUP_WAIT_S)
         self._process.stdout.close()
         self._process.stderr.close()
+
+    def _kill(self) -> None:
+        """Kill the process and, on Windows, its children.
+
+        A launcher such as a package manager's shim starts the real program as a child that holds
+        the pipes, so killing only the launcher would leave the pipes open.
+        """
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(self._process.pid)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=CLEANUP_WAIT_S,
+                env=environment(),
+                check=False,
+            )
+        if self._process.poll() is None:
+            self._process.kill()
 
     def _timeout_error(self) -> ProcessTimeoutError:
         return ProcessTimeoutError(
