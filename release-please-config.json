@@ -5,7 +5,9 @@
       "release-type": "simple",
       "package-name": "freerun",
       "bump-minor-pre-major": true,
-      "include-component-in-tag": false
+      "include-component-in-tag": false,
+      "initial-version": "0.1.0",
+      "pull-request-title-pattern": "chore: release ${version}"
     }
   }
 }

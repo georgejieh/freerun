@@ -9,7 +9,7 @@ The checks in the first section run locally and in CI. They catch mistakes a rev
 - `python scripts/check.py` runs every check below and exits non-zero on the first failure. CI runs the same script.
 - Python: `ruff format --check` and `ruff check` with the rule set in `pyproject.toml` (PEP 8 at 100 columns, Google docstrings, type annotations on every signature, import order, the security and complexity rules).
 - Rust: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`.
-- Text: no tab indentation outside Makefiles, no trailing whitespace, no em or en dashes, and no `TODO`, `FIXME` or `XXX` work markers in comments.
+- Text: no tab indentation outside Makefiles and GDScript, no line indented with both tabs and spaces, no trailing whitespace, and no `TODO`, `FIXME` or `XXX` work markers in comments.
 
 ## Priorities
 
@@ -79,7 +79,7 @@ The checks in the first section run locally and in CI. They catch mistakes a rev
 
 ## Tests
 
-- Python tests mirror the source: `tests/test_read.py` tests `read.py`. Rust unit tests sit beside the code; integration tests live in the crate's `tests/` folder.
+- Python tests mirror the source: `tests/plugin/test_video_file.py` tests `plugin/video_file.py`. Rust unit tests sit beside the code; integration tests live in the crate's `tests/` folder.
 - A test proves one behaviour and its name says which: `test_read_rejects_fps_above_capture_rate`.
 - No fixed sleeps. A test that waits names what it waits for and fails with what never came.
 - Media fixtures are generated from ffmpeg's test sources with fixed settings. They are small and are not committed.

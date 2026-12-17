@@ -31,4 +31,4 @@ Run them from the repository root.
 4. Open a pull request whose title is the commit subject, as a Conventional Commit (see [CODE_STANDARD.md](CODE_STANDARD.md#commits-and-pull-requests)). CI checks the title.
 5. The pull request is squash-merged with its title as the subject, so `main` reads as one plain commit per change.
 
-Releases are cut from `main` by release-please: it keeps a release pull request open with the next version and changelog, and merging it tags the release.
+Releases are cut from `main` by release-please: it keeps a release pull request open with the next version and changelog, and merging it tags the release. The workflow opens that pull request with the `RELEASE_PLEASE_TOKEN` secret, a fine-grained token with read and write access to this repository's contents and pull requests, because GitHub runs no workflows on a pull request opened with the workflow's own token. Without the secret it falls back to that token, and the release pull request has no CI run.

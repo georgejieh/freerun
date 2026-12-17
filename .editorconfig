@@ -11,5 +11,8 @@ indent_size = 4
 [*.{yml,yaml,json,md,toml}]
 indent_size = 2
 
+[*.gd]
+indent_style = tab
+
 [*.ps1]
 end_of_line = crlf

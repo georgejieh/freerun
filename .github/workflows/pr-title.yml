@@ -26,5 +26,13 @@ jobs:
             build
             ci
             chore
-          subjectPattern: ^[a-z].{0,58}[^.]$
-          subjectPatternError: The subject after the colon starts in lower case, has no full stop and is at most 60 characters.
+          subjectPattern: ^[a-z].*[^.]$
+          subjectPatternError: The subject after the colon starts in lower case and has no full stop.
+      - name: title length
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if [ "${#TITLE}" -gt 72 ]; then
+            echo "The title is ${#TITLE} characters; the limit is 72."
+            exit 1
+          fi
