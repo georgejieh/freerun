@@ -25,6 +25,7 @@ Run them from the repository root.
 | `python scripts/check.py --fix` | Formats and applies safe lint fixes first, then checks |
 | `python -m pytest` | The Python tests alone |
 | `python scripts/make_fixtures.py` | Builds the test videos in `.cache/fixtures/` from ffmpeg's test sources. The tests build them on first use; tests that need ffmpeg are skipped without it, and fail in CI |
+| `python scripts/dev_link.py` | Links this checkout into your Hermes home as the plugin `freerun`; `--remove` takes the link away |
 | `python scripts/bench_read.py` | Times `freerun_read` on a 1080p file for the file-read row of [perf.md](perf.md) |
 
 ## Recording a repeatable run

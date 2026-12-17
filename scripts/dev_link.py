@@ -1,0 +1,92 @@
+"""Link this checkout into a Hermes home as the plugin `freerun`, or remove the link.
+
+Usage: python scripts/dev_link.py [--home DIR] [--remove]
+
+Hermes loads plugins from `<home>/plugins/<name>`. The link points there at this checkout, so an
+edit takes effect at the next Hermes start. The home is `--home`, else `HERMES_HOME`, else the
+platform default. On Windows the link is a directory junction, which needs no administrator
+rights. Enable the plugin afterwards with `hermes plugins enable freerun`.
+"""
+
+import argparse
+import os
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PLUGIN_NAME = "freerun"
+
+
+def default_home(environ: Mapping[str, str]) -> Path:
+    """The Hermes home that `environ` names, or the platform default."""
+    if environ.get("HERMES_HOME"):
+        return Path(os.path.expandvars(environ["HERMES_HOME"])).expanduser()
+    if sys.platform == "win32" and environ.get("LOCALAPPDATA"):
+        return Path(environ["LOCALAPPDATA"]) / "hermes"
+    return Path.home() / ".hermes"
+
+
+def is_link_to(link: Path, target: Path) -> bool:
+    """True when `link` is a symlink or junction that resolves to `target`."""
+    is_junction = getattr(link, "is_junction", lambda: False)()
+    return (link.is_symlink() or is_junction) and link.resolve() == target.resolve()
+
+
+def make_link(link: Path, target: Path) -> None:
+    """Create `link` pointing at the directory `target`."""
+    if sys.platform == "win32":
+        import _winapi  # noqa: PLC0415
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def link_plugin(home: Path, target: Path = ROOT) -> Path:
+    """Link `target` into `home` as the plugin; return the link path."""
+    link = home / "plugins" / PLUGIN_NAME
+    if is_link_to(link, target):
+        return link
+    if link.exists() or link.is_symlink():
+        raise FileExistsError(f"{link} exists and does not point at {target}")
+    link.parent.mkdir(parents=True, exist_ok=True)
+    make_link(link, target)
+    return link
+
+
+def unlink_plugin(home: Path, target: Path = ROOT) -> Path:
+    """Remove the plugin link from `home`; leave anything else in its place untouched."""
+    link = home / "plugins" / PLUGIN_NAME
+    if not (link.exists() or link.is_symlink()):
+        return link
+    if not is_link_to(link, target):
+        raise FileExistsError(f"{link} is not a link to {target}; remove it by hand")
+    if link.is_symlink():
+        link.unlink()
+    else:
+        link.rmdir()
+    return link
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Link or unlink the plugin and return the process exit code."""
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--home", type=Path, help="Hermes home folder")
+    parser.add_argument("--remove", action="store_true", help="remove the link")
+    args = parser.parse_args(argv)
+    home = args.home or default_home(os.environ)
+    try:
+        if args.remove:
+            print(f"removed {unlink_plugin(home)}")
+        else:
+            print(f"linked {link_plugin(home)} -> {ROOT}")
+            print(f"enable it with: hermes plugins enable {PLUGIN_NAME}")
+    except FileExistsError as error:
+        print(error, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
