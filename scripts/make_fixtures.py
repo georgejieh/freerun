@@ -6,8 +6,9 @@ Every fixture is built from fixed settings, so two runs give the same timing and
 that already exists is kept.
 
 Built-in encoders only (MPEG-4 part 2, MPEG-2, MJPEG, PNG, AAC, AC-3, PCM), apart from the H.264
-fixtures (`gop2.ts`, `gop5.ts`, `gop70.ts`, `gop70.mpg`, `h264_aac.flv` and `no_duration.h264`),
-which need libx264, as in the ffmpeg builds of Hermes, Debian, Homebrew and Chocolatey.
+fixtures (`gop2.ts`, `gop5.ts`, `gop70.ts`, `gop70.mpg`, `h264_aac.flv`, `no_duration.h264`,
+`fragmented.mp4`, `open_gop.mp4` and `onset_g60.mkv`), which need libx264, as in the ffmpeg
+builds of Hermes, Debian, Homebrew and Chocolatey.
 """
 
 # One builder per fixture, each a few lines of ffmpeg arguments, so the file runs past 400 lines.
@@ -45,6 +46,9 @@ AUDIO_AFTER_PROBE_S = 5.5
 VOB_LATE_VIDEO_S = 0.7
 VOB_LATE_AUDIO_S = 5.5
 LATE_VIDEO_S = 0.5
+LATE_AVI_VIDEO_S = 0.7
+# Past the start ffprobe finds for a Matroska video stream; it reports the file's start instead.
+UNPROBED_LATE_VIDEO_S = 6.0
 LATE_START_S = 12000.0
 # A title that looks like a `showinfo` frame line when ffmpeg prints the file's metadata.
 SHOWINFO_LOOKALIKE = "x] n: 0 pts: 0 pts_time:99.5 "
@@ -54,6 +58,12 @@ SEEK_FAILURE_LOOKALIKE = "could not seek to position 1.0"
 # stream choice picks it; the first audio stream has a beep at this time.
 MULTI_STREAM_BEEP_S = 1.0
 TRUNCATED_FRACTION = 0.4
+H264_GOP2 = (
+    *("-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"),
+    *("-g", "60", "-keyint_min", "60", "-sc_threshold", "0"),
+)
+# A tone whose pitch rises with time and whose level is 30% for the first 0.1 s of each second.
+RISING_TONE = "0.5*sin(2*PI*(300+40*t)*t)*(1-0.7*lt(mod(t,1),0.1))"
 
 
 def run_ffmpeg(ffmpeg: str, *args: str) -> None:
@@ -236,6 +246,34 @@ def make_late_video(ffmpeg: str, out: Path) -> None:
     source.unlink()
 
 
+def make_late_video_avi(ffmpeg: str, out: Path) -> None:
+    """6 s of MJPEG and PCM in AVI; the video's frames start 0.7 s after the audio.
+
+    The AVI also holds one frame at time 0.
+    """
+    run_ffmpeg(
+        ffmpeg,
+        *("-itsoffset", f"{LATE_AVI_VIDEO_S}"),
+        *lavfi("testsrc=size=160x90:rate=30:duration=6"),
+        *lavfi("sine=frequency=440:sample_rate=48000:duration=6"),
+        *("-c:v", "mjpeg", "-q:v", "5", "-c:a", "pcm_s16le"),
+        str(out),
+    )
+
+
+def make_late_video_mkv(ffmpeg: str, out: Path) -> None:
+    """13 s of `RISING_TONE` in Matroska, with 5 s of video that starts 6 s after it."""
+    run_ffmpeg(
+        ffmpeg,
+        *("-itsoffset", f"{UNPROBED_LATE_VIDEO_S}"),
+        *lavfi("testsrc=size=160x90:rate=30:duration=5"),
+        *lavfi(f"aevalsrc='{RISING_TONE}':s=44100:d=13"),
+        *VIDEO,
+        *AUDIO,
+        str(out),
+    )
+
+
 def make_gop2(ffmpeg: str, out: Path) -> None:
     """10 s, 320x180, 30 fps H.264 in MPEG-TS with a keyframe every 2 s."""
     keyframe_interval = str(round(GOP_S * 30))
@@ -409,6 +447,52 @@ def make_bframes_ts(ffmpeg: str, out: Path) -> None:
     )
 
 
+def make_fragmented(ffmpeg: str, out: Path) -> None:
+    """6 s, 160x90, 30 fps H.264 with B-frames and a keyframe every 2 s, in fragmented MP4.
+
+    The file has no edit list, so each keyframe is decoded at a whole second and shown two frames
+    later.
+    """
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc2=size=160x90:rate=30:duration=6"),
+        *H264_GOP2,
+        *("-movflags", "frag_keyframe+empty_moov"),
+        str(out),
+    )
+
+
+def make_open_gop(ffmpeg: str, out: Path) -> None:
+    """6 s, 160x90, 30 fps open-GOP H.264 in MP4, with a keyframe every 2 s.
+
+    The frames shown just before each keyframe after the first can be decoded after it.
+    """
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc2=size=160x90:rate=30:duration=6"),
+        *H264_GOP2,
+        *("-x264-params", "open-gop=1"),
+        str(out),
+    )
+
+
+def make_onset_g60(ffmpeg: str, out: Path) -> None:
+    """12 s of `RISING_TONE` and H.264 without B-frames in Matroska, a keyframe every 2 s.
+
+    The tone's level steps up 0.1 s after each whole second.
+    """
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc=size=160x90:rate=30:duration=12"),
+        *lavfi(f"aevalsrc='{RISING_TONE}':s=44100:d=12"),
+        *H264_GOP2,
+        "-bf",
+        "0",
+        *AUDIO,
+        str(out),
+    )
+
+
 def make_multi_stream(ffmpeg: str, out: Path) -> None:
     """2 s with two video streams, two audio streams and a cover image.
 
@@ -485,6 +569,8 @@ FIXTURES: dict[str, Callable[[str, Path], None]] = {
     "late_audio.ts": make_late_audio_copy,
     "late_audio.mkv": make_late_audio_copy,
     "late_video.mp4": make_late_video,
+    "late_video.avi": make_late_video_avi,
+    "late_video.mkv": make_late_video_mkv,
     "gop2.ts": make_gop2,
     "gop5.ts": make_gop5,
     "gop5.mpg": make_gop5,
@@ -500,6 +586,9 @@ FIXTURES: dict[str, Callable[[str, Path], None]] = {
     "seek_title.mp4": make_seek_title,
     "h264_aac.flv": make_h264_flv,
     "bframes.ts": make_bframes_ts,
+    "fragmented.mp4": make_fragmented,
+    "open_gop.mp4": make_open_gop,
+    "onset_g60.mkv": make_onset_g60,
     "multi_stream.mp4": make_multi_stream,
 }
 

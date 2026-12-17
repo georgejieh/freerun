@@ -38,8 +38,9 @@ def test_a_failed_seek_after_a_progress_line_is_found() -> None:
         "  Metadata:\n    title           : could not seek to position 1.0\n",
         "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from '/videos/could not seek to position 1.0.mp4':\n",
         "/videos/other.vob: could not seek to position 5.528\n",
+        "    title           : [in#0/flv @ 0x1] could not seek to position 1.0\n",
     ],
-    ids=["title", "file name", "another input"],
+    ids=["title", "file name", "another input", "log prefix in a title"],
 )
 def test_the_words_outside_a_seek_report_are_not_a_failed_seek(stderr: str) -> None:
     check_seek(stderr, PATH)

@@ -41,7 +41,8 @@ class ChildProcess:
     `close` is the one cleanup path, bounded by `CLEANUP_WAIT_S`: it stops the process tree,
     waits for it, joins the reader threads and closes the pipes. `finish` waits for the process
     up to a deadline and calls it; calling it again does nothing, so callers also call it in a
-    `finally` block. A reader thread that cannot start stops the process and raises ValueError.
+    `finally` block, and another thread may call it while one waits in `finish`. A reader thread
+    that cannot start stops the process and raises ValueError.
     """
 
     def __init__(self, command: list[str], *, limit_bytes: int, label: str) -> None:
@@ -52,6 +53,7 @@ class ChildProcess:
         self._stderr = bytearray()
         self._is_over_limit = False
         self._is_closed = False
+        self._close_lock = threading.Lock()
         self._process, self._job = _start(command)
         self._started_s = time.monotonic()
         self._threads: list[threading.Thread] = []
@@ -124,9 +126,10 @@ class ChildProcess:
         A reader still blocked after `CLEANUP_WAIT_S` is left to finish on its own, with its pipe
         open, because closing a pipe waits for the thread that reads it.
         """
-        if self._is_closed:
-            return
-        self._is_closed = True
+        with self._close_lock:
+            if self._is_closed:
+                return
+            self._is_closed = True
         deadline_s = time.monotonic() + CLEANUP_WAIT_S
         # Even after the process exits, processes it started can keep running.
         self._kill()
@@ -168,10 +171,15 @@ class ChildProcess:
         )
 
 
-def run(command: list[str], *, limit_bytes: int, timeout_s: float, label: str) -> tuple[bytes, str]:
-    """Run `command` to completion; return its stdout and stderr, or raise ValueError."""
+def run(
+    command: list[str], *, limit_bytes: int, deadline_s: float, label: str
+) -> tuple[bytes, str]:
+    """Run `command` to completion by `deadline_s`, a `time.monotonic` time.
+
+    Returns its stdout and stderr, or raises ValueError.
+    """
     job = ChildProcess(command, limit_bytes=limit_bytes, label=label)
-    return job.finish(time.monotonic() + timeout_s)
+    return job.finish(deadline_s)
 
 
 def _start(command: list[str]) -> tuple[subprocess.Popen[bytes], Job | None]:

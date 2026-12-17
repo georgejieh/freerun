@@ -3,6 +3,7 @@
 import ctypes
 import logging
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -128,7 +129,9 @@ def test_output_limit_stops_a_program_behind_a_launcher(tmp_path: Path, ffmpeg: 
     ]  # fmt: skip
     started = time.monotonic()
     with pytest.raises(ValueError, match="passed 1000 bytes"):
-        process.run(command, limit_bytes=1000, timeout_s=20.0, label="test source")
+        process.run(
+            command, limit_bytes=1000, deadline_s=time.monotonic() + 20.0, label="test source"
+        )
     assert time.monotonic() - started < 10.0
 
 
@@ -142,8 +145,21 @@ def test_timeout_stops_a_program_behind_a_launcher(tmp_path: Path, ffmpeg: str) 
     ]  # fmt: skip
     started = time.monotonic()
     with pytest.raises(process.ProcessTimeoutError):
-        process.run(command, limit_bytes=1_000_000, timeout_s=1.0, label="test source")
+        process.run(
+            command, limit_bytes=1_000_000, deadline_s=time.monotonic() + 1.0, label="test source"
+        )
     assert time.monotonic() - started < 10.0
+
+
+def test_a_timeout_reports_how_long_the_process_ran() -> None:
+    command = [sys.executable, "-c", f"import time; time.sleep({CHILD_SLEEP_S})"]
+    timeout_s = 1.0
+    with pytest.raises(process.ProcessTimeoutError) as raised:
+        process.run(
+            command, limit_bytes=1000, deadline_s=time.monotonic() + timeout_s, label="test"
+        )
+    elapsed_s = float(re.search(r"took longer than (\S+) s", str(raised.value))[1])
+    assert timeout_s / 2 < elapsed_s < timeout_s + CLEANUP_BOUND_S
 
 
 def test_timeout_stops_the_child_of_a_launcher_that_has_exited(tmp_path: Path) -> None:
@@ -151,7 +167,9 @@ def test_timeout_stops_the_child_of_a_launcher_that_has_exited(tmp_path: Path) -
     timeout_s = 3.0
     started = time.monotonic()
     with pytest.raises(process.ProcessTimeoutError):
-        process.run(command, limit_bytes=1000, timeout_s=timeout_s, label="test source")
+        process.run(
+            command, limit_bytes=1000, deadline_s=time.monotonic() + timeout_s, label="test source"
+        )
     assert time.monotonic() - started < timeout_s + CLEANUP_BOUND_S
     assert has_exited(int(pid_file.read_text()), timeout_s=CLEANUP_BOUND_S)
 
@@ -168,7 +186,12 @@ def test_a_failing_tree_kill_is_logged_and_the_process_still_stopped(
     timeout_s = 3.0
     started = time.monotonic()
     with caplog.at_level(logging.WARNING), pytest.raises(ValueError):
-        process.run(command, limit_bytes=limit_bytes, timeout_s=timeout_s, label="test source")
+        process.run(
+            command,
+            limit_bytes=limit_bytes,
+            deadline_s=time.monotonic() + timeout_s,
+            label="test source",
+        )
     assert time.monotonic() - started < timeout_s + CLEANUP_BOUND_S
     assert any("access denied" in record.getMessage() for record in caplog.records)
 
@@ -183,7 +206,12 @@ def test_close_returns_while_a_child_keeps_the_pipes_open(
     started = time.monotonic()
     try:
         with caplog.at_level(logging.WARNING), pytest.raises(process.ProcessTimeoutError):
-            process.run(command, limit_bytes=1000, timeout_s=timeout_s, label="test source")
+            process.run(
+                command,
+                limit_bytes=1000,
+                deadline_s=time.monotonic() + timeout_s,
+                label="test source",
+            )
         assert time.monotonic() - started < timeout_s + CLEANUP_BOUND_S
         assert any("left its output pipes open" in r.getMessage() for r in caplog.records)
     finally:
@@ -193,7 +221,9 @@ def test_close_returns_while_a_child_keeps_the_pipes_open(
 
 def test_a_child_left_running_by_a_launcher_that_has_exited_is_stopped(tmp_path: Path) -> None:
     command, pid_file = detached_launcher(tmp_path)
-    process.run(command, limit_bytes=1000, timeout_s=CHILD_SLEEP_S, label="test source")
+    process.run(
+        command, limit_bytes=1000, deadline_s=time.monotonic() + CHILD_SLEEP_S, label="test source"
+    )
     assert has_exited(int(pid_file.read_text()), timeout_s=CLEANUP_BOUND_S)
 
 
@@ -215,7 +245,12 @@ def test_a_reader_that_cannot_start_stops_the_process(
     monkeypatch.setattr(threading.Thread, "start", start)
     command = [sys.executable, "-c", f"import time; time.sleep({CHILD_SLEEP_S})"]
     with pytest.raises(ValueError, match="can't start new thread"):
-        process.run(command, limit_bytes=1000, timeout_s=CHILD_SLEEP_S, label="test source")
+        process.run(
+            command,
+            limit_bytes=1000,
+            deadline_s=time.monotonic() + CHILD_SLEEP_S,
+            label="test source",
+        )
     ((child, tree),) = children
     assert child.returncode is not None
     assert child.stdout.closed
@@ -228,7 +263,12 @@ def test_a_reader_that_cannot_start_stops_the_process(
 @job_objects_only
 def test_the_job_is_closed_when_the_run_ends(monkeypatch: pytest.MonkeyPatch) -> None:
     children = record_children(monkeypatch)
-    process.run([sys.executable, "-c", "pass"], limit_bytes=1000, timeout_s=20.0, label="test")
+    process.run(
+        [sys.executable, "-c", "pass"],
+        limit_bytes=1000,
+        deadline_s=time.monotonic() + 20.0,
+        label="test",
+    )
     ((_, job),) = children
     with pytest.raises(OSError, match="the job is closed"):
         job.assign(0)
@@ -244,7 +284,9 @@ def test_a_job_that_cannot_be_terminated_is_closed_at_once(
     timeout_s = 3.0
     started = time.monotonic()
     with caplog.at_level(logging.WARNING), pytest.raises(process.ProcessTimeoutError):
-        process.run(command, limit_bytes=1000, timeout_s=timeout_s, label="test source")
+        process.run(
+            command, limit_bytes=1000, deadline_s=time.monotonic() + timeout_s, label="test source"
+        )
     assert time.monotonic() - started < timeout_s + PROMPT_CLEANUP_S
     assert any("stopping" in record.getMessage() for record in caplog.records)
     assert has_exited(int(pid_file.read_text()), timeout_s=CLEANUP_BOUND_S)
@@ -264,7 +306,12 @@ def test_a_process_that_cannot_be_put_in_a_job_is_refused(
     marker = tmp_path / "ran"
     command = [sys.executable, "-c", f"open({str(marker)!r}, 'w').close()"]
     with pytest.raises(ValueError, match="could not contain python in a Windows job"):
-        process.run(command, limit_bytes=1000, timeout_s=CHILD_SLEEP_S, label="test source")
+        process.run(
+            command,
+            limit_bytes=1000,
+            deadline_s=time.monotonic() + CHILD_SLEEP_S,
+            label="test source",
+        )
     assert not marker.exists()
 
 

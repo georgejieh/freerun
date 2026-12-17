@@ -1,0 +1,173 @@
+"""Tests for the audio of a video file read: where its stream starts, and failed audio seeks."""
+
+import threading
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from freerun.plugin import video_file
+from freerun.plugin.probe import VideoInfo, probe
+from freerun.plugin.process import ProcessFailedError, ProcessTimeoutError
+from freerun.plugin.video_file import read_video_file
+from media_reads import (
+    SEEK_FAILED_LINE,
+    FailedJob,
+    end_reads_after,
+    onset_times,
+    read_file,
+    record_commands,
+    request,
+    tone,
+)
+
+INFO = VideoInfo(
+    duration_s=1.0, width=320, height=180, fps=30.0, start_s=0.0, rotation=0, audio_stream=1
+)
+# Long enough for a read whose processes finish at once; a read that waits out its deadline fails.
+SHORT_READ_S = 3.0
+SMALLEST_JPEG = b"\xff\xd8\xff\xd9"
+
+
+@pytest.mark.media
+def test_audio_whose_seek_fails_with_an_error_is_read_from_the_file_start(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_start = video_file.start_audio
+    seeks: list[bool] = []
+
+    def failing_first_start(*args: object, should_seek: bool = True) -> object:
+        seeks.append(should_seek)
+        if len(seeks) == 1:
+            return FailedJob(SEEK_FAILED_LINE)
+        return real_start(*args, should_seek=should_seek)
+
+    monkeypatch.setattr(video_file, "start_audio", failing_first_start)
+    read = request(2.0, 4.0, has_frames=False, has_audio=True)
+    result = read_file(media["av_offset.mp4"], read, ffmpeg, ffprobe=ffprobe)
+    assert seeks == [True, False]
+    assert onset_times(result.notes) == pytest.approx([3.3], abs=0.02)
+
+
+class RetryJob:
+    """An audio process decoding from the file start that finishes at once, and says so."""
+
+    def __init__(self, has_finished: threading.Event) -> None:
+        self.has_finished = has_finished
+
+    def finish(self, _: float) -> tuple[bytes, str]:
+        self.has_finished.set()
+        return tone(1.0), ""
+
+    def close(self) -> None:
+        """Nothing to stop."""
+
+
+class FramesAfterRetryJob:
+    """A frame process that writes one frame at `t_s` once the audio retry has finished."""
+
+    def __init__(self, retry_has_finished: threading.Event, t_s: float) -> None:
+        self.retry_has_finished = retry_has_finished
+        self.t_s = t_s
+
+    def finish(self, deadline_s: float) -> tuple[bytes, str]:
+        if not self.retry_has_finished.wait(max(0.0, deadline_s - time.monotonic())):
+            raise ProcessTimeoutError("the frame process waited for the audio retry")
+        line = f"[Parsed_showinfo_3 @ 0x1] n:   0 pts:      0 pts_time:{self.t_s}\n"
+        return SMALLEST_JPEG, line
+
+    def close(self) -> None:
+        """Nothing to stop."""
+
+
+@pytest.mark.media
+def test_an_audio_seek_failure_is_retried_while_the_frames_decode(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = media["count.mp4"]
+    info = probe(path, ffprobe)
+    end_reads_after(monkeypatch, ffmpeg, SHORT_READ_S)
+    retry_has_finished = threading.Event()
+
+    def start_audio(*_: object, should_seek: bool = True) -> object:
+        return FailedJob(SEEK_FAILED_LINE) if should_seek else RetryJob(retry_has_finished)
+
+    monkeypatch.setattr(video_file, "start_audio", start_audio)
+    start_s = 4.0
+    frame_job = FramesAfterRetryJob(retry_has_finished, start_s)
+    monkeypatch.setattr(video_file, "start_frames", lambda *_: frame_job)
+    read = request(start_s, start_s + 1.0, fps=1.0, has_audio=True)
+    result = read_video_file(path, read, ffmpeg, ffprobe=ffprobe, info=info)
+    assert [frame.t_s for frame in result.frames] == [start_s]
+    assert result.wav_b64 is not None
+
+
+@pytest.mark.media
+def test_audio_before_a_late_video_stream_that_the_probe_misses_is_read(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str
+) -> None:
+    read = request(4.0, 5.0, has_frames=False, has_audio=True)
+    result = read_file(media["late_video.mkv"], read, ffmpeg, ffprobe=ffprobe)
+    assert onset_times(result.notes) == pytest.approx([4.1], abs=0.04)
+
+
+@pytest.mark.media
+def test_a_read_without_audio_starts_no_ffprobe(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = media["count.mp4"]
+    info = probe(path, ffprobe)
+    commands = record_commands(monkeypatch)
+    read_video_file(path, request(4.0, 5.0, fps=10.0), ffmpeg, ffprobe=ffprobe, info=info)
+    assert [Path(command[0]).stem for command in commands] == ["ffmpeg"]
+
+
+@pytest.mark.media
+def test_the_first_packet_listing_reads_one_packet_alongside_the_keyframe_listing(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = media["seek_fails.vob"]
+    info = probe(path, ffprobe)
+    commands = record_commands(monkeypatch)
+    start_s = info.start_s + 5.0
+    read = request(start_s, start_s + 1.0, fps=10.0, has_audio=True)
+    read_video_file(path, read, ffmpeg, ffprobe=ffprobe, info=info)
+    intervals = [
+        command[command.index("-read_intervals") + 1]
+        for command in commands
+        if "-read_intervals" in command
+    ]
+    assert "%+#1" in intervals
+    assert any(interval != "%+#1" for interval in intervals)
+
+
+@pytest.mark.media
+@pytest.mark.parametrize(
+    "error",
+    [ProcessFailedError("ffprobe failed", ""), ProcessTimeoutError("ffprobe took long")],
+    ids=["fails", "times out"],
+)
+def test_a_first_packet_listing_that_fails_keeps_the_probed_audio_start(
+    media: dict[str, Path],
+    ffmpeg: str,
+    ffprobe: str,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+) -> None:
+    def failing_listing(*_: object, **__: object) -> float:
+        raise error
+
+    monkeypatch.setattr(video_file, "first_packet_s", failing_listing)
+    read = request(2.0, 4.0, has_frames=False, has_audio=True)
+    result = read_file(media["av_offset.mp4"], read, ffmpeg, ffprobe=ffprobe)
+    assert onset_times(result.notes) == pytest.approx([3.3], abs=0.02)
+
+
+@pytest.mark.parametrize(("first_packet_s", "expected_s"), [(0.98, 1.0), (1.5, 1.5)])
+def test_a_stream_starts_at_the_later_of_the_probe_and_the_first_packet(
+    monkeypatch: pytest.MonkeyPatch, first_packet_s: float, expected_s: float
+) -> None:
+    monkeypatch.setattr(video_file, "first_packet_s", lambda *_, **__: first_packet_s)
+    info = replace(INFO, start_s=1.0, audio_start_s=1.0)
+    source = video_file._Source(Path("clip.mp4"), info, "ffmpeg", "ffprobe", None, 0.0)
+    assert video_file._stream_start_s(source, FailedJob(""), info.audio_start_s) == expected_s

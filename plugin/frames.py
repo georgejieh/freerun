@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .probe import VideoInfo, ffmpeg_version
+from .probe import VideoInfo
 from .process import ChildProcess, ProcessFailedError
 from .read_request import ReadRequest
 from .results import Frame
@@ -54,17 +54,22 @@ def start_frames(
 
     `-copyts` keeps the file's own timestamps. `-ss` counts from the file's start time and is
     left out when the seek lies at that start: in an H.264 FLV file whose video starts after
-    the file, a seek to the start fails and ffmpeg reads on from a later keyframe.
-    `-noaccurate_seek` passes every decoded frame to `select`, which drops those before the
-    range, so a seek at the range's start still keeps a frame up to `SELECT_TOLERANCE_S` before
-    it. The decode stops one frame past the range's end: in a container whose time base is one
-    frame, such as AVI, the end of `trim` is rounded to a frame time, which can drop a frame
-    that starts less than a frame before it. `select` ends the range.
+    the file, a seek to the start fails and ffmpeg reads on from a later keyframe. `-ss` is
+    written to the microsecond, so a seek less than half a microsecond after that start is left
+    out too. `-noaccurate_seek` keeps the frames decoded before the range for the filters, and
+    `select` drops them, so a seek at the range's start still keeps a frame up to
+    `SELECT_TOLERANCE_S` before it. The end of `trim` lies one frame interval past the range's
+    end: in a container whose time base is one frame, such as AVI, it is rounded to a frame time,
+    which can drop a frame that starts less than a frame before it. `select` ends the range. The
+    process also writes the first frame that reaches `select`, wherever that frame lies.
     """
     start_s, end_s = request.start_s, request.end_s
     frame_interval_s = 1 / info.fps if info.fps > 0 else 0.0
-    packet_filter = ["-bsf:v", packet_filter_for(request)] if plan.can_drop_packets else []
-    offset_s = plan.seek_s - info.start_s
+    stop_s = end_s + frame_interval_s
+    packet_filter = (
+        ["-bsf:v", packet_filter_for(request, stop_s=stop_s)] if plan.can_drop_packets else []
+    )
+    offset_s = round(plan.seek_s - info.start_s, 6)
     seek = ["-noaccurate_seek", "-ss", f"{offset_s:.6f}"] if offset_s > 0 else []
     command = [
         ffmpeg,
@@ -79,7 +84,7 @@ def start_frames(
         "-map",
         f"0:{info.video_stream}",
         "-vf",
-        frame_filter(request, stop_s=end_s + frame_interval_s),
+        frame_filter(request, stop_s=stop_s),
         "-fps_mode",
         "passthrough",
         "-f",
@@ -90,7 +95,8 @@ def start_frames(
         "4",
         "-",
     ]
-    frame_count = math.ceil((end_s - start_s) * request.fps) + 2
+    # One frame for each step, one for a step the tolerance adds, and the first frame decoded.
+    frame_count = math.ceil((end_s - start_s) * request.fps) + 3
     return ChildProcess(
         command,
         limit_bytes=frame_count * FRAME_CEILING_BYTES,
@@ -98,12 +104,11 @@ def start_frames(
     )
 
 
-def can_drop_packets(info: VideoInfo, ffmpeg: str) -> bool:
-    """Whether the packet filter can run: intra-only video and an ffmpeg that has input filters."""
-    if info.codec not in INTRA_CODECS:
-        return False
-    version = ffmpeg_version(ffmpeg)
-    return version is not None and version >= PACKET_FILTER_MIN_VERSION
+def can_drop_packets(info: VideoInfo, version: tuple[int, int] | None) -> bool:
+    """Whether the packet filter can run: intra-only video, and ffmpeg `version` 7.0 or later."""
+    return (
+        info.codec in INTRA_CODECS and version is not None and version >= PACKET_FILTER_MIN_VERSION
+    )
 
 
 def _step(request: ReadRequest, time: str) -> str:
@@ -115,17 +120,17 @@ def _step(request: ReadRequest, time: str) -> str:
 def frame_filter(request: ReadRequest, *, stop_s: float) -> str:
     """The ffmpeg filter chain: pick frames at `fps`, crop, fit to `size` and report times.
 
-    `trim` ends the stream at `stop_s`, in seconds, which stops the decode. Frames outside the
-    range are dropped. The range is cut into steps of `1 / fps`, and the first frame in each
-    step is picked. A step with no frame gives no frame.
+    `trim` ends the stream at `stop_s`, in seconds, which stops the decode. The range is cut
+    into steps of `1 / fps`, and the first frame in each step is picked. A step with no frame
+    gives no frame. The first frame decoded is picked too, so that the read can tell where the
+    decode started; `frames_in_range` drops it when it lies outside the range.
     """
-    tolerance = SELECT_TOLERANCE_S
-    start_s, end_s = request.start_s, request.end_s
-    is_in_range = f"gte(t,{start_s - tolerance:.6f})*lt(t,{end_s - tolerance:.6f})"
+    lower_s, upper_s = _range_bounds_s(request)
+    is_in_range = f"gte(t,{lower_s:.6f})*lt(t,{upper_s:.6f})"
     is_new_step = f"gt({_step(request, 't')},{_step(request, 'prev_selected_t')})"
     chain = [
         f"trim=end={stop_s:.6f}",
-        f"select='{is_in_range}*(isnan(prev_selected_t)+{is_new_step})'",
+        f"select='max(eq(n,0),{is_in_range}*(isnan(prev_selected_t)+{is_new_step}))'",
     ]
     if request.crop:
         x, y, w, h = request.crop
@@ -138,19 +143,36 @@ def frame_filter(request: ReadRequest, *, stop_s: float) -> str:
     return ",".join(chain)
 
 
-def packet_filter_for(request: ReadRequest) -> str:
+def packet_filter_for(request: ReadRequest, *, stop_s: float) -> str:
     """An input bitstream filter that drops, before decoding, the packets `select` would not pick.
 
     `select` picks a frame when its step is later than the previous picked frame's. In decode
     order that is the first packet of each step, so a packet is kept when its step is later
     than the previous packet's, wherever that packet lies; gaps between packets do not matter.
-    Variable 0 holds the previous packet's step. The first packet, and a packet without a time,
-    are kept.
+    Variable 0 holds the previous packet's step. The first packet, a packet without a time, and
+    every packet from `stop_s` on are kept: `trim` ends the decode only when a frame past its end
+    reaches it, so at a low fps the read would otherwise go on to the next step's packet.
     """
     step = _step(request, "pts*tb")
-    is_dropped = "gt(n,0)*lte(ld(1),ld(0))*not(eq(pts,nopts))"
+    is_dropped = f"gt(n,0)*lte(ld(1),ld(0))*not(eq(pts,nopts))*lt(pts*tb,{stop_s:.6f})"
     expression = f"st(1,{step});st(2,{is_dropped});st(0,ld(1));ld(2)"
     return "noise=drop=" + expression.replace(",", "\\,")
+
+
+def frames_in_range(frames: tuple[Frame, ...], request: ReadRequest) -> tuple[Frame, ...]:
+    """`frames` without the first one when it lies outside the request's range.
+
+    Only the first frame a process writes can lie outside: it is the first frame decoded.
+    """
+    lower_s, upper_s = _range_bounds_s(request)
+    if frames and not round(lower_s, 6) <= frames[0].t_s < round(upper_s, 6):
+        return frames[1:]
+    return frames
+
+
+def _range_bounds_s(request: ReadRequest) -> tuple[float, float]:
+    """The times from which and before which `select` keeps a frame, in seconds."""
+    return request.start_s - SELECT_TOLERANCE_S, request.end_s - SELECT_TOLERANCE_S
 
 
 def collect_frames(job: ChildProcess, path: Path, *, deadline_s: float) -> tuple[Frame, ...]:
