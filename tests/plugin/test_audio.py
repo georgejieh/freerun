@@ -190,7 +190,7 @@ def test_audio_that_starts_past_the_probe_window_is_noted(
     assert probe(path, ffprobe).audio_start_s == 0.0
     result = read_file(path, request(0.0, 8.0, has_audio=True), ffmpeg, ffprobe=ffprobe)
     note = next(n for n in result.notes if n.startswith("audio covers"))
-    assert re.fullmatch(r"audio covers 5\.(4[789]|50) to 7\.(4[89]|5[0-2]) s", note)
+    assert re.fullmatch(r"audio covers 5\.(4[789]|50) to 7\.(4[89]|5[0-2]) s", note), note
 
 
 @pytest.mark.media
