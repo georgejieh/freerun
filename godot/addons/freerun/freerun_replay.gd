@@ -3,8 +3,9 @@ extends Node
 ##
 ## The script path comes from the user argument `--freerun-script <path>`, the arguments after
 ## `--` on the command line. Without it the node disables its processing and does nothing.
-## Elapsed time is the sum of the frame deltas, so with `--fixed-fps` a run repeats frame for
-## frame. A script that cannot be read or fails validation prints an error and quits with
+## Elapsed time is the sum of the deltas of the frames before the current one, which is the
+## current frame's recording time: with `--fixed-fps` the frame with index k is at k / fps, and an
+## input with `t_s` is injected on the frame whose time is `t_s`. A run repeats frame for frame. A script that cannot be read or fails validation prints an error and quits with
 ## exit code 1.
 
 const SCRIPT_ARGUMENT := "--freerun-script"
@@ -16,7 +17,7 @@ var _events: Array[InputEvent] = []
 var _times_s: Array[float] = []
 var _next_index := 0
 var _elapsed_s := 0.0
-var _quit_after_s := -1.0
+var _quit_after_s := 0.0
 
 
 func _ready() -> void:
@@ -33,12 +34,12 @@ func _ready() -> void:
 
 
 func _process(delta: float) -> void:
-	_elapsed_s += delta
 	while _next_index < _events.size() and _times_s[_next_index] <= _elapsed_s + TIME_TOLERANCE_S:
 		Input.parse_input_event(_events[_next_index])
 		_next_index += 1
 	Input.flush_buffered_events()
-	if _quit_after_s >= 0.0 and _elapsed_s + TIME_TOLERANCE_S >= _quit_after_s:
+	_elapsed_s += delta
+	if _elapsed_s + TIME_TOLERANCE_S >= _quit_after_s:
 		set_process(false)
 		get_tree().quit()
 
@@ -64,10 +65,9 @@ func _load_script(path: String) -> String:
 		if not _is_number(replay["seed"]):
 			return "seed must be a number"
 		seed(int(replay["seed"]))
-	if replay.has("quit_after_s"):
-		if not _is_number(replay["quit_after_s"]):
-			return "quit_after_s must be a number"
-		_quit_after_s = float(replay["quit_after_s"])
+	if not _is_number(replay.get("quit_after_s")) or float(replay["quit_after_s"]) <= 0.0:
+		return "quit_after_s must be a number above 0"
+	_quit_after_s = float(replay["quit_after_s"])
 	var inputs: Variant = replay.get("inputs", [])
 	if typeof(inputs) != TYPE_ARRAY:
 		return "inputs must be an array"
@@ -95,7 +95,15 @@ func _event_from_entry(entry: Dictionary) -> Variant:
 	if typeof(entry.get("pressed")) != TYPE_BOOL:
 		return "pressed must be true or false"
 	var is_pressed: bool = entry["pressed"]
+	var kind_count := 0
+	for kind in ["action", "key", "mouse_button"]:
+		if entry.has(kind):
+			kind_count += 1
+	if kind_count > 1:
+		return "needs only one of action, key or mouse_button"
 	if entry.has("action"):
+		if typeof(entry["action"]) != TYPE_STRING or String(entry["action"]).is_empty():
+			return "action must be a non-empty string"
 		var action_event := InputEventAction.new()
 		action_event.action = str(entry["action"])
 		action_event.pressed = is_pressed
@@ -113,9 +121,11 @@ func _event_from_entry(entry: Dictionary) -> Variant:
 		var position: Variant = entry.get("position")
 		if typeof(position) != TYPE_ARRAY or position.size() != 2:
 			return "mouse_button needs position [x, y]"
-		if not _is_number(entry["mouse_button"]) or not _is_number(position[0]) \
-				or not _is_number(position[1]):
-			return "mouse_button and position must be numbers"
+		if not _is_number(entry["mouse_button"]) or float(entry["mouse_button"]) < 1.0 \
+				or float(entry["mouse_button"]) != floorf(float(entry["mouse_button"])):
+			return "mouse_button must be a positive integer"
+		if not _is_number(position[0]) or not _is_number(position[1]):
+			return "position must be numbers"
 		var mouse_event := InputEventMouseButton.new()
 		mouse_event.button_index = int(entry["mouse_button"])
 		mouse_event.position = Vector2(float(position[0]), float(position[1]))

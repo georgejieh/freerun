@@ -3,7 +3,7 @@ extends Node
 ## and writes them as JSON to the path given by the user argument `--out <path>`.
 ## The user argument `--max-frames <count>` makes it quit after that many frames.
 ## An input is recorded with the number of frames this node has finished, and the replay
-## autoload processes before this node, so an input injected on the Nth frame reads N - 1.
+## autoload processes before this node, so an input injected on the frame with index k reads k.
 
 const RANDOM_SAMPLE_COUNT := 3
 
