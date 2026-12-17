@@ -33,16 +33,16 @@ INTRA_CODECS = frozenset(
 # `-fps_mode` needs ffmpeg 5.1 or later, and input bitstream filters need 7.0 or later.
 MIN_FFMPEG_VERSION = (5, 1)
 PACKET_FILTER_MIN_VERSION = (7, 0)
-# Containers without a keyframe index: a seek lands near the target, often after the keyframe
-# that precedes it. Reads start this far before the range, or before the keyframe that precedes
-# the range when that is earlier.
+# Containers without a keyframe index: a seek lands near the target, not on a keyframe, and
+# often after the keyframe that precedes it. Reads start this far before the range, or before
+# the keyframe that precedes the range when that is earlier.
 SEEK_MARGIN_CONTAINERS = frozenset({"mpegts", "mpeg"})
 SEEK_MARGIN_S = 3.0
 # A seek to a keyframe's decode time can land just after the keyframe; one this much earlier
 # lands before it.
 KEYFRAME_SEEK_LEAD_S = 0.5
-# Containers whose header gives a constant rate even when frames were skipped, because they store
-# no packet for a skipped frame.
+# Containers whose header gives a constant rate even when frames were skipped. ffmpeg reads no
+# packet for a skipped frame, so the packets around it leave a gap.
 GAP_CHECK_CONTAINERS = frozenset({"avi"})
 # What ffmpeg 7.0 and later write when a read has no frame to encode.
 NO_FRAME_ERROR = "Could not open encoder before EOF"

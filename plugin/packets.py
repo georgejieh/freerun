@@ -94,7 +94,7 @@ def keyframe_before(
 def has_gaps(packets: tuple[Packet, ...]) -> bool:
     """Whether a packet starts later than the previous packet's start plus its own duration.
 
-    A container that stores no packet for a skipped frame, such as AVI, leaves such a gap.
+    An AVI file with skipped frames, which ffmpeg reads as no packets, has such gaps.
     """
     times = [packet for packet in packets if packet.pts_s is not None]
     return any(

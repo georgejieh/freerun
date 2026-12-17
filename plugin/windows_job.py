@@ -70,9 +70,9 @@ _assign_process = _function(_kernel32, "AssignProcessToJobObject", BOOL, HANDLE,
 _terminate_job = _function(_kernel32, "TerminateJobObject", BOOL, HANDLE, wintypes.UINT)
 _open_process = _function(_kernel32, "OpenProcess", HANDLE, DWORD, BOOL, DWORD)
 _close_handle = _function(_kernel32, "CloseHandle", BOOL, HANDLE)
-# NtResumeProcess is not in the Windows API documentation. The documented route to a suspended
-# process's first thread walks a snapshot of every thread on the system, which took 90 ms with
-# 6,800 threads running.
+# NtResumeProcess resumes every thread of a process in one call. Finding a suspended process's
+# first thread through a snapshot of every thread on the system took 90 ms with 6,800 threads
+# running.
 _resume_process = _function(_ntdll, "NtResumeProcess", ctypes.c_long, HANDLE)
 
 
@@ -119,8 +119,8 @@ def start_in_job(
 ) -> tuple[subprocess.Popen[bytes], Job | None]:
     """Start `command` in a new job and return the process and the job.
 
-    The process is created suspended and resumed once it is in the job, so it cannot start a
-    process outside the job. When no job can be set up, the process runs without one and the
+    The process is created suspended and resumed once it is in the job, so every process it
+    starts belongs to the job too. When no job can be set up, the process runs without one and the
     reason is logged.
     """
     process = subprocess.Popen(command, creationflags=CREATE_SUSPENDED, **options)

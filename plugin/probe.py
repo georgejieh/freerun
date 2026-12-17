@@ -128,8 +128,8 @@ def duration(
 ) -> float | None:
     """Length of the file in seconds, or None when neither it nor its video stream states one.
 
-    A Matroska segment's duration counts from time 0, so for a file whose timestamps start later,
-    the stated duration is the time where the file ends.
+    ffmpeg writes a Matroska segment duration that counts from time 0, so for a file whose
+    timestamps start later, the stated duration is the time where the file ends.
     """
     stated_s = _seconds(file_format.get("duration")) or _seconds(video.get("duration"))
     if stated_s is None:
