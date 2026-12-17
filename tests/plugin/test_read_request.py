@@ -1,5 +1,7 @@
 """Tests for checking and clamping read arguments."""
 
+import math
+
 import pytest
 from freerun.plugin.read_request import ReadRequest, parse_read_args
 from freerun.plugin.settings import Settings
@@ -8,15 +10,21 @@ SETTINGS = Settings()
 
 
 def parse(
-    args: dict[str, object], *, duration_s: float = 30.0, capture_fps: float = 30.0
+    args: dict[str, object],
+    *,
+    duration_s: float = 30.0,
+    capture_fps: float = 30.0,
+    frame_size: tuple[int, int] = (3840, 2160),
 ) -> tuple[ReadRequest, tuple[str, ...]]:
-    return parse_read_args(args, SETTINGS, duration_s=duration_s, capture_fps=capture_fps)
+    return parse_read_args(
+        args, SETTINGS, duration_s=duration_s, capture_fps=capture_fps, frame_size=frame_size
+    )
 
 
 def test_defaults_read_the_last_ten_seconds_with_frames_and_audio() -> None:
     request, notes = parse({})
     assert (request.start_s, request.end_s, request.fps, request.size) == (20.0, 30.0, 2.0, 768)
-    assert request.has_frames and request.has_audio and request.skip_unchanged
+    assert request.has_frames and request.has_audio
     assert request.source == "live"
     assert notes == ()
 
@@ -70,7 +78,7 @@ def test_valid_crop_is_kept() -> None:
     assert request.crop == (0.25, 0.25, 0.5, 0.5)
 
 
-@pytest.mark.parametrize(("size", "expected"), [(64, 128), (4096, 2048)])
+@pytest.mark.parametrize(("size", "expected"), [(64, 128), (4096, 2000)])
 def test_size_is_clamped(size: int, expected: int) -> None:
     request, notes = parse({"size": size})
     assert request.size == expected
@@ -95,3 +103,31 @@ def test_audio_only_read() -> None:
 def test_non_numeric_time_is_rejected() -> None:
     with pytest.raises(ValueError, match="must be a number"):
         parse({"start_s": "1"})
+
+
+@pytest.mark.parametrize("key", ["start_s", "end_s", "fps", "size"])
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+def test_numbers_must_be_finite(key: str, value: float) -> None:
+    with pytest.raises(ValueError, match=f"{key} must be a finite number"):
+        parse({key: value})
+
+
+def test_crop_must_be_finite() -> None:
+    with pytest.raises(ValueError, match="crop"):
+        parse({"crop": [0, 0, math.nan, 0.5]})
+
+
+@pytest.mark.parametrize("modalities", [[{}], ["frames", 1], "frames"])
+def test_modalities_must_be_a_list_of_names(modalities: object) -> None:
+    with pytest.raises(ValueError, match="modalities must be a list"):
+        parse({"modalities": modalities})
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [({"size": 1000}, 640), ({"size": 1000, "crop": [0, 0, 0.25, 0.5]}, 180)],
+)
+def test_size_is_never_above_the_source(args: dict[str, object], expected: int) -> None:
+    request, notes = parse(args, frame_size=(640, 360))
+    assert request.size == expected
+    assert notes == (f"size lowered from 1000 to the source's {expected} px",)

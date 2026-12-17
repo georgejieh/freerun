@@ -19,7 +19,7 @@ The checks in the first section run locally and in CI. They catch mistakes a rev
 
 ## Where code goes
 
-- **Python** is the plugin: tools, hooks, commands, budgets, provider routing and the companion loop. It decides and coordinates; it never touches a pixel or an audio sample in a loop.
+- **Python** is the plugin: tools, hooks, commands, budgets, provider routing and the companion loop. It decides and coordinates. Work on each pixel or audio sample runs in ffmpeg, the daemon or a standard-library call written in C; a Python loop steps over larger units, such as the 10 ms windows the audio onset finder measures.
 - **Rust** is `freerund`, the daemon: capture, encoding, the replay buffer, reads, change detection, the overlay and global hotkeys. Anything that runs per frame or per sample lives here.
 - **GDScript** only in the Godot adapter, kept to emitting events; logic stays in Python or Rust.
 - No other language without a written reason in the pull request that adds it.

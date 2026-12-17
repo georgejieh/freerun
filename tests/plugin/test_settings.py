@@ -1,6 +1,7 @@
 """Tests for reading settings."""
 
 import logging
+import math
 
 import pytest
 from freerun.plugin.settings import Settings
@@ -8,7 +9,7 @@ from freerun.plugin.settings import Settings
 
 def test_settings_defaults() -> None:
     settings = Settings()
-    assert (settings.read_size, settings.read_fps, settings.max_frames_per_read) == (768, 2.0, 60)
+    assert (settings.read_size, settings.read_fps, settings.max_frames_per_read) == (768, 2.0, 50)
 
 
 def test_settings_read_known_keys() -> None:
@@ -30,3 +31,23 @@ def test_settings_ignore_unknown_and_mistyped_keys(caplog: pytest.LogCaptureFixt
 
 def test_settings_treat_none_as_absent() -> None:
     assert Settings.from_mapping({"read_size": None}) == Settings()
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("max_frames_per_read", 0),
+        ("max_frames_per_read", -5),
+        ("read_fps", math.nan),
+        ("read_fps", math.inf),
+        ("read_size", 0),
+    ],
+)
+def test_settings_reject_values_that_are_not_positive_and_finite(
+    caplog: pytest.LogCaptureFixture, key: str, value: float
+) -> None:
+    with caplog.at_level(logging.WARNING):
+        settings = Settings.from_mapping({key: value})
+    assert settings == Settings()
+    assert f"{key}=" in caplog.text
+    assert "positive finite" in caplog.text

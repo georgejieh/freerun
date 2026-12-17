@@ -31,7 +31,13 @@ READ = {
         "type": "object",
         "properties": {
             "source": SOURCE,
-            "start_s": {"type": "number", "description": "Start time in seconds."},
+            "start_s": {
+                "type": "number",
+                "description": (
+                    "Start time in seconds. Default: 10 s before end_s, so a read with only "
+                    "source returns the last 10 s."
+                ),
+            },
             "end_s": {
                 "type": "number",
                 "description": "End time in seconds. Default: the end of the file.",
@@ -45,7 +51,10 @@ READ = {
             },
             "size": {
                 "type": "integer",
-                "description": "Long edge of each frame in pixels, 128 to 2048.",
+                "description": (
+                    "Long edge of each frame in pixels, 128 to 2000. Never larger than the "
+                    "video, or the cropped region, already is."
+                ),
             },
             "crop": {
                 "type": "array",

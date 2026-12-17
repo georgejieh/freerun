@@ -3,19 +3,16 @@
 import base64
 import io
 import math
-import os
 import re
-import subprocess
 import sys
-import threading
-import time
 import wave
 from array import array
 from bisect import bisect_left, insort
 from collections import deque
 from pathlib import Path
 
-from .probe import VideoInfo
+from .probe import VideoInfo, ffmpeg_version
+from .process import ChildProcess, ProcessTimeoutError
 from .read_request import ReadRequest
 from .results import Frame, ReadResult
 
@@ -25,17 +22,26 @@ BYTES_PER_SAMPLE = 2
 FRAME_CEILING_BYTES = 2 * 1024 * 1024
 AUDIO_SEEK_MIN_S = 0.05
 AUDIO_MARGIN_BYTES = SAMPLE_RATE_HZ * BYTES_PER_SAMPLE
-STDERR_CEILING_BYTES = 8 * 1024 * 1024
-PIPE_CHUNK_BYTES = 64 * 1024
+# A gap shorter than this between the range and the audio stream's edges goes unmentioned.
+AUDIO_COVERAGE_TOLERANCE_S = 0.05
 # `select` compares times that carry rounding error, so a frame 1 ms early still counts.
 SELECT_TOLERANCE_S = 0.001
 # Codecs whose every frame decodes alone, so packets between picked frames can be dropped unread.
 INTRA_CODECS = frozenset(
     {"mjpeg", "png", "prores", "dnxhd", "rawvideo", "huffyuv", "ffvhuff", "utvideo", "magicyuv"}
 )
+# Input bitstream filters need ffmpeg 7.0 or later.
+PACKET_FILTER_MIN_VERSION = (7, 0)
+# Containers without a keyframe index: a seek lands near the target, often after the keyframe
+# that precedes it, so frames are read from this far before the range.
+SEEK_MARGIN_CONTAINERS = frozenset({"mpegts", "mpeg"})
+SEEK_MARGIN_S = 3.0
 JPEG_BOUNDARY = b"\xff\xd9\xff\xd8"
 JPEG_START = b"\xff\xd8"
-SHOWINFO_PATTERN = re.compile(r"\] n:\s*\d+ pts:\s*-?\d+ pts_time:(-?[\d.]+)")
+SHOWINFO_PATTERN = re.compile(
+    r"\] n:\s*\d+ pts:\s*-?\d+ pts_time:(-?\d+(?:\.\d*)?(?:[eE][-+]?\d+)?)"
+)
+TIMEOUT_ADVICE = "read a shorter range or lower fps"
 
 ONSET_WINDOW_S = 0.01
 ONSET_FLOOR_SPAN_S = 0.5
@@ -44,87 +50,14 @@ ONSET_MIN_LEVEL = 500.0
 ONSET_REFRACTORY_S = 0.1
 
 
-class _Process:
-    """An ffmpeg child process: stdout is read up to a byte limit and stderr is kept."""
-
-    def __init__(self, command: list[str], limit_bytes: int, label: str) -> None:
-        self._limit_bytes = limit_bytes
-        self._label = label
-        self._stdout = bytearray()
-        self._stderr = bytearray()
-        self.is_over_limit = False
-        self._process = subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=_environment(),
-        )
-        self._deadline_s = time.monotonic() + PROCESS_TIMEOUT_S
-        self._threads = [
-            threading.Thread(target=self._read_stdout, daemon=True),
-            threading.Thread(target=self._read_stderr, daemon=True),
-        ]
-        for thread in self._threads:
-            thread.start()
-
-    def _read_stdout(self) -> None:
-        """Collect stdout; kill the process when it passes the byte limit."""
-        pipe = self._process.stdout
-        while chunk := pipe.read1(PIPE_CHUNK_BYTES):
-            self._stdout += chunk
-            if len(self._stdout) > self._limit_bytes:
-                self.is_over_limit = True
-                self._process.kill()
-                return
-
-    def _read_stderr(self) -> None:
-        """Collect stderr up to its ceiling and discard the rest."""
-        pipe = self._process.stderr
-        while chunk := pipe.read1(PIPE_CHUNK_BYTES):
-            if len(self._stderr) < STDERR_CEILING_BYTES:
-                self._stderr += chunk
-
-    def kill(self) -> None:
-        """Stop the process if it still runs."""
-        if self._process.poll() is None:
-            self._process.kill()
-
-    def finish(self) -> tuple[bytes, str]:
-        """Wait for the process and return its stdout and stderr; raises on failure."""
-        for thread in self._threads:
-            thread.join(max(0.0, self._deadline_s - time.monotonic()))
-        if any(thread.is_alive() for thread in self._threads):
-            self.kill()
-            raise ValueError(f"ffmpeg took longer than {PROCESS_TIMEOUT_S:g} s on {self._label}")
-        self._process.wait()
-        self._process.stdout.close()
-        self._process.stderr.close()
-        text = bytes(self._stderr).decode("utf-8", errors="replace")
-        if self.is_over_limit:
-            raise ValueError(f"ffmpeg output for {self._label} passed {self._limit_bytes} bytes")
-        if self._process.returncode != 0:
-            lines = [line for line in text.splitlines() if line.strip()]
-            reason = lines[-1] if lines else f"exit code {self._process.returncode}"
-            raise ValueError(f"{self._label} could not be read: {reason}")
-        return bytes(self._stdout), text
-
-
-def _environment() -> dict[str, str]:
-    """The environment ffmpeg runs with: the search path, and the system root on Windows."""
-    environment = {"PATH": os.environ.get("PATH", "")}
-    if "SYSTEMROOT" in os.environ:
-        environment["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
-    return environment
-
-
 def read_video_file(
     path: Path, request: ReadRequest, ffmpeg: str, *, info: VideoInfo
 ) -> ReadResult:
     """Frames and audio of `path` over the request's range, labelled with times in the file.
 
     `info` is the file's probe result. The range is clamped to the file's own timeline, which
-    starts at `VideoInfo.start_s`.
+    starts at `VideoInfo.start_s`. Every frame lies in the range, and sample 0 of the clip is
+    the range's start.
     """
     start_s = max(request.start_s, info.start_s)
     end_s = min(request.end_s, info.start_s + info.duration_s)
@@ -143,33 +76,74 @@ def read_video_file(
             audio_job = _start_audio(path, ffmpeg, info, (start_s, end_s))
         frames = _collect_frames(frame_job) if frame_job else ()
         pcm = audio_job.finish()[0] if audio_job else b""
+    except ProcessTimeoutError as error:
+        raise ProcessTimeoutError(f"{error}; {TIMEOUT_ADVICE}") from error
     finally:
         for job in (frame_job, audio_job):
             if job:
-                job.kill()
+                job.close()
 
+    if request.has_frames:
+        notes.extend(_frame_notes(frames, (start_s, end_s), info))
     wav_b64 = None
     if audio_job:
-        wav_b64 = base64.b64encode(_wav_bytes(pcm)).decode("ascii")
-        onsets = audio_onsets(pcm, SAMPLE_RATE_HZ)
-        if onsets:
-            times = ", ".join(f"{start_s + onset:.2f}" for onset in onsets)
-            notes.append(f"audio onsets: {times} s")
+        wav_b64, audio_notes = _clip(pcm, (start_s, end_s), info)
+        notes.extend(audio_notes)
     return ReadResult(
         start_s=start_s, end_s=end_s, frames=frames, wav_b64=wav_b64, notes=tuple(notes)
     )
 
 
+def _frame_notes(
+    frames: tuple[Frame, ...], span_s: tuple[float, float], info: VideoInfo
+) -> list[str]:
+    """Notes on frames missing from the start of the range."""
+    start_s, end_s = span_s
+    if not frames:
+        return [f"no frame could be read between {start_s:.2f} and {end_s:.2f} s"]
+    late_s = frames[0].t_s - start_s
+    if info.fps > 0 and late_s > 1 / info.fps + SELECT_TOLERANCE_S:
+        return [f"the first frame read is at {frames[0].t_s:.2f} s, {late_s:.2f} s into the range"]
+    return []
+
+
+def _clip(pcm: bytes, span_s: tuple[float, float], info: VideoInfo) -> tuple[str | None, list[str]]:
+    """The base64 WAV of the range and its notes, from PCM whose sample 0 is the range's start.
+
+    The PCM ends where the audio stream ends; the clip is padded with silence to the range's end.
+    """
+    start_s, end_s = span_s
+    audio_from_s = max(start_s, info.audio_start_s)
+    audio_to_s = min(end_s, start_s + len(pcm) // BYTES_PER_SAMPLE / SAMPLE_RATE_HZ)
+    if audio_to_s - audio_from_s < AUDIO_COVERAGE_TOLERANCE_S:
+        return None, [f"no audio between {start_s:.2f} and {end_s:.2f} s"]
+    notes = []
+    gaps_s = (audio_from_s - start_s, end_s - audio_to_s)
+    if max(gaps_s) > AUDIO_COVERAGE_TOLERANCE_S:
+        notes.append(f"audio covers {audio_from_s:.2f} to {audio_to_s:.2f} s")
+    span_bytes = round((end_s - start_s) * SAMPLE_RATE_HZ) * BYTES_PER_SAMPLE
+    pcm = pcm[:span_bytes] + bytes(max(0, span_bytes - len(pcm)))
+    onsets = audio_onsets(pcm, SAMPLE_RATE_HZ)
+    if onsets:
+        notes.append(f"audio onsets: {', '.join(f'{start_s + t:.2f}' for t in onsets)} s")
+    else:
+        notes.append("no audio onsets found")
+    return base64.b64encode(_wav_bytes(pcm)).decode("ascii"), notes
+
+
 def _start_frames(
     path: Path, request: ReadRequest, ffmpeg: str, info: VideoInfo, span_s: tuple[float, float]
-) -> _Process:
+) -> ChildProcess:
     """Start the ffmpeg process that writes the JPEG frames of a range to stdout.
 
     `-copyts` keeps the file's own timestamps. `-ss` and `-to` count from the file's start time.
     """
     start_s, end_s = span_s
+    seek_s = start_s
+    if info.container in SEEK_MARGIN_CONTAINERS:
+        seek_s = max(info.start_s, start_s - SEEK_MARGIN_S)
     packet_filter = (
-        ["-bsf:v", _packet_filter(request, start_s)] if info.codec in INTRA_CODECS else []
+        ["-bsf:v", _packet_filter(request, start_s)] if _can_drop_packets(info, ffmpeg) else []
     )
     command = [
         ffmpeg,
@@ -178,14 +152,15 @@ def _start_frames(
         "-copyts",
         *packet_filter,
         "-ss",
-        f"{start_s - info.start_s:.6f}",
+        f"{seek_s - info.start_s:.6f}",
         "-to",
         f"{end_s - info.start_s:.6f}",
         "-i",
         str(path),
-        "-an",
+        "-map",
+        f"0:{info.video_stream}",
         "-vf",
-        _frame_filter(request, start_s),
+        _frame_filter(request, span_s),
         "-fps_mode",
         "passthrough",
         "-f",
@@ -197,18 +172,34 @@ def _start_frames(
         "-",
     ]
     frame_count = math.ceil((end_s - start_s) * request.fps) + 2
-    return _Process(command, frame_count * FRAME_CEILING_BYTES, str(path))
+    return ChildProcess(
+        command,
+        limit_bytes=frame_count * FRAME_CEILING_BYTES,
+        timeout_s=PROCESS_TIMEOUT_S,
+        label=str(path),
+    )
 
 
-def _frame_filter(request: ReadRequest, start_s: float) -> str:
+def _can_drop_packets(info: VideoInfo, ffmpeg: str) -> bool:
+    """Whether the packet filter gives the same frames as decoding every packet."""
+    if info.codec not in INTRA_CODECS or not info.is_constant_rate:
+        return False
+    version = ffmpeg_version(ffmpeg)
+    return version is not None and version >= PACKET_FILTER_MIN_VERSION
+
+
+def _frame_filter(request: ReadRequest, span_s: tuple[float, float]) -> str:
     """The ffmpeg filter chain: pick frames at `fps`, crop, fit to `size` and report times.
 
-    The range from `start_s` is cut into steps of `1 / fps`, and the first frame in each step is
-    picked. A step with no frame gives no frame.
+    Frames outside the range are dropped. The range is cut into steps of `1 / fps`, and the
+    first frame in each step is picked. A step with no frame gives no frame.
     """
-    step = f"floor((t-({start_s:.6f}))*{request.fps:g}+{SELECT_TOLERANCE_S * request.fps:.6f})"
+    start_s, end_s = span_s
+    tolerance = SELECT_TOLERANCE_S
+    is_in_range = f"gte(t,{start_s - tolerance:.6f})*lt(t,{end_s - tolerance:.6f})"
+    step = f"floor((t-({start_s:.6f}))*{request.fps:g}+{tolerance * request.fps:.6f})"
     previous = step.replace("(t-", "(prev_selected_t-")
-    chain = [f"select='isnan(prev_selected_t)+gt({step},{previous})'"]
+    chain = [f"select='{is_in_range}*(isnan(prev_selected_t)+gt({step},{previous}))'"]
     if request.crop:
         x, y, w, h = request.crop
         chain.append(f"crop=iw*{w}:ih*{h}:iw*{x}:ih*{y}")
@@ -224,7 +215,7 @@ def _packet_filter(request: ReadRequest, start_s: float) -> str:
     """An input bitstream filter that drops packets `select` would not pick, before decoding.
 
     A packet is kept when a step boundary falls less than one packet duration before it, or when
-    its duration is unknown. Only valid for codecs in `INTRA_CODECS`.
+    its duration is unknown. Only valid when `_can_drop_packets` holds.
     """
     interval_s = 1 / request.fps
     offset = f"pts*tb-({start_s:.6f})+{SELECT_TOLERANCE_S}"
@@ -232,11 +223,15 @@ def _packet_filter(request: ReadRequest, start_s: float) -> str:
     return f"noise=drop={drop}"
 
 
-def _start_audio(path: Path, ffmpeg: str, info: VideoInfo, span_s: tuple[float, float]) -> _Process:
+def _start_audio(
+    path: Path, ffmpeg: str, info: VideoInfo, span_s: tuple[float, float]
+) -> ChildProcess:
     """Start the ffmpeg process that writes a range as 16 kHz mono PCM to stdout.
 
-    A seek under 50 ms into the file is applied after decoding: an input seek that close to the
-    start drops the leading samples of an AAC stream and shifts the rest earlier.
+    Sample 0 is the range's start: when the audio stream starts later, the gap is filled with
+    silence. The output ends where the range or the audio stream ends. A seek under 50 ms into
+    the file is applied after decoding: an input seek that close to the start drops the leading
+    samples of an AAC stream and shifts the rest earlier.
     """
     start_s, end_s = span_s
     offset = f"{start_s - info.start_s:.6f}"
@@ -253,7 +248,10 @@ def _start_audio(path: Path, ffmpeg: str, info: VideoInfo, span_s: tuple[float, 
         *output_seek,
         "-t",
         f"{end_s - start_s:.6f}",
-        "-vn",
+        "-map",
+        f"0:{info.audio_stream}",
+        "-af",
+        "aresample=async=1:first_pts=0",
         "-ac",
         "1",
         "-ar",
@@ -263,10 +261,15 @@ def _start_audio(path: Path, ffmpeg: str, info: VideoInfo, span_s: tuple[float, 
         "-",
     ]
     limit_bytes = math.ceil((end_s - start_s) * SAMPLE_RATE_HZ * BYTES_PER_SAMPLE)
-    return _Process(command, limit_bytes + AUDIO_MARGIN_BYTES, str(path))
+    return ChildProcess(
+        command,
+        limit_bytes=limit_bytes + AUDIO_MARGIN_BYTES,
+        timeout_s=PROCESS_TIMEOUT_S,
+        label=str(path),
+    )
 
 
-def _collect_frames(job: _Process) -> tuple[Frame, ...]:
+def _collect_frames(job: ChildProcess) -> tuple[Frame, ...]:
     """The frames the process wrote, each paired with its time from the `showinfo` lines."""
     data, stderr = job.finish()
     times_s = [float(match) for match in SHOWINFO_PATTERN.findall(stderr)]

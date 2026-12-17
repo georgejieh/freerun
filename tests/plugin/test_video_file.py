@@ -6,19 +6,28 @@ import io
 import math
 import re
 import struct
+import subprocess
 import time
 import wave
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from freerun.plugin import video_file
 from freerun.plugin.probe import probe
 from freerun.plugin.read_request import ReadRequest
 from freerun.plugin.results import Frame, ReadResult
-from freerun.plugin.video_file import audio_onsets, read_video_file, split_jpegs
+from freerun.plugin.video_file import (
+    SHOWINFO_PATTERN,
+    audio_onsets,
+    read_video_file,
+    split_jpegs,
+)
 
 RATE_HZ = 16_000
 SOF_MARKERS = {0xC0, 0xC1, 0xC2}
+# One frame at 30 fps: the most a time may be off.
+FRAME_30_S = 0.034
 
 
 BASE_REQUEST = ReadRequest(
@@ -30,7 +39,6 @@ BASE_REQUEST = ReadRequest(
     crop=None,
     has_frames=True,
     has_audio=False,
-    skip_unchanged=False,
 )
 
 
@@ -125,7 +133,7 @@ def test_frame_count_follows_fps(media: dict[str, Path], ffmpeg: str, ffprobe: s
     result = read_file(media["count.mp4"], request(0.0, 10.0, fps=2.0), ffmpeg, ffprobe=ffprobe)
     assert len(result.frames) == 20
     gaps = [b.t_s - a.t_s for a, b in zip(result.frames, result.frames[1:], strict=False)]
-    assert gaps == pytest.approx([0.5] * 19, abs=0.04)
+    assert gaps == pytest.approx([0.5] * 19, abs=FRAME_30_S)
     assert result.wav_b64 is None
 
 
@@ -140,7 +148,7 @@ def test_frame_timestamps_are_source_times(
     start_s, end_s = span_s
     result = read_file(media[name], request(start_s, end_s, fps=10.0), ffmpeg, ffprobe=ffprobe)
     times_s = [frame.t_s for frame in result.frames]
-    assert times_s == pytest.approx([start_s + 0.1 * i for i in range(5)], abs=0.04)
+    assert times_s == pytest.approx([start_s + 0.1 * i for i in range(5)], abs=FRAME_30_S)
     assert (result.start_s, result.end_s) == span_s
 
 
@@ -235,6 +243,7 @@ def test_wav_is_16_khz_mono_and_matches_the_range(
         assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, RATE_HZ)
         assert wav.getnframes() / RATE_HZ == pytest.approx(2.5, abs=0.05)
     assert not any(note.startswith("audio onsets") for note in result.notes)
+    assert "no audio onsets found" in result.notes
 
 
 @pytest.mark.media
@@ -265,13 +274,19 @@ def test_range_outside_the_file_raises(media: dict[str, Path], ffmpeg: str, ffpr
 
 @pytest.mark.media
 @pytest.mark.parametrize("fps", [1.0, 7.0, 10.0, 60.0])
+@pytest.mark.parametrize(
+    "case",
+    [("loop60.avi", 0.25, 1.9), ("vfr_mjpeg.mkv", 0.25, 7.5), ("vfr_mjpeg.mov", 0.25, 7.5)],
+    ids=lambda case: case[0],
+)
 def test_packet_filter_keeps_the_frames_select_picks(
-    media: dict[str, Path], ffmpeg: str, ffprobe: str, fps: float
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, case: tuple[str, float, float], fps: float
 ) -> None:
-    path = media["loop60.avi"]
+    name, *span_s = case
+    path = media[name]
     info = probe(path, ffprobe)
     assert info.codec == "mjpeg"
-    read = request(0.25, 1.9, fps=fps)
+    read = request(*span_s, fps=fps)
     filtered = read_video_file(path, read, ffmpeg, info=info)
     decoded = read_video_file(path, read, ffmpeg, info=replace(info, codec=""))
     assert [f.t_s for f in filtered.frames] == [f.t_s for f in decoded.frames]
@@ -279,7 +294,215 @@ def test_packet_filter_keeps_the_frames_select_picks(
 
 
 @pytest.mark.media
+def test_packet_filter_is_skipped_before_ffmpeg_7(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands = record_commands(monkeypatch)
+    monkeypatch.setattr(video_file, "ffmpeg_version", lambda _: (6, 1))
+    path = media["loop60.avi"]
+    result = read_video_file(path, request(0.25, 1.9, fps=7.0), ffmpeg, info=probe(path, ffprobe))
+    assert len(result.frames) == 12
+    assert all("-bsf:v" not in command for command in commands)
+
+
+@pytest.mark.media
 def test_each_step_gives_its_first_frame(media: dict[str, Path], ffmpeg: str, ffprobe: str) -> None:
     result = read_file(media["count.mp4"], request(0.0, 2.0, fps=7.0), ffmpeg, ffprobe=ffprobe)
     times = [round(frame.t_s * 30) for frame in result.frames]
     assert times == [math.ceil(k * 30 / 7 - 1e-9) for k in range(14)]
+
+
+def record_commands(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Commands of every child process started from now on."""
+    commands: list[list[str]] = []
+    real_popen = subprocess.Popen
+
+    def recording_popen(command: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        commands.append(command)
+        return real_popen(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
+    return commands
+
+
+def record_processes(monkeypatch: pytest.MonkeyPatch) -> list[subprocess.Popen[bytes]]:
+    """Every ffmpeg and ffprobe process started from now on."""
+    processes: list[subprocess.Popen[bytes]] = []
+    real_popen = subprocess.Popen
+
+    def recording_popen(command: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        process = real_popen(command, **kwargs)
+        if Path(command[0]).stem.lower() in {"ffmpeg", "ffprobe"}:
+            processes.append(process)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
+    return processes
+
+
+def test_showinfo_pattern_reads_exponents() -> None:
+    line = "[Parsed_showinfo_3 @ 0x1] n:   0 pts:      1 pts_time:1.11111e-05 duration: 1"
+    assert [float(t) for t in SHOWINFO_PATTERN.findall(line)] == [1.11111e-05]
+
+
+@pytest.mark.media
+@pytest.mark.parametrize(
+    ("span_s", "beeps_s"),
+    [
+        ((0.0, 7.0), [1.3, 3.3, 5.3]),
+        ((0.02, 4.0), [1.3, 3.3]),
+        ((0.5, 4.0), [1.3, 3.3]),
+        ((2.9, 3.6), [3.3]),
+    ],
+)
+def test_onsets_of_a_late_audio_stream_are_in_file_time(
+    media: dict[str, Path],
+    ffmpeg: str,
+    ffprobe: str,
+    span_s: tuple[float, float],
+    beeps_s: list[float],
+) -> None:
+    result = read_file(
+        media["late_audio.mp4"],
+        request(*span_s, has_frames=False, has_audio=True),
+        ffmpeg,
+        ffprobe=ffprobe,
+    )
+    assert onset_times(result.notes) == pytest.approx(beeps_s, abs=FRAME_30_S)
+    with wave.open(io.BytesIO(base64.b64decode(result.wav_b64))) as wav:
+        assert wav.getnframes() == round((span_s[1] - span_s[0]) * RATE_HZ)
+
+
+@pytest.mark.media
+def test_audio_that_starts_late_is_noted(media: dict[str, Path], ffmpeg: str, ffprobe: str) -> None:
+    result = read_file(
+        media["late_audio.mp4"],
+        request(0.0, 7.0, has_frames=False, has_audio=True),
+        ffmpeg,
+        ffprobe=ffprobe,
+    )
+    note = next(n for n in result.notes if n.startswith("audio covers"))
+    assert re.fullmatch(r"audio covers 0\.(2[89]|30) to 6\.(49|50|51) s", note)
+
+
+@pytest.mark.media
+def test_audio_that_ends_early_is_padded_and_noted(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str
+) -> None:
+    result = read_file(
+        media["late_audio.mp4"],
+        request(5.0, 7.0, has_frames=False, has_audio=True),
+        ffmpeg,
+        ffprobe=ffprobe,
+    )
+    note = next(n for n in result.notes if n.startswith("audio covers"))
+    assert re.fullmatch(r"audio covers 5\.00 to 6\.(49|50|51) s", note)
+    with wave.open(io.BytesIO(base64.b64decode(result.wav_b64))) as wav:
+        assert wav.getnframes() == 2 * RATE_HZ
+
+
+@pytest.mark.media
+def test_range_without_audio_gets_a_note_and_no_clip(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str
+) -> None:
+    result = read_file(
+        media["loop60.avi"],
+        request(2.005, 2.0167, has_frames=False, has_audio=True),
+        ffmpeg,
+        ffprobe=ffprobe,
+    )
+    assert result.wav_b64 is None
+    assert any(note.startswith("no audio between 2.00") for note in result.notes)
+
+
+@pytest.mark.media
+@pytest.mark.parametrize("offset_s", [0.5, 2.5, 3.0, 5.1])
+def test_frames_of_a_transport_stream_lie_in_the_range(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, offset_s: float
+) -> None:
+    path = media["gop2.ts"]
+    info = probe(path, ffprobe)
+    start_s = info.start_s + offset_s
+    result = read_video_file(path, request(start_s, start_s + 1.0, fps=10.0), ffmpeg, info=info)
+    times_s = [frame.t_s for frame in result.frames]
+    assert times_s == pytest.approx([start_s + 0.1 * i for i in range(10)], abs=FRAME_30_S)
+    assert not any(note.startswith("the first frame") for note in result.notes)
+
+
+@pytest.mark.media
+def test_late_first_frame_is_noted(media: dict[str, Path], ffmpeg: str, ffprobe: str) -> None:
+    path = media["gop2.ts"]
+    info = replace(probe(path, ffprobe), container="")
+    start_s = info.start_s + 2.5
+    result = read_video_file(path, request(start_s, start_s + 2.0, fps=10.0), ffmpeg, info=info)
+    assert result.frames
+    assert all(start_s <= frame.t_s < start_s + 2.0 for frame in result.frames)
+    first_s = result.frames[0].t_s
+    assert first_s > start_s + 0.5
+    late_s = first_s - start_s
+    assert f"the first frame read is at {first_s:.2f} s, {late_s:.2f} s into the range" in (
+        result.notes
+    )
+
+
+@pytest.mark.media
+def test_reads_decode_the_first_video_and_audio_streams(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str
+) -> None:
+    result = read_file(
+        media["multi_stream.mp4"],
+        request(0.0, 2.0, fps=1.0, has_audio=True),
+        ffmpeg,
+        ffprobe=ffprobe,
+    )
+    assert jpeg_size(result.frames[0]) == (320, 180)
+    assert onset_times(result.notes) == pytest.approx([1.0], abs=FRAME_30_S)
+
+
+@pytest.mark.media
+def test_timeout_says_to_shorten_the_range_or_lower_fps(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(video_file, "PROCESS_TIMEOUT_S", 0.001)
+    with pytest.raises(
+        ValueError, match=r"took longer than 0.001 s.*read a shorter range or lower fps"
+    ):
+        read_file(media["count.mp4"], request(0.0, 10.0), ffmpeg, ffprobe=ffprobe)
+
+
+@pytest.mark.media
+def test_output_past_the_ceiling_stops_the_read(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(video_file, "FRAME_CEILING_BYTES", 100)
+    with pytest.raises(ValueError, match="passed 1200 bytes"):
+        read_file(media["count.mp4"], request(0.0, 5.0), ffmpeg, ffprobe=ffprobe)
+
+
+@pytest.mark.media
+@pytest.mark.parametrize(
+    "change",
+    [None, ("PROCESS_TIMEOUT_S", 0.001), ("FRAME_CEILING_BYTES", 100)],
+    ids=["success", "timeout", "sibling failure"],
+)
+def test_every_process_is_reaped_and_its_pipes_closed(
+    media: dict[str, Path],
+    ffmpeg: str,
+    ffprobe: str,
+    monkeypatch: pytest.MonkeyPatch,
+    change: tuple[str, float] | None,
+) -> None:
+    info = probe(media["count.mp4"], ffprobe)
+    processes = record_processes(monkeypatch)
+    if change:
+        monkeypatch.setattr(video_file, *change)
+    read = request(0.0, 5.0, has_audio=True)
+    try:
+        read_video_file(media["count.mp4"], read, ffmpeg, info=info)
+    except ValueError:
+        assert change is not None
+    assert len(processes) == 2
+    for process in processes:
+        assert process.returncode is not None
+        assert process.stdout.closed
+        assert process.stderr.closed
