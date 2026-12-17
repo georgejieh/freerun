@@ -1,6 +1,6 @@
 # Glossary
 
-Every name that crosses a file means one thing, in Python, Rust, the wire protocol and the documents. A new shared name is added here in the same change that introduces it. Two different things never share a name.
+Each name used in more than one file means one thing in Python, Rust, the wire protocol and the documents. A new shared name is added here in the same change that introduces it. Two different things never share a name.
 
 | Name | Meaning |
 | --- | --- |
