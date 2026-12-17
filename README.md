@@ -8,19 +8,38 @@ Uses include playtesting a game you are building, reviewing a music video, follo
 
 ## Status
 
-Early development. There is nothing to install yet. The design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Early development. The design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Watching video files works today; the rest is not started.
 
 | Part | State |
 | --- | --- |
-| Watching video files | Not started |
-| Recording and the replay buffer (Windows) | Not started |
-| Acting and watching | Not started |
+| Watching video files (`freerun_metadata`, `freerun_read`) | Works |
+| Playtesting a Godot game from a recorded run (addon and skills) | Works |
+| Recording and the replay buffer (Windows): live screen and live audio | Not started |
+| Acting on the computer and watching the result | Not started |
 | Watching alongside you, overlays, voice | Not started |
 | macOS and Linux | Not started |
 
+## Install
+
+Install the plugin from this repository with Hermes, then enable it:
+
+```bash
+hermes plugins install georgejieh/freerun
+hermes plugins enable freerun
+```
+
+To work on the plugin, link a checkout into a separate development Hermes home instead. [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) describes `scripts/dev_link.py`.
+
+The plugin adds two tools and two skills:
+
+- `freerun_metadata` returns the duration, size, frame rate and audio presence of a video file.
+- `freerun_read` returns frames and audio from a range of a video file, at the frame rate, size and crop the agent chooses. A read returns at most 50 frames.
+- The `freerun:video-review` skill describes how to review a video. The `freerun:playtest` skill describes how to record and review a repeatable run of a Godot game.
+
 ## Requirements
 
-- Hermes Agent with a model that accepts image input. Sound needs a model that also accepts audio input, such as GPT-6.3 Astra through a ChatGPT sign-in.
+- Hermes Agent 1.0.4 or later, the version freerun is tested with, and a model that accepts image input. Sound needs a model that also accepts audio input, such as GPT-6.3 Astra through a ChatGPT sign-in.
+- `ffmpeg` and `ffprobe` on `PATH`. ffmpeg 7.0 or later reads the intra-only video that Godot records (MJPEG) fastest; older versions work and are slower.
 - Windows 10 version 2004 or later first; macOS and Linux later.
 
 ## Contributing
