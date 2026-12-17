@@ -13,6 +13,7 @@ import argparse
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -281,15 +282,20 @@ FIXTURES: dict[str, Callable[[str, Path], None]] = {
 
 
 def make_all(out_dir: Path, ffmpeg: str) -> dict[str, Path]:
-    """Build every missing fixture in `out_dir` and return all fixture paths by name."""
+    """Build every missing fixture in `out_dir` and return all fixture paths by name.
+
+    Each fixture and its intermediate files are built in a private temporary folder; only the
+    finished file is moved into `out_dir`.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     paths: dict[str, Path] = {}
     for name, make in FIXTURES.items():
         path = out_dir / name
         if not path.exists():
-            partial = path.with_name(f"partial_{name}")
-            make(ffmpeg, partial)
-            partial.replace(path)
+            with tempfile.TemporaryDirectory() as scratch:
+                built = Path(scratch) / name
+                make(ffmpeg, built)
+                shutil.move(built, path)
         paths[name] = path
     return paths
 
