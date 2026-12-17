@@ -15,7 +15,7 @@ from bisect import bisect_left, insort
 from collections import deque
 from pathlib import Path
 
-from .probe import VideoInfo, probe
+from .probe import VideoInfo
 from .read_request import ReadRequest
 from .results import Frame, ReadResult
 
@@ -114,12 +114,14 @@ def _environment() -> dict[str, str]:
     return environment
 
 
-def read_video_file(path: Path, request: ReadRequest, ffmpeg: str, *, ffprobe: str) -> ReadResult:
+def read_video_file(
+    path: Path, request: ReadRequest, ffmpeg: str, *, info: VideoInfo
+) -> ReadResult:
     """Frames and audio of `path` over the request's range, labelled with times in the file.
 
-    The range is clamped to the file's own timeline, which starts at `VideoInfo.start_s`.
+    `info` is the file's probe result. The range is clamped to the file's own timeline, which
+    starts at `VideoInfo.start_s`.
     """
-    info = probe(path, ffprobe)
     start_s = max(request.start_s, info.start_s)
     end_s = min(request.end_s, info.start_s + info.duration_s)
     if end_s <= start_s:

@@ -1,0 +1,105 @@
+"""Tests for registering freerun with Hermes."""
+
+import dataclasses
+import importlib.util
+import json
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+from freerun.plugin import schemas
+from freerun.plugin.registration import TOOLSET, register
+from freerun.plugin.settings import Settings
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def manifest() -> dict[str, object]:
+    """plugin.yaml read as flat keys and lists; enough for the fields these tests check."""
+    fields: dict[str, object] = {}
+    key = ""
+    for line in (ROOT / "plugin.yaml").read_text(encoding="utf-8").splitlines():
+        if line.startswith("  - ") and key:
+            fields.setdefault(key, []).append(line[4:].strip())
+        elif line and not line.startswith(" "):
+            key, _, value = line.partition(":")
+            value = value.split(" #")[0].strip()
+            if value:
+                fields[key] = value
+    return fields
+
+
+def test_register_registers_declared_tools(fake_ctx: object) -> None:
+    register(fake_ctx)
+    assert sorted(fake_ctx.tools) == sorted(manifest()["provides_tools"])
+    assert {entry["toolset"] for entry in fake_ctx.tools.values()} == {TOOLSET}
+
+
+def test_register_registers_declared_hooks(fake_ctx: object) -> None:
+    register(fake_ctx)
+    assert sorted(fake_ctx.hooks) == sorted(manifest()["provides_hooks"])
+
+
+@pytest.mark.parametrize("schema", [schemas.METADATA, schemas.READ])
+def test_every_tool_schema_is_an_object_with_required_fields(schema: dict[str, object]) -> None:
+    parameters = schema["parameters"]
+    assert parameters["type"] == "object"
+    assert set(parameters["required"]) <= set(parameters["properties"])
+    assert schema["description"]
+
+
+def test_tool_schemas_match_their_names(fake_ctx: object) -> None:
+    register(fake_ctx)
+    for name, entry in fake_ctx.tools.items():
+        assert entry["schema"]["name"] == name
+
+
+def test_register_reads_settings(fake_ctx: object) -> None:
+    fake_ctx.config = {"read_size": 512}
+    register(fake_ctx)
+    assert fake_ctx.tools["freerun_read"]["handler"].__self__._settings.read_size == 512
+
+
+def test_every_skill_is_registered(fake_ctx: object) -> None:
+    register(fake_ctx)
+    folders = {path.parent.name for path in (ROOT / "skills").glob("*/SKILL.md")}
+    assert folders
+    assert set(fake_ctx.skills) == folders
+    for name, path in fake_ctx.skills.items():
+        assert f"name: {name}\n" in path.read_text(encoding="utf-8")
+
+
+def test_package_root_exposes_register() -> None:
+    spec = importlib.util.spec_from_file_location(
+        "freerun_root", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)]
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    assert callable(module.register)
+
+
+def test_plugin_yaml_version_matches_release_manifest() -> None:
+    released = json.loads((ROOT / ".release-please-manifest.json").read_text())["."]
+    if released == "0.0.0":
+        pytest.skip("no release yet")
+    assert manifest()["version"] == released
+
+
+def test_config_schema_covers_every_setting() -> None:
+    text = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
+    schema_keys = {
+        line.split(":")[0].strip()
+        for line in text.split("config_schema:")[1].splitlines()
+        if line.startswith("  ")
+    }
+    assert schema_keys == {field.name for field in dataclasses.fields(Settings)}
+
+
+def test_pyproject_declares_no_dependencies() -> None:
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    assert "project" not in pyproject
+    assert "build-system" not in pyproject
