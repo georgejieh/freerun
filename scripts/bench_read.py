@@ -6,10 +6,10 @@ The request matches the file-read row of docs/perf.md: 10 s at 10 fps, 768 px, w
 the Codex route. Two 30 s sources are built once into .cache/bench/: MPEG-4 at 30 fps, and MJPEG
 at 60 fps with PCM audio, the format Godot's Movie Maker writes.
 
-For that read and for a default read (only `source`), it also prints the media size as Hermes
-counts it (each image's data URL plus the base64 clip) and two estimates of the image tokens:
-OpenAI's patch formula for its current models (32 px patches, times 1.2, from the "Images and
-vision" guide), and Hermes's flat 1,500 tokens per image before it learns a provider's price
+For that read and for a default read (only `source`), it also prints the media size (each
+image's data URL, as Hermes counts images, plus the base64 clip) and two estimates of the image
+tokens: OpenAI's patch formula for GPT-5.2 and later (32 px patches, times 1.2, from the "Images
+and vision" guide), and Hermes's flat 1,500 tokens per image before it learns a model's price
 (`DEFAULT_IMAGE_TOKEN_COST` in Hermes's `agent/image_token_cost.py`).
 """
 

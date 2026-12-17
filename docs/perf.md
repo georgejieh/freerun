@@ -16,11 +16,11 @@ The paths a user waits on, the time or space each may take, and what was last me
 
 ## Size of a read
 
-`scripts/bench_read.py` also prints what a read adds to a request. Bytes are counted as Hermes counts them: the length of each image's data URL, plus the base64 clip. Image tokens are estimated two ways: OpenAI's patch formula for its current models, which counts the 32 px patches that cover an image and multiplies by 1.2 (the "Images and vision" guide), and the flat 1,500 tokens per image that Hermes assumes before it learns a provider's price (`DEFAULT_IMAGE_TOKEN_COST` in Hermes's `agent/image_token_cost.py`).
+`scripts/bench_read.py` also prints what a read adds to a request. Bytes are the length of each image's data URL, which is how Hermes counts images against its per-request budget, plus the base64 clip, which Hermes does not count there. Image tokens are estimated two ways. The first is OpenAI's patch formula for GPT-5.2 and later models, which counts the 32 px patches that cover an image and multiplies by 1.2 (the "Images and vision" guide); it assumes the model does not shrink the image first, and billing can differ by a token. The second is the flat 1,500 tokens per image that Hermes assumes before it learns a model's price (`DEFAULT_IMAGE_TOKEN_COST` in Hermes's `agent/image_token_cost.py`).
 
 | Read of the 1080p file, Codex route | Frames | Bytes | Image tokens, OpenAI patches | Image tokens, Hermes flat |
 | --- | --- | --- | --- | --- |
 | Default read: only `source`, so the last 10 s at 2 fps, 768 px, with audio | 20 | 0.96 MB | 8,080 | 30,000 |
-| 10 s at 10 fps, 768 px, with audio | 50 | 1.78 MB | 20,200 | 75,000 |
+| 10 s at 10 fps, 768 px, with audio; the frame cap lowers it to 5 fps | 50 | 1.78 MB | 20,200 | 75,000 |
 
-One read may return at most 50 frames and 12,000,000 bytes, half of what Hermes keeps in one request when no image is above 2000 px on a side (100 images and 24,000,000 bytes), so two reads fit in one request.
+One read may return at most 50 frames and 12,000,000 bytes. Hermes starts dropping older images from a request above 100 images or 24,000,000 bytes of image data URLs, when every image is at most 2000 px on a side. Two full reads therefore stay within those limits, as long as other images in the request, such as the user's uploads, leave room for them.
