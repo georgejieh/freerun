@@ -25,6 +25,7 @@ class VideoInfo:
     has_audio: bool
     start_s: float
     rotation: int
+    codec: str = ""
 
 
 def find_tool(name: str) -> str | None:
@@ -74,6 +75,7 @@ def probe(path: Path, ffprobe: str) -> VideoInfo:
         has_audio=any(s.get("codec_type") == "audio" for s in streams),
         start_s=float(file_format.get("start_time") or 0.0),
         rotation=rotation,
+        codec=str(video.get("codec_name") or ""),
     )
 
 

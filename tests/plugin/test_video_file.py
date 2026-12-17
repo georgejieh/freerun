@@ -261,3 +261,25 @@ def test_unreadable_file_raises_naming_the_path(
 def test_range_outside_the_file_raises(media: dict[str, Path], ffmpeg: str, ffprobe: str) -> None:
     with pytest.raises(ValueError, match=r"count\.mp4"):
         read_file(media["count.mp4"], request(20.0, 30.0), ffmpeg, ffprobe=ffprobe)
+
+
+@pytest.mark.media
+@pytest.mark.parametrize("fps", [1.0, 7.0, 10.0, 60.0])
+def test_packet_filter_keeps_the_frames_select_picks(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, fps: float
+) -> None:
+    path = media["loop60.avi"]
+    info = probe(path, ffprobe)
+    assert info.codec == "mjpeg"
+    read = request(0.25, 1.9, fps=fps)
+    filtered = read_video_file(path, read, ffmpeg, info=info)
+    decoded = read_video_file(path, read, ffmpeg, info=replace(info, codec=""))
+    assert [f.t_s for f in filtered.frames] == [f.t_s for f in decoded.frames]
+    assert [f.jpeg_b64 for f in filtered.frames] == [f.jpeg_b64 for f in decoded.frames]
+
+
+@pytest.mark.media
+def test_each_step_gives_its_first_frame(media: dict[str, Path], ffmpeg: str, ffprobe: str) -> None:
+    result = read_file(media["count.mp4"], request(0.0, 2.0, fps=7.0), ffmpeg, ffprobe=ffprobe)
+    times = [round(frame.t_s * 30) for frame in result.frames]
+    assert times == [math.ceil(k * 30 / 7 - 1e-9) for k in range(14)]
