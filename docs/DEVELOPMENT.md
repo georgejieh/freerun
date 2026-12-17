@@ -22,6 +22,7 @@ Run them from the repository root.
 | `python scripts/check.py` | Every check CI runs: formatting, lint, the text rules and the tests. Exits non-zero on the first failure |
 | `python scripts/check.py --fix` | Formats and applies safe lint fixes first, then checks |
 | `python -m pytest` | The Python tests alone |
+| `python scripts/make_fixtures.py` | Builds the test videos in `.cache/fixtures/` from ffmpeg's test sources. The tests build them on first use; tests that need ffmpeg are skipped without it, and fail in CI |
 
 ## Contributing a change
 

@@ -26,6 +26,8 @@ convention = "google"
 "tests/**" = ["S101", "S603", "S607", "D103", "PLR2004", "ANN201"]
 "scripts/**" = ["S603", "S607"]
 "__init__.py" = ["N999"]
+# These modules start ffmpeg and ffprobe with argument lists, never through a shell.
+"plugin/{probe,video_file}.py" = ["S603"]
 
 [tool.ruff.format]
 quote-style = "double"

@@ -1,0 +1,198 @@
+"""Generate the media fixtures the tests read, from ffmpeg's test sources.
+
+Usage: python scripts/make_fixtures.py [--out DIR]
+
+Every fixture is built from fixed settings, so two runs give the same timing and layout. Built-in
+encoders only (MPEG-4 part 2, MJPEG, AAC, PCM), so any ffmpeg build works. A fixture that already
+exists is kept.
+"""
+
+import argparse
+import shutil
+import subprocess
+import sys
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_OUT = ROOT / ".cache" / "fixtures"
+TIMEOUT_S = 120
+
+VIDEO = ("-c:v", "mpeg4", "-q:v", "4", "-pix_fmt", "yuv420p")
+AUDIO = ("-c:a", "aac", "-b:a", "96k")
+# The `av_offset.mp4` flashes and beeps: white frames at 1, 3 and 5 s, beeps 300 ms later.
+FLASH_TIMES_S = (1.0, 3.0, 5.0)
+BEEP_DELAY_S = 0.3
+TRUNCATED_FRACTION = 0.4
+
+
+def run_ffmpeg(ffmpeg: str, *args: str) -> None:
+    """Run ffmpeg quietly and raise with its error text when it fails."""
+    command = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", *args]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=TIMEOUT_S, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed: {' '.join(command)}\n{result.stderr}")
+
+
+def lavfi(source: str) -> tuple[str, ...]:
+    """Input arguments for one lavfi test source."""
+    return ("-f", "lavfi", "-i", source)
+
+
+def make_count(ffmpeg: str, out: Path) -> None:
+    """10 s, 640x360, 30 fps test pattern with a frame counter and a 440 Hz tone."""
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc=size=640x360:rate=30:duration=10"),
+        *lavfi("sine=frequency=440:sample_rate=48000:duration=10"),
+        *VIDEO,
+        *AUDIO,
+        "-shortest",
+        str(out),
+    )
+
+
+def make_silent(ffmpeg: str, out: Path) -> None:
+    """2 s test pattern with no audio stream."""
+    run_ffmpeg(ffmpeg, *lavfi("testsrc=size=640x360:rate=30:duration=2"), *VIDEO, str(out))
+
+
+def make_portrait(ffmpeg: str, out: Path) -> None:
+    """2 s, 360x640 test pattern with a tone."""
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc=size=360x640:rate=30:duration=2"),
+        *lavfi("sine=frequency=440:sample_rate=48000:duration=2"),
+        *VIDEO,
+        *AUDIO,
+        "-shortest",
+        str(out),
+    )
+
+
+def make_rotated(ffmpeg: str, out: Path) -> None:
+    """2 s, 640x360 stream stored with 90 degree display rotation, so it shows as 360x640."""
+    landscape = out.with_name("rotated_source.mp4")
+    run_ffmpeg(ffmpeg, *lavfi("testsrc=size=640x360:rate=30:duration=2"), *VIDEO, str(landscape))
+    run_ffmpeg(ffmpeg, "-display_rotation", "90", "-i", str(landscape), "-c", "copy", str(out))
+    landscape.unlink()
+
+
+def make_vfr(ffmpeg: str, out: Path) -> None:
+    """Variable frame rate: 60 frames at 30 fps, then 60 frames at 10 fps (8 s in all)."""
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc=size=640x360:rate=30:duration=4"),
+        "-vf",
+        "setpts='if(lt(N,60),N/30,2+(N-60)/10)/TB'",
+        "-fps_mode",
+        "passthrough",
+        *VIDEO,
+        str(out),
+    )
+
+
+def make_offset(ffmpeg: str, out: Path) -> None:
+    """3 s test pattern and tone whose streams start at 1.5 s."""
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc=size=640x360:rate=30:duration=3"),
+        *lavfi("sine=frequency=440:sample_rate=48000:duration=3"),
+        *VIDEO,
+        *AUDIO,
+        "-shortest",
+        "-output_ts_offset",
+        "1.5",
+        str(out),
+    )
+
+
+def make_av_offset(ffmpeg: str, out: Path) -> None:
+    """7 s of black with a 0.1 s white flash at 1, 3 and 5 s and a 50 ms beep 300 ms after each."""
+    first_flash_s = FLASH_TIMES_S[0]
+    first_beep_s = first_flash_s + BEEP_DELAY_S
+    flash = f"gte(t,{first_flash_s})*lt(mod(t-{first_flash_s},2),0.1)"
+    beep = f"gte(t,{first_beep_s})*lt(mod(t-{first_beep_s},2),0.05)"
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("color=c=black:size=640x360:rate=30:duration=7"),
+        *lavfi(f"aevalsrc='0.5*sin(2*PI*1000*t)*{beep}':s=48000:d=7"),
+        "-vf",
+        f"drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='{flash}'",
+        *VIDEO,
+        *AUDIO,
+        "-shortest",
+        str(out),
+    )
+
+
+def make_broken(ffmpeg: str, out: Path) -> None:
+    """The first 40% of a finished MP4, which leaves it without its index."""
+    whole = out.with_name("broken_source.mp4")
+    make_count(ffmpeg, whole)
+    data = whole.read_bytes()
+    out.write_bytes(data[: int(len(data) * TRUNCATED_FRACTION)])
+    whole.unlink()
+
+
+def make_loop60(ffmpeg: str, out: Path) -> None:
+    """2 s at 60 fps, MJPEG with PCM audio, with frame 60 shown twice (121 frames)."""
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc=size=640x360:rate=60:duration=2"),
+        *lavfi("sine=frequency=440:sample_rate=48000:duration=2"),
+        "-vf",
+        "loop=loop=1:size=1:start=60,setpts=N/60/TB",
+        "-c:v",
+        "mjpeg",
+        "-q:v",
+        "4",
+        "-c:a",
+        "pcm_s16le",
+        str(out),
+    )
+
+
+FIXTURES: dict[str, Callable[[str, Path], None]] = {
+    "count.mp4": make_count,
+    "silent.mp4": make_silent,
+    "portrait.mp4": make_portrait,
+    "rotated.mp4": make_rotated,
+    "vfr.mkv": make_vfr,
+    "offset.mp4": make_offset,
+    "av_offset.mp4": make_av_offset,
+    "broken.mp4": make_broken,
+    "loop60.avi": make_loop60,
+}
+
+
+def make_all(out_dir: Path, ffmpeg: str) -> dict[str, Path]:
+    """Build every missing fixture in `out_dir` and return all fixture paths by name."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, Path] = {}
+    for name, make in FIXTURES.items():
+        path = out_dir / name
+        if not path.exists():
+            partial = path.with_name(f"partial_{name}")
+            make(ffmpeg, partial)
+            partial.replace(path)
+        paths[name] = path
+    return paths
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Build the fixtures and return the process exit code."""
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="output folder")
+    args = parser.parse_args(argv)
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        print("ffmpeg is not on PATH", file=sys.stderr)
+        return 1
+    for path in make_all(args.out, ffmpeg).values():
+        print(path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
