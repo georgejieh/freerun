@@ -28,6 +28,31 @@ Run them from the repository root.
 | `python scripts/dev_link.py` | Links this checkout into your Hermes home as the plugin `freerun`; `--remove` takes the link away |
 | `python scripts/bench_read.py` | Times `freerun_read` on a 1080p file for the file-read row of [perf.md](perf.md) |
 
+## Recording a repeatable run
+
+The Godot addon in `godot/addons/freerun` plays a replay script, so a game records the same run twice, for example before and after a change.
+
+1. Copy `godot/addons/freerun` into the game's `addons` folder and enable it under Project Settings, Plugins. Enabling it adds the autoload `FreerunReplay`.
+2. Write a replay script, a JSON file of timed inputs:
+
+   ```json
+   {"seed": 7, "quit_after_s": 6.0, "inputs": [
+     {"t_s": 1.0, "action": "ui_accept", "pressed": true},
+     {"t_s": 2.0, "key": "SPACE", "pressed": true},
+     {"t_s": 2.5, "mouse_button": 1, "position": [640, 360], "pressed": true}
+   ]}
+   ```
+
+3. Record with Godot's Movie Maker mode, passing the script after `--`:
+
+   ```bash
+   godot --path <game> --write-movie run.avi --fixed-fps 60 -- --freerun-script inputs.json
+   ```
+
+Each input has `t_s`, `pressed` and one of `action` (an input action name), `key` (a key name such as `SPACE`) or `mouse_button` (a button index, with `position` as `[x, y]`). The addon injects an input on the first frame whose elapsed time is at least `t_s`, and it needs the inputs sorted by `t_s`. `seed` seeds the random number generator at start and `quit_after_s` quits the game. A file that is missing, is not valid JSON or has an invalid input prints an error and exits with code 1. Without `--freerun-script` the addon does nothing.
+
+The Godot tests run with `python -m pytest -m godot`. They need Godot 4.7 on `PATH` or named in `FREERUN_GODOT`, and skip without it.
+
 ## Contributing a change
 
 1. Branch from `main`: `feat/<topic>`, `fix/<topic>`, `perf/<topic>`, `docs/<topic>`.
