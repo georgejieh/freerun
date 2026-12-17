@@ -331,6 +331,15 @@ def test_frame_times_ignore_lines_that_do_not_start_with_showinfo() -> None:
     assert frame_times(stderr) == [0.0]
 
 
+def test_frame_times_read_a_line_that_follows_a_progress_line() -> None:
+    stderr = (
+        "[Parsed_showinfo_2 @ 000001c9f829dac0] n:   0 pts:      0 pts_time:0\n"
+        "frame=   30 fps=0.0 q=4.0 size=     567KiB time=00:00:00.00 elapsed=0:00:00.51    \r"
+        "[Parsed_showinfo_2 @ 000001c9f829dac0] n:   1 pts:  15360 pts_time:0.5\n"
+    )
+    assert frame_times(stderr) == [0.0, 0.5]
+
+
 @pytest.mark.media
 @pytest.mark.parametrize(
     ("span_s", "beeps_s"),

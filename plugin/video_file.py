@@ -48,7 +48,8 @@ GAP_CHECK_CONTAINERS = frozenset({"avi"})
 NO_FRAME_ERROR = "Could not open encoder before EOF"
 JPEG_BOUNDARY = b"\xff\xd9\xff\xd8"
 JPEG_START = b"\xff\xd8"
-SHOWINFO_PREFIX = r"^\[Parsed_showinfo_\d+ @ (?:0x)?[0-9a-fA-F]+\] "
+# A line starts after a newline, or after the carriage return that ends a progress line.
+SHOWINFO_PREFIX = r"(?:^|\r)\[Parsed_showinfo_\d+ @ (?:0x)?[0-9a-fA-F]+\] "
 SHOWINFO_TIME_BASE = re.compile(SHOWINFO_PREFIX + r"config in time_base: (\d+)/(\d+)", re.MULTILINE)
 SHOWINFO_PATTERN = re.compile(
     SHOWINFO_PREFIX + r"n:\s*\d+ pts:\s*(-?\d+) pts_time:(\S+)", re.MULTILINE
@@ -212,6 +213,7 @@ def _start_frames(
     command = [
         ffmpeg,
         "-hide_banner",
+        "-nostats",
         "-nostdin",
         "-copyts",
         *packet_filter,
@@ -311,6 +313,7 @@ def _start_audio(
     command = [
         ffmpeg,
         "-hide_banner",
+        "-nostats",
         "-nostdin",
         "-copyts",
         *input_seek,
