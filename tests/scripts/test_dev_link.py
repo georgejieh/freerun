@@ -48,6 +48,31 @@ def test_remove_refuses_a_real_folder(tmp_path: Path, checkout: Path) -> None:
     assert installed.is_dir()
 
 
-def test_home_comes_from_hermes_home_first(tmp_path: Path) -> None:
-    environ = {"HERMES_HOME": str(tmp_path), "LOCALAPPDATA": "elsewhere"}
-    assert dev_link.default_home(environ) == tmp_path
+def test_home_option_wins_over_hermes_home(tmp_path: Path) -> None:
+    environ = {"HERMES_HOME": str(tmp_path / "env")}
+    assert dev_link.development_home(tmp_path / "option", environ) == tmp_path / "option"
+
+
+def test_home_comes_from_hermes_home_without_an_option(tmp_path: Path) -> None:
+    environ = {"HERMES_HOME": str(tmp_path)}
+    assert dev_link.development_home(None, environ) == tmp_path
+
+
+def test_no_home_is_not_defaulted_to_the_normal_one() -> None:
+    assert dev_link.development_home(None, {"LOCALAPPDATA": "elsewhere"}) is None
+
+
+def test_main_refuses_without_a_home(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    assert dev_link.main([]) == 1
+    assert "--home" in capsys.readouterr().err
+
+
+def test_main_links_into_the_given_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    assert dev_link.main(["--home", str(tmp_path)]) == 0
+    assert (tmp_path / "plugins" / "freerun").exists()
+    assert dev_link.main(["--home", str(tmp_path), "--remove"]) == 0
+    assert not (tmp_path / "plugins" / "freerun").exists()

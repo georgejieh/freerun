@@ -3,9 +3,10 @@
 Usage: python scripts/dev_link.py [--home DIR] [--remove]
 
 Hermes loads plugins from `<home>/plugins/<name>`. The link points there at this checkout, so an
-edit takes effect at the next Hermes start. The home is `--home`, else `HERMES_HOME`, else the
-platform default. On Windows the link is a directory junction, which needs no administrator
-rights. Enable the plugin afterwards with `hermes plugins enable freerun`.
+edit takes effect at the next Hermes start. The home is `--home`, else `HERMES_HOME`. With neither
+the script stops, so a development checkout does not land in the Hermes home used every day. On
+Windows the link is a directory junction, which needs no administrator rights. Enable the plugin
+afterwards with `hermes plugins enable freerun`.
 """
 
 import argparse
@@ -18,13 +19,13 @@ ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_NAME = "freerun"
 
 
-def default_home(environ: Mapping[str, str]) -> Path:
-    """The Hermes home that `environ` names, or the platform default."""
+def development_home(option: Path | None, environ: Mapping[str, str]) -> Path | None:
+    """The Hermes home to link into: `option`, else `HERMES_HOME` from `environ`, else None."""
+    if option is not None:
+        return option
     if environ.get("HERMES_HOME"):
         return Path(os.path.expandvars(environ["HERMES_HOME"])).expanduser()
-    if sys.platform == "win32" and environ.get("LOCALAPPDATA"):
-        return Path(environ["LOCALAPPDATA"]) / "hermes"
-    return Path.home() / ".hermes"
+    return None
 
 
 def is_link_to(link: Path, target: Path) -> bool:
@@ -72,10 +73,17 @@ def unlink_plugin(home: Path, target: Path = ROOT) -> Path:
 def main(argv: Sequence[str] | None = None) -> int:
     """Link or unlink the plugin and return the process exit code."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--home", type=Path, help="Hermes home folder")
+    parser.add_argument("--home", type=Path, help="development Hermes home folder")
     parser.add_argument("--remove", action="store_true", help="remove the link")
     args = parser.parse_args(argv)
-    home = args.home or default_home(os.environ)
+    home = development_home(args.home, os.environ)
+    if home is None:
+        print(
+            "no Hermes home given: pass --home with a separate development folder, or set "
+            "HERMES_HOME to one",
+            file=sys.stderr,
+        )
+        return 1
     try:
         if args.remove:
             print(f"removed {unlink_plugin(home)}")
