@@ -1,0 +1,99 @@
+"""Tool handlers for reads from video files."""
+
+import dataclasses
+import json
+import logging
+from pathlib import Path
+
+from .budget import Limits, fit_request, fit_result
+from .probe import find_tool, probe
+from .read_request import parse_read_args
+from .results import to_envelope
+from .route import RouteTable
+from .settings import Settings
+from .video_file import read_video_file
+
+logger = logging.getLogger(__name__)
+
+NO_LIVE_RECORDING = (
+    "No live recording is running. Pass the absolute path of a video file as `source`."
+)
+
+
+class FileTools:
+    """`freerun_metadata` and `freerun_read` for video files.
+
+    Handlers never raise: a bad argument or an unreadable file becomes an error the model reads.
+    """
+
+    def __init__(self, settings: Settings, routes: RouteTable, limits: Limits) -> None:
+        self._settings = settings
+        self._routes = routes
+        self._limits = limits
+
+    def metadata(self, args: dict[str, object], **_: object) -> str:
+        """Describe the video file named by `source`."""
+        try:
+            info = probe(video_path(args), required_tool("ffprobe"))
+        except ValueError as error:
+            return error_result(str(error))
+        return json.dumps(
+            {
+                "source": args["source"],
+                "start_s": info.start_s,
+                "end_s": info.start_s + info.duration_s,
+                "duration_s": info.duration_s,
+                "width": info.width,
+                "height": info.height,
+                "fps": info.fps,
+                "has_audio": info.has_audio,
+            }
+        )
+
+    def read(self, args: dict[str, object], **context: object) -> dict[str, object] | str:
+        """Frames and audio of a range of the video file named by `source`."""
+        try:
+            path = video_path(args)
+            info = probe(path, required_tool("ffprobe"))
+            request, notes = parse_read_args(
+                args,
+                self._settings,
+                duration_s=info.start_s + info.duration_s,
+                capture_fps=info.fps,
+            )
+            route = self._routes.route_for(str(context.get("session_id") or ""))
+            request, fit_notes = fit_request(request, route, self._limits)
+            result = read_video_file(path, request, required_tool("ffmpeg"), info=info)
+        except ValueError as error:
+            return error_result(str(error))
+        except (OSError, TimeoutError) as error:
+            logger.warning("freerun read of %s failed: %s", args.get("source"), error)
+            return error_result(f"reading {args.get('source')} failed: {error}")
+        result = dataclasses.replace(result, notes=(*notes, *fit_notes, *result.notes))
+        return to_envelope(fit_result(result, self._limits), str(args["source"]))
+
+
+def video_path(args: dict[str, object]) -> Path:
+    """The existing video file named by `args["source"]`."""
+    source = args.get("source")
+    if not isinstance(source, str) or source in {"", "live"}:
+        raise ValueError(NO_LIVE_RECORDING)
+    path = Path(source).expanduser()
+    if not path.is_absolute():
+        raise ValueError(f"source must be an absolute path, got {source!r}")
+    if not path.is_file():
+        raise ValueError(f"{path} does not exist or is not a file")
+    return path
+
+
+def required_tool(name: str) -> str:
+    """Path of ffmpeg or ffprobe, or ValueError saying it is missing."""
+    path = find_tool(name)
+    if path is None:
+        raise ValueError(f"{name} was not found; install ffmpeg or put it on PATH")
+    return path
+
+
+def error_result(message: str) -> str:
+    """A tool error the model can read and act on."""
+    return json.dumps({"error": message})

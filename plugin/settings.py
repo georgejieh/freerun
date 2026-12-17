@@ -10,21 +10,11 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class Settings:
-    """Every setting with its default.
+    """Every setting with its default. `read_size` is a long edge in pixels."""
 
-    Sizes are long-edge pixels. `companion_quota_stop` is the share of the Codex allowance at
-    which the companion stops, from 0 to 1.
-    """
-
-    hot_s: int = 60
-    cold_s: int = 1800
     read_size: int = 768
-    detail_size: int = 1280
     read_fps: float = 2.0
     max_frames_per_read: int = 60
-    daemon_path: str = ""
-    excluded_apps: tuple[str, ...] = ()
-    companion_quota_stop: float = 0.5
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object]) -> Settings:
@@ -48,20 +38,9 @@ class Settings:
 
 
 def coerce(value: object, default: object) -> object | None:
-    """`value` as the type of `default`, or None when it cannot be one."""
-    match default:
-        case bool():
-            return value if isinstance(value, bool) else None
-        case int():
-            return value if isinstance(value, int) and not isinstance(value, bool) else None
-        case float():
-            is_number = isinstance(value, int | float) and not isinstance(value, bool)
-            return float(value) if is_number else None
-        case str():
-            return value if isinstance(value, str) else None
-        case tuple():
-            is_strings = isinstance(value, list | tuple) and all(
-                isinstance(item, str) for item in value
-            )
-            return tuple(value) if is_strings else None
-    return None
+    """`value` as the type of `default`, or None when it cannot be one; True is not a number."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    if isinstance(default, float):
+        return float(value)
+    return value if isinstance(value, int) else None

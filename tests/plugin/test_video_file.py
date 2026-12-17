@@ -12,8 +12,9 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from freerun.plugin.probe import probe
 from freerun.plugin.read_request import ReadRequest
-from freerun.plugin.results import Frame
+from freerun.plugin.results import Frame, ReadResult
 from freerun.plugin.video_file import audio_onsets, read_video_file, split_jpegs
 
 RATE_HZ = 16_000
@@ -31,6 +32,11 @@ BASE_REQUEST = ReadRequest(
     has_audio=False,
     skip_unchanged=False,
 )
+
+
+def read_file(path: Path, request: ReadRequest, ffmpeg: str, *, ffprobe: str) -> ReadResult:
+    """Probe `path`, then read it."""
+    return read_video_file(path, request, ffmpeg, info=probe(path, ffprobe))
 
 
 def request(start_s: float = 0.0, end_s: float = 2.0, **changes: object) -> ReadRequest:
@@ -116,9 +122,7 @@ def test_split_jpegs_rejects_other_data() -> None:
 
 @pytest.mark.media
 def test_frame_count_follows_fps(media: dict[str, Path], ffmpeg: str, ffprobe: str) -> None:
-    result = read_video_file(
-        media["count.mp4"], request(0.0, 10.0, fps=2.0), ffmpeg, ffprobe=ffprobe
-    )
+    result = read_file(media["count.mp4"], request(0.0, 10.0, fps=2.0), ffmpeg, ffprobe=ffprobe)
     assert len(result.frames) == 20
     gaps = [b.t_s - a.t_s for a, b in zip(result.frames, result.frames[1:], strict=False)]
     assert gaps == pytest.approx([0.5] * 19, abs=0.04)
@@ -134,9 +138,7 @@ def test_frame_timestamps_are_source_times(
     media: dict[str, Path], ffmpeg: str, ffprobe: str, name: str, span_s: tuple[float, float]
 ) -> None:
     start_s, end_s = span_s
-    result = read_video_file(
-        media[name], request(start_s, end_s, fps=10.0), ffmpeg, ffprobe=ffprobe
-    )
+    result = read_file(media[name], request(start_s, end_s, fps=10.0), ffmpeg, ffprobe=ffprobe)
     times_s = [frame.t_s for frame in result.frames]
     assert times_s == pytest.approx([start_s + 0.1 * i for i in range(5)], abs=0.04)
     assert (result.start_s, result.end_s) == span_s
@@ -146,16 +148,14 @@ def test_frame_timestamps_are_source_times(
 def test_vfr_frames_keep_their_source_spacing(
     media: dict[str, Path], ffmpeg: str, ffprobe: str
 ) -> None:
-    result = read_video_file(media["vfr.mkv"], request(1.9, 2.4, fps=60.0), ffmpeg, ffprobe=ffprobe)
+    result = read_file(media["vfr.mkv"], request(1.9, 2.4, fps=60.0), ffmpeg, ffprobe=ffprobe)
     times_s = [frame.t_s for frame in result.frames]
     assert times_s == pytest.approx([1.9, 1.933, 1.967, 2.0, 2.1, 2.2, 2.3], abs=0.01)
 
 
 @pytest.mark.media
 def test_range_is_clamped_to_the_file(media: dict[str, Path], ffmpeg: str, ffprobe: str) -> None:
-    result = read_video_file(
-        media["offset.mp4"], request(0.0, 20.0, fps=1.0), ffmpeg, ffprobe=ffprobe
-    )
+    result = read_file(media["offset.mp4"], request(0.0, 20.0, fps=1.0), ffmpeg, ffprobe=ffprobe)
     assert result.start_s == pytest.approx(1.48, abs=0.03)
     assert result.end_s == pytest.approx(4.5, abs=0.03)
     assert result.frames[0].t_s >= result.start_s - 0.001
@@ -173,7 +173,7 @@ def test_range_is_clamped_to_the_file(media: dict[str, Path], ffmpeg: str, ffpro
 def test_long_edge_is_scaled_to_size(
     media: dict[str, Path], ffmpeg: str, ffprobe: str, name: str, expected: tuple[int, int]
 ) -> None:
-    result = read_video_file(media[name], request(0.0, 1.0, fps=1.0), ffmpeg, ffprobe=ffprobe)
+    result = read_file(media[name], request(0.0, 1.0, fps=1.0), ffmpeg, ffprobe=ffprobe)
     assert jpeg_size(result.frames[0]) == expected
 
 
@@ -181,10 +181,10 @@ def test_long_edge_is_scaled_to_size(
 def test_crop_halves_the_width_of_the_view(
     media: dict[str, Path], ffmpeg: str, ffprobe: str
 ) -> None:
-    whole = read_video_file(
+    whole = read_file(
         media["count.mp4"], request(0.0, 1.0, fps=1.0, size=360), ffmpeg, ffprobe=ffprobe
     )
-    half = read_video_file(
+    half = read_file(
         media["count.mp4"],
         request(0.0, 1.0, fps=1.0, size=360, crop=(0.0, 0.0, 0.5, 1.0)),
         ffmpeg,
@@ -198,7 +198,7 @@ def test_crop_halves_the_width_of_the_view(
 def test_audio_offset_is_visible_in_timestamps(
     media: dict[str, Path], ffmpeg: str, ffprobe: str
 ) -> None:
-    result = read_video_file(
+    result = read_file(
         media["av_offset.mp4"],
         request(2.0, 4.0, has_frames=False, has_audio=True),
         ffmpeg,
@@ -210,7 +210,7 @@ def test_audio_offset_is_visible_in_timestamps(
 
 @pytest.mark.media
 def test_onsets_match_planted_sounds(media: dict[str, Path], ffmpeg: str, ffprobe: str) -> None:
-    result = read_video_file(
+    result = read_file(
         media["av_offset.mp4"],
         request(0.0, 7.0, fps=1.0, has_audio=True),
         ffmpeg,
@@ -224,7 +224,7 @@ def test_onsets_match_planted_sounds(media: dict[str, Path], ffmpeg: str, ffprob
 def test_wav_is_16_khz_mono_and_matches_the_range(
     media: dict[str, Path], ffmpeg: str, ffprobe: str
 ) -> None:
-    result = read_video_file(
+    result = read_file(
         media["count.mp4"],
         request(1.0, 3.5, has_frames=False, has_audio=True),
         ffmpeg,
@@ -241,7 +241,7 @@ def test_wav_is_16_khz_mono_and_matches_the_range(
 def test_silent_file_gets_a_no_audio_note(
     media: dict[str, Path], ffmpeg: str, ffprobe: str
 ) -> None:
-    result = read_video_file(
+    result = read_file(
         media["silent.mp4"], request(0.0, 2.0, has_audio=True), ffmpeg, ffprobe=ffprobe
     )
     assert "no audio in this file" in result.notes
@@ -254,10 +254,10 @@ def test_unreadable_file_raises_naming_the_path(
     media: dict[str, Path], ffmpeg: str, ffprobe: str
 ) -> None:
     with pytest.raises(ValueError, match=r"broken\.mp4"):
-        read_video_file(media["broken.mp4"], request(), ffmpeg, ffprobe=ffprobe)
+        read_file(media["broken.mp4"], request(), ffmpeg, ffprobe=ffprobe)
 
 
 @pytest.mark.media
 def test_range_outside_the_file_raises(media: dict[str, Path], ffmpeg: str, ffprobe: str) -> None:
     with pytest.raises(ValueError, match=r"count\.mp4"):
-        read_video_file(media["count.mp4"], request(20.0, 30.0), ffmpeg, ffprobe=ffprobe)
+        read_file(media["count.mp4"], request(20.0, 30.0), ffmpeg, ffprobe=ffprobe)
