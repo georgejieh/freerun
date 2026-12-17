@@ -42,3 +42,10 @@ def test_no_audio_part_without_a_clip() -> None:
     content = to_envelope(silent, "x")["content"]
     assert len(content) == 1
     assert "audio not included" in content[0]["text"]
+
+
+def test_text_summary_says_the_media_was_not_seen() -> None:
+    summary = to_envelope(RESULT, "/videos/run.avi")["text_summary"]
+    assert "/videos/run.avi, 2.00 to 4.00 s" in summary
+    assert "not available on this route" in summary
+    assert "2 frames" not in summary

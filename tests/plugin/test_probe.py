@@ -1,13 +1,23 @@
 """Tests for locating ffmpeg and probing video files."""
 
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
-from freerun.plugin.probe import VideoInfo, find_tool, frame_rate, probe, stream_rotation
+from freerun.plugin import probe as probe_module
+from freerun.plugin.probe import (
+    VideoInfo,
+    find_tool,
+    frame_rate,
+    is_main_video,
+    parse_version,
+    probe,
+    stream_rotation,
+)
 
-pytestmark = pytest.mark.media
 
-
+@pytest.mark.media
 def test_count_fixture_metadata(media: dict[str, Path], ffprobe: str) -> None:
     info = probe(media["count.mp4"], ffprobe)
     assert (info.width, info.height, info.has_audio, info.rotation) == (640, 360, True, 0)
@@ -16,42 +26,50 @@ def test_count_fixture_metadata(media: dict[str, Path], ffprobe: str) -> None:
     assert info.start_s == pytest.approx(0.0, abs=0.05)
 
 
+@pytest.mark.media
 def test_silent_fixture_has_no_audio(media: dict[str, Path], ffprobe: str) -> None:
     assert not probe(media["silent.mp4"], ffprobe).has_audio
 
 
+@pytest.mark.media
 def test_portrait_fixture_is_taller_than_wide(media: dict[str, Path], ffprobe: str) -> None:
     info = probe(media["portrait.mp4"], ffprobe)
     assert (info.width, info.height) == (360, 640)
 
 
+@pytest.mark.media
 def test_rotated_fixture_reports_display_dimensions(media: dict[str, Path], ffprobe: str) -> None:
     info = probe(media["rotated.mp4"], ffprobe)
     assert info.rotation in {90, 270}
     assert (info.width, info.height) == (360, 640)
 
 
+@pytest.mark.media
 def test_vfr_fixture_probes_its_full_duration(media: dict[str, Path], ffprobe: str) -> None:
     info = probe(media["vfr.mkv"], ffprobe)
     assert info.duration_s == pytest.approx(8.0, abs=0.2)
     assert info.fps > 0
 
 
+@pytest.mark.media
 def test_offset_fixture_starts_late(media: dict[str, Path], ffprobe: str) -> None:
     assert probe(media["offset.mp4"], ffprobe).start_s == pytest.approx(1.5, abs=0.05)
 
 
+@pytest.mark.media
 def test_loop60_fixture_is_60_fps(media: dict[str, Path], ffprobe: str) -> None:
     info = probe(media["loop60.avi"], ffprobe)
     assert info.fps == pytest.approx(60.0)
     assert info.has_audio
 
 
+@pytest.mark.media
 def test_truncated_file_raises_naming_the_path(media: dict[str, Path], ffprobe: str) -> None:
     with pytest.raises(ValueError, match=r"broken\.mp4"):
         probe(media["broken.mp4"], ffprobe)
 
 
+@pytest.mark.media
 def test_non_video_file_raises_naming_the_path(tmp_path: Path, ffprobe: str) -> None:
     text = tmp_path / "notes.txt"
     text.write_text("not a video\n")
@@ -64,6 +82,7 @@ def test_non_video_file_raises_naming_the_path(tmp_path: Path, ffprobe: str) -> 
     [
         ({"avg_frame_rate": "30000/1001"}, 29.97),
         ({"avg_frame_rate": "0/0", "r_frame_rate": "25/1"}, 25.0),
+        ({"avg_frame_rate": "15/1", "r_frame_rate": "30/1"}, 30.0),
         ({}, 0.0),
     ],
 )
@@ -81,6 +100,85 @@ def test_find_tool_returns_none_for_a_missing_program() -> None:
 
 
 def test_video_info_is_immutable() -> None:
-    info = VideoInfo(1.0, 2, 2, 30.0, has_audio=False, start_s=0.0, rotation=0)
+    info = VideoInfo(1.0, 2, 2, 30.0, start_s=0.0, rotation=0)
     with pytest.raises(AttributeError):
         info.width = 4  # type: ignore[misc]
+
+
+@pytest.mark.media
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [("loop60.avi", True), ("count.mp4", True), ("vfr_mjpeg.mkv", False), ("vfr_mjpeg.mov", False)],
+)
+def test_constant_rate_needs_equal_rates_and_a_frame_count(
+    media: dict[str, Path], ffprobe: str, name: str, *, expected: bool
+) -> None:
+    assert probe(media[name], ffprobe).is_constant_rate is expected
+
+
+@pytest.mark.media
+def test_probe_picks_the_first_video_and_audio_streams(
+    media: dict[str, Path], ffprobe: str
+) -> None:
+    info = probe(media["multi_stream.mp4"], ffprobe)
+    assert (info.video_stream, info.audio_stream) == (0, 2)
+    assert (info.width, info.height) == (640, 360)
+
+
+def test_attached_picture_is_not_the_video() -> None:
+    cover = {"codec_type": "video", "disposition": {"attached_pic": 1}}
+    assert not is_main_video(cover)
+    assert is_main_video({"codec_type": "video", "disposition": {"attached_pic": 0}})
+    assert not is_main_video({"codec_type": "audio"})
+
+
+@pytest.mark.media
+def test_late_audio_stream_start_is_recorded(media: dict[str, Path], ffprobe: str) -> None:
+    info = probe(media["late_audio.mp4"], ffprobe)
+    assert info.start_s == pytest.approx(0.0, abs=0.01)
+    assert info.audio_start_s == pytest.approx(0.3, abs=0.025)
+
+
+@pytest.mark.media
+def test_probe_asks_for_named_fields_with_a_minimal_environment(
+    media: dict[str, Path], ffprobe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[list[str], dict[str, str] | None]] = []
+    real_popen = subprocess.Popen
+
+    def recording_popen(command: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        calls.append((command, kwargs.get("env")))
+        return real_popen(command, **kwargs)
+
+    monkeypatch.setenv("FREERUN_TEST_SECRET", "x")
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
+    probe(media["count.mp4"], ffprobe)
+    command, env = calls[-1]
+    assert "-show_entries" in command
+    assert "-show_streams" not in command
+    assert env is not None
+    assert set(env) <= {"PATH", "SYSTEMROOT"}
+    assert "FREERUN_TEST_SECRET" in os.environ
+
+
+@pytest.mark.media
+def test_probe_output_is_bounded(
+    media: dict[str, Path], ffprobe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(probe_module, "PROBE_CEILING_BYTES", 100)
+    with pytest.raises(ValueError, match="passed 100 bytes"):
+        probe(media["count.mp4"], ffprobe)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("ffmpeg version 7.1.1-full_build-www.gyan.dev Copyright", (7, 1)),
+        ("ffmpeg version n9.0.1-11-ge47273f4d9-20260831 Copyright", (9, 0)),
+        ("ffmpeg version 6.1.1-3ubuntu5 Copyright", (6, 1)),
+        ("ffmpeg version N-112345-gabcdef Copyright", None),
+        ("ffmpeg version 2024-03-25-git-ecdc94b97f-full_build Copyright", None),
+    ],
+)
+def test_parse_version_reads_major_and_minor(text: str, expected: tuple[int, int] | None) -> None:
+    assert parse_version(text) == expected

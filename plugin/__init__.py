@@ -1,1 +1,1 @@
-"""freerun's plugin code: tools, hooks, reads and the daemon client."""
+"""freerun's plugin code: the video-file tools, their limits and the route hook."""

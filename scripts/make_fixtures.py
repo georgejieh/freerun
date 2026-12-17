@@ -2,9 +2,11 @@
 
 Usage: python scripts/make_fixtures.py [--out DIR]
 
-Every fixture is built from fixed settings, so two runs give the same timing and layout. Built-in
-encoders only (MPEG-4 part 2, MJPEG, AAC, PCM), so any ffmpeg build works. A fixture that already
-exists is kept.
+Every fixture is built from fixed settings, so two runs give the same timing and layout. A fixture
+that already exists is kept.
+
+Built-in encoders only (MPEG-4 part 2, MJPEG, PNG, AAC, PCM), apart from `gop2.ts`, which needs
+libx264, as in the ffmpeg builds of Hermes, Debian, Homebrew and Chocolatey.
 """
 
 import argparse
@@ -21,8 +23,16 @@ TIMEOUT_S = 120
 VIDEO = ("-c:v", "mpeg4", "-q:v", "4", "-pix_fmt", "yuv420p")
 AUDIO = ("-c:a", "aac", "-b:a", "96k")
 # The `av_offset.mp4` flashes and beeps: white frames at 1, 3 and 5 s, beeps 300 ms later.
+# `late_audio.mp4` has its beeps with the flashes, in an audio stream that starts 300 ms late and
+# ends at 6.5 s.
 FLASH_TIMES_S = (1.0, 3.0, 5.0)
 BEEP_DELAY_S = 0.3
+LATE_AUDIO_END_S = 6.5
+VFR_TIMES = "setpts='if(lt(N,60),N/30,2+(N-60)/10)/TB'"
+GOP_S = 2.0
+# The second stream of each kind in `multi_stream.mp4` is marked default, so ffmpeg's own
+# stream choice picks it; the first audio stream has a beep at this time.
+MULTI_STREAM_BEEP_S = 1.0
 TRUNCATED_FRACTION = 0.4
 
 
@@ -84,10 +94,27 @@ def make_vfr(ffmpeg: str, out: Path) -> None:
         ffmpeg,
         *lavfi("testsrc=size=640x360:rate=30:duration=4"),
         "-vf",
-        "setpts='if(lt(N,60),N/30,2+(N-60)/10)/TB'",
+        VFR_TIMES,
         "-fps_mode",
         "passthrough",
         *VIDEO,
+        str(out),
+    )
+
+
+def make_vfr_mjpeg(ffmpeg: str, out: Path) -> None:
+    """MJPEG at a variable frame rate, timed like `vfr.mkv`, in the container `out` names."""
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc=size=320x180:rate=30:duration=4"),
+        "-vf",
+        VFR_TIMES,
+        "-fps_mode",
+        "passthrough",
+        "-c:v",
+        "mjpeg",
+        "-q:v",
+        "4",
         str(out),
     )
 
@@ -107,10 +134,10 @@ def make_offset(ffmpeg: str, out: Path) -> None:
     )
 
 
-def make_av_offset(ffmpeg: str, out: Path) -> None:
-    """7 s of black with a 0.1 s white flash at 1, 3 and 5 s and a 50 ms beep 300 ms after each."""
+def make_flashes(ffmpeg: str, out: Path, beep_delay_s: float) -> None:
+    """7 s of black with a 0.1 s white flash at 1, 3 and 5 s, each with a 50 ms beep after it."""
     first_flash_s = FLASH_TIMES_S[0]
-    first_beep_s = first_flash_s + BEEP_DELAY_S
+    first_beep_s = first_flash_s + beep_delay_s
     flash = f"gte(t,{first_flash_s})*lt(mod(t-{first_flash_s},2),0.1)"
     beep = f"gte(t,{first_beep_s})*lt(mod(t-{first_beep_s},2),0.05)"
     run_ffmpeg(
@@ -124,6 +151,88 @@ def make_av_offset(ffmpeg: str, out: Path) -> None:
         "-shortest",
         str(out),
     )
+
+
+def make_av_offset(ffmpeg: str, out: Path) -> None:
+    """Flashes at 1, 3 and 5 s with a beep 300 ms after each, in streams that start together."""
+    make_flashes(ffmpeg, out, BEEP_DELAY_S)
+
+
+def make_late_audio(ffmpeg: str, out: Path) -> None:
+    """Flashes and beeps together at 1, 3 and 5 s; the audio stream runs from 0.3 to 6.5 s."""
+    synced = out.with_name("late_audio_source.mp4")
+    make_flashes(ffmpeg, synced, 0.0)
+    run_ffmpeg(
+        ffmpeg,
+        "-i",
+        str(synced),
+        "-itsoffset",
+        f"{BEEP_DELAY_S}",
+        "-t",
+        f"{LATE_AUDIO_END_S}",
+        "-i",
+        str(synced),
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-c",
+        "copy",
+        str(out),
+    )
+    synced.unlink()
+
+
+def make_gop2(ffmpeg: str, out: Path) -> None:
+    """10 s, 320x180, 30 fps H.264 in MPEG-TS with a keyframe every 2 s."""
+    keyframe_interval = str(round(GOP_S * 30))
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc=size=320x180:rate=30:duration=10"),
+        "-c:v",
+        "libx264",
+        "-g",
+        keyframe_interval,
+        "-keyint_min",
+        keyframe_interval,
+        "-sc_threshold",
+        "0",
+        "-pix_fmt",
+        "yuv420p",
+        str(out),
+    )
+
+
+def make_multi_stream(ffmpeg: str, out: Path) -> None:
+    """2 s with two video streams, two audio streams and a cover image.
+
+    Streams in order: 640x360 video, 480x854 video (default), mono audio with a beep at 1 s,
+    silent stereo audio (default), and a PNG cover.
+    """
+    cover = out.with_name("multi_stream_cover.png")
+    run_ffmpeg(ffmpeg, *lavfi("color=c=red:size=64x64"), "-frames:v", "1", str(cover))
+    beep = f"gte(t,{MULTI_STREAM_BEEP_S})*lt(t,{MULTI_STREAM_BEEP_S + 0.05})"
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc=size=640x360:rate=30:duration=2"),
+        *lavfi("testsrc=size=480x854:rate=30:duration=2"),
+        *lavfi(f"aevalsrc='0.5*sin(2*PI*1000*t)*{beep}':s=48000:d=2"),
+        *lavfi("anullsrc=channel_layout=stereo:sample_rate=48000:d=2"),
+        "-i",
+        str(cover),
+        *("-map", "0", "-map", "1", "-map", "2", "-map", "3", "-map", "4"),
+        *VIDEO,
+        "-c:v:2",
+        "png",
+        *AUDIO,
+        *("-disposition:v:0", "0", "-disposition:v:1", "default"),
+        *("-disposition:v:2", "attached_pic"),
+        *("-disposition:a:0", "0", "-disposition:a:1", "default"),
+        "-t",
+        "2",
+        str(out),
+    )
+    cover.unlink()
 
 
 def make_broken(ffmpeg: str, out: Path) -> None:
@@ -163,6 +272,11 @@ FIXTURES: dict[str, Callable[[str, Path], None]] = {
     "av_offset.mp4": make_av_offset,
     "broken.mp4": make_broken,
     "loop60.avi": make_loop60,
+    "vfr_mjpeg.mkv": make_vfr_mjpeg,
+    "vfr_mjpeg.mov": make_vfr_mjpeg,
+    "late_audio.mp4": make_late_audio,
+    "gop2.ts": make_gop2,
+    "multi_stream.mp4": make_multi_stream,
 }
 
 

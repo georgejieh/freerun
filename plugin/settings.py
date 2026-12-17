@@ -2,6 +2,7 @@
 
 import dataclasses
 import logging
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -14,11 +15,11 @@ class Settings:
 
     read_size: int = 768
     read_fps: float = 2.0
-    max_frames_per_read: int = 60
+    max_frames_per_read: int = 50
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object]) -> Settings:
-        """Settings from `raw`; unknown keys are ignored, a wrong type keeps the default."""
+        """Settings from `raw`; unknown keys are ignored, and an invalid value keeps the default."""
         values: dict[str, object] = {}
         for field in dataclasses.fields(cls):
             if field.name not in raw or raw[field.name] is None:
@@ -26,7 +27,7 @@ class Settings:
             value = coerce(raw[field.name], field.default)
             if value is None:
                 logger.warning(
-                    "freerun setting %s=%r is not a %s; using %r",
+                    "freerun setting %s=%r is not a positive finite %s; using %r",
                     field.name,
                     raw[field.name],
                     type(field.default).__name__,
@@ -38,8 +39,13 @@ class Settings:
 
 
 def coerce(value: object, default: object) -> object | None:
-    """`value` as the type of `default`, or None when it cannot be one; True is not a number."""
+    """`value` as the type of `default` when it is a positive finite number, else None.
+
+    True and False are not numbers.
+    """
     if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    if not math.isfinite(value) or value <= 0:
         return None
     if isinstance(default, float):
         return float(value)

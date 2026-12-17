@@ -4,8 +4,8 @@ import dataclasses
 import math
 from dataclasses import dataclass
 
-from .read_request import ReadRequest
-from .results import ReadResult
+from .read_request import MAX_SIZE, ReadRequest
+from .results import JPEG_DATA_URL_PREFIX, Frame, ReadResult
 from .route import Route
 
 # A 768 px JPEG at quality 80 is 30 to 60 KB; the estimate takes the high end.
@@ -17,12 +17,17 @@ BASE64_GROWTH = 4 / 3
 
 @dataclass(frozen=True, slots=True)
 class Limits:
-    """The most one read may return, matching the limits Hermes applies to its own video reads."""
+    """The most one read may return, so that two reads fit in one Hermes request.
 
-    max_frames: int = 240
-    max_size: int = 2048
-    max_b64_bytes: int = 40 * 1024 * 1024
-    max_audio_s: float = 600.0
+    Hermes keeps at most 100 images and 24,000,000 bytes of image data URLs per request.
+    `max_b64_bytes` counts the media as Hermes counts images: the length of each frame's data
+    URL, plus the base64 clip.
+    """
+
+    max_frames: int = 50
+    max_size: int = MAX_SIZE
+    max_b64_bytes: int = 12_000_000
+    max_audio_s: float = 240.0
 
 
 def frame_b64_bytes(size: int) -> int:
@@ -46,15 +51,24 @@ def estimated_b64_bytes(request: ReadRequest) -> int:
     return total
 
 
+def media_b64_bytes(frames: tuple[Frame, ...], wav_b64: str | None) -> int:
+    """Size of a read's media as counted against `Limits.max_b64_bytes`."""
+    image_bytes = sum(len(JPEG_DATA_URL_PREFIX) + len(frame.jpeg_b64) for frame in frames)
+    return image_bytes + len(wav_b64 or "")
+
+
 def fit_request(
     request: ReadRequest, route: Route, limits: Limits
 ) -> tuple[ReadRequest, tuple[str, ...]]:
     """`request` reduced to fit `route` and `limits`: audio first, then frame rate, then size."""
     notes: list[str] = []
     span_s = request.end_s - request.start_s
-    if request.has_audio and route == "frames_only":
+    if request.has_audio and route != "codex":
         request = dataclasses.replace(request, has_audio=False)
-        notes.append("audio left out: the current model takes no audio in tool results")
+        if route == "unknown":
+            notes.append("audio left out: the model endpoint of this session is not known yet")
+        else:
+            notes.append("audio left out: the current model takes no audio in tool results")
     if request.has_audio and span_s > limits.max_audio_s:
         request = dataclasses.replace(request, has_audio=False)
         notes.append(f"audio left out: the range is longer than {limits.max_audio_s:g} s")
@@ -79,23 +93,34 @@ def fit_request(
 
 
 def fit_result(result: ReadResult, limits: Limits) -> ReadResult:
-    """`result` within the byte limit, dropping every other frame and then the audio."""
+    """`result` within the frame and byte limits.
+
+    Frames over the count are thinned evenly. Over the byte limit, every other frame is dropped,
+    then the audio, then a last frame that alone exceeds the limit.
+    """
     frames = result.frames
     wav_b64 = result.wav_b64
     notes = list(result.notes)
-
-    def total() -> int:
-        return sum(len(frame.jpeg_b64) for frame in frames) + len(wav_b64 or "")
-
-    if total() <= limits.max_b64_bytes:
+    if len(frames) <= limits.max_frames and (
+        media_b64_bytes(frames, wav_b64) <= limits.max_b64_bytes
+    ):
         return result
-    while len(frames) > 1 and total() > limits.max_b64_bytes:
-        frames = frames[::2]
-    if len(frames) < len(result.frames):
+    if len(frames) > limits.max_frames:
+        step = len(frames) / limits.max_frames
+        frames = tuple(frames[int(i * step)] for i in range(limits.max_frames))
         notes.append(
-            f"kept {len(frames)} of {len(result.frames)} frames to stay within the size limit"
+            f"kept {len(frames)} of {len(result.frames)} frames to stay within "
+            f"{limits.max_frames} frames"
         )
-    if total() > limits.max_b64_bytes and wav_b64 is not None:
+    counted = len(frames)
+    while len(frames) > 1 and media_b64_bytes(frames, wav_b64) > limits.max_b64_bytes:
+        frames = frames[::2]
+    if len(frames) < counted:
+        notes.append(f"kept {len(frames)} of {counted} frames to stay within the size limit")
+    if media_b64_bytes(frames, wav_b64) > limits.max_b64_bytes and wav_b64 is not None:
         wav_b64 = None
         notes.append("audio left out to stay within the size limit")
+    if frames and media_b64_bytes(frames, wav_b64) > limits.max_b64_bytes:
+        frames = ()
+        notes.append("frames left out: one frame is larger than the size limit")
     return dataclasses.replace(result, frames=frames, wav_b64=wav_b64, notes=tuple(notes))

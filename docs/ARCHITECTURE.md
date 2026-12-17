@@ -46,6 +46,7 @@ Every frame is scaled and JPEG-encoded once, as it is captured, into the hot tie
 | --- | --- | --- |
 | `codex` | The user signs in to Hermes with ChatGPT | Frames and the clip go back in the tool result; Hermes sends images and audio inside tool output to the Codex backend |
 | `frames_only` | Another model that accepts images in tool results | Frames only, and the tool result says the audio was left out |
+| `unknown` | A session that has sent no request yet, so its provider is not known | As `frames_only` |
 
 ## Privacy
 

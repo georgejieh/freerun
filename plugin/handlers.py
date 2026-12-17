@@ -3,6 +3,7 @@
 import dataclasses
 import json
 import logging
+import subprocess
 from pathlib import Path
 
 from .budget import Limits, fit_request, fit_result
@@ -18,6 +19,9 @@ logger = logging.getLogger(__name__)
 NO_LIVE_RECORDING = (
     "No live recording is running. Pass the absolute path of a video file as `source`."
 )
+# Failures a read can meet: bad arguments and unreadable files raise ValueError, a child process
+# that cannot start raises OSError, and a deadline missed while waiting raises TimeoutExpired.
+READ_ERRORS = (ValueError, OverflowError, OSError, subprocess.TimeoutExpired)
 
 
 class FileTools:
@@ -29,14 +33,16 @@ class FileTools:
     def __init__(self, settings: Settings, routes: RouteTable, limits: Limits) -> None:
         self._settings = settings
         self._routes = routes
-        self._limits = limits
+        self._limits = dataclasses.replace(
+            limits, max_frames=min(limits.max_frames, settings.max_frames_per_read)
+        )
 
     def metadata(self, args: dict[str, object], **_: object) -> str:
         """Describe the video file named by `source`."""
         try:
             info = probe(video_path(args), required_tool("ffprobe"))
-        except ValueError as error:
-            return error_result(str(error))
+        except READ_ERRORS as error:
+            return failure(args, error)
         return json.dumps(
             {
                 "source": args["source"],
@@ -60,15 +66,13 @@ class FileTools:
                 self._settings,
                 duration_s=info.start_s + info.duration_s,
                 capture_fps=info.fps,
+                frame_size=(info.width, info.height),
             )
             route = self._routes.route_for(str(context.get("session_id") or ""))
             request, fit_notes = fit_request(request, route, self._limits)
             result = read_video_file(path, request, required_tool("ffmpeg"), info=info)
-        except ValueError as error:
-            return error_result(str(error))
-        except (OSError, TimeoutError) as error:
-            logger.warning("freerun read of %s failed: %s", args.get("source"), error)
-            return error_result(f"reading {args.get('source')} failed: {error}")
+        except READ_ERRORS as error:
+            return failure(args, error)
         result = dataclasses.replace(result, notes=(*notes, *fit_notes, *result.notes))
         return to_envelope(fit_result(result, self._limits), str(args["source"]))
 
@@ -92,6 +96,14 @@ def required_tool(name: str) -> str:
     if path is None:
         raise ValueError(f"{name} was not found; install ffmpeg or put it on PATH")
     return path
+
+
+def failure(args: dict[str, object], error: Exception) -> str:
+    """The tool error for `error`: its message for a ValueError, else what failed and why."""
+    if isinstance(error, ValueError):
+        return error_result(str(error))
+    logger.warning("freerun read of %s failed: %s", args.get("source"), error)
+    return error_result(f"reading {args.get('source')} failed: {error}")
 
 
 def error_result(message: str) -> str:

@@ -1,9 +1,14 @@
 """Tests for the video-file tool handlers, end to end over the media fixtures."""
 
+import base64
 import json
+import math
+import struct
+import subprocess
 from pathlib import Path
 
 import pytest
+from freerun.plugin import handlers
 from freerun.plugin.budget import Limits
 from freerun.plugin.handlers import NO_LIVE_RECORDING, FileTools
 from freerun.plugin.route import RouteTable
@@ -86,3 +91,59 @@ def test_envelope_shape_matches_hermes(tools: FileTools, media: dict[str, Path])
         {"source": str(media["count.mp4"]), "start_s": 0, "end_s": 1}, session_id=CODEX_SESSION
     )
     assert registry.ToolRegistry._normalize_handler_result("freerun_read", envelope) is envelope
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        subprocess.TimeoutExpired(["ffprobe"], 30),
+        FileNotFoundError(2, "No such file", "ffprobe"),
+        OverflowError("too large"),
+        ValueError("bad file"),
+    ],
+)
+def test_handlers_turn_failures_into_errors(
+    tools: FileTools, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"")
+
+    def failing_probe(*_: object) -> None:
+        raise error
+
+    monkeypatch.setattr(handlers, "find_tool", lambda name: name)
+    monkeypatch.setattr(handlers, "probe", failing_probe)
+    for result in (tools.metadata({"source": str(clip)}), tools.read({"source": str(clip)})):
+        assert error_of(result)
+
+
+@pytest.mark.media
+@pytest.mark.parametrize(("key", "value"), [("size", math.inf), ("fps", math.nan)])
+def test_non_finite_argument_becomes_an_error(
+    tools: FileTools, media: dict[str, Path], key: str, value: float
+) -> None:
+    result = tools.read({"source": str(media["count.mp4"]), key: value})
+    assert f"{key} must be a finite number" in error_of(result)
+
+
+@pytest.mark.media
+def test_frames_are_never_scaled_above_the_source(tools: FileTools, media: dict[str, Path]) -> None:
+    envelope = tools.read(
+        {"source": str(media["count.mp4"]), "start_s": 0, "end_s": 1, "fps": 1, "size": 1000},
+        session_id=CODEX_SESSION,
+    )
+    image = next(part for part in envelope["content"] if part["type"] == "image_url")
+    data = base64.b64decode(image["image_url"]["url"].partition(",")[2])
+    position = 2
+    while data[position + 1] not in {0xC0, 0xC1, 0xC2}:
+        position += 2 + struct.unpack(">H", data[position + 2 : position + 4])[0]
+    height, width = struct.unpack(">HH", data[position + 5 : position + 9])
+    assert (width, height) == (640, 360)
+    assert "size lowered from 1000 to the source's 640 px" in envelope["content"][0]["text"]
+
+
+@pytest.mark.media
+def test_delivered_frames_stay_within_the_frame_setting(media: dict[str, Path]) -> None:
+    tools = FileTools(Settings(max_frames_per_read=5), RouteTable(), Limits())
+    envelope = tools.read({"source": str(media["count.mp4"]), "start_s": 0, "end_s": 1, "fps": 30})
+    assert sum(part["type"] == "image_url" for part in envelope["content"]) <= 5

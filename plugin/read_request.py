@@ -1,12 +1,14 @@
 """A read of frames and audio, checked and clamped from the model's tool arguments."""
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 from .settings import Settings
 
 MIN_SIZE = 128
-MAX_SIZE = 2048
+# With an image above 2000 px on a side in a request, Hermes keeps 20 images instead of 100.
+MAX_SIZE = 2000
 MAX_FPS = 60.0
 DEFAULT_SPAN_S = 10.0
 MODALITIES = frozenset({"frames", "audio"})
@@ -24,14 +26,19 @@ class ReadRequest:
     crop: tuple[float, float, float, float] | None
     has_frames: bool
     has_audio: bool
-    skip_unchanged: bool
 
 
 def parse_read_args(
-    args: Mapping[str, object], settings: Settings, *, duration_s: float, capture_fps: float
+    args: Mapping[str, object],
+    settings: Settings,
+    *,
+    duration_s: float,
+    capture_fps: float,
+    frame_size: tuple[int, int],
 ) -> tuple[ReadRequest, tuple[str, ...]]:
     """The read the arguments ask for, fitted to a recording of `duration_s` at `capture_fps`.
 
+    `frame_size` is the recording's width and height; frames are never scaled above it.
     Values the read can honour in part are clamped and described in the returned notes.
     Arguments that make no sense raise ValueError with a message the model can act on.
     """
@@ -62,22 +69,18 @@ def parse_read_args(
         )
         fps = capped
 
-    size = int(number(args, "size", settings.read_size))
-    if not MIN_SIZE <= size <= MAX_SIZE:
-        clamped = min(MAX_SIZE, max(MIN_SIZE, size))
-        notes.append(f"size {size} clamped to {clamped}")
-        size = clamped
+    crop = parse_crop(args.get("crop"))
+    size = fit_size(number(args, "size", settings.read_size), crop, frame_size, notes)
 
     modalities = args.get("modalities", ["frames", "audio"])
-    if not isinstance(modalities, list | tuple) or not modalities:
-        raise ValueError("modalities must name at least one of: frames, audio")
+    is_name_list = isinstance(modalities, list | tuple) and all(
+        isinstance(name, str) for name in modalities
+    )
+    if not is_name_list or not modalities:
+        raise ValueError("modalities must be a list naming at least one of: frames, audio")
     unknown = set(modalities) - MODALITIES
     if unknown:
         raise ValueError(f"unknown modalities {sorted(unknown)}; use frames, audio or both")
-
-    skip_unchanged = args.get("skip_unchanged", True)
-    if not isinstance(skip_unchanged, bool):
-        raise ValueError("skip_unchanged must be true or false")
 
     request = ReadRequest(
         source=str(args.get("source", "live")),
@@ -85,21 +88,43 @@ def parse_read_args(
         end_s=end_s,
         fps=fps,
         size=size,
-        crop=parse_crop(args.get("crop")),
+        crop=crop,
         has_frames="frames" in modalities,
         has_audio="audio" in modalities,
-        skip_unchanged=skip_unchanged,
     )
     return request, tuple(notes)
 
 
+def fit_size(
+    value: float,
+    crop: tuple[float, float, float, float] | None,
+    frame_size: tuple[int, int],
+    notes: list[str],
+) -> int:
+    """Long edge `value` clamped to the allowed sizes and to the cropped source; notes appended."""
+    size = int(value)
+    if not MIN_SIZE <= size <= MAX_SIZE:
+        clamped = min(MAX_SIZE, max(MIN_SIZE, size))
+        notes.append(f"size {size} clamped to {clamped}")
+        size = clamped
+    width, height = frame_size
+    crop_w, crop_h = (crop[2], crop[3]) if crop else (1.0, 1.0)
+    source_long_side = math.floor(max(width * crop_w, height * crop_h))
+    if 0 < source_long_side < size:
+        notes.append(f"size lowered from {size} to the source's {source_long_side} px")
+        size = source_long_side
+    return size
+
+
 def number(args: Mapping[str, object], key: str, default: float) -> float:
-    """Numeric argument `key`, or `default` when it is absent."""
+    """Finite numeric argument `key`, or `default` when it is absent."""
     value = args.get(key)
     if value is None:
         return float(default)
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise ValueError(f"{key} must be a number, got {value!r}")
+    if not math.isfinite(value):
+        raise ValueError(f"{key} must be a finite number, got {value!r}")
     return float(value)
 
 
@@ -110,10 +135,13 @@ def parse_crop(value: object) -> tuple[float, float, float, float] | None:
     is_four_numbers = (
         isinstance(value, list | tuple)
         and len(value) == 4
-        and all(isinstance(v, int | float) and not isinstance(v, bool) for v in value)
+        and all(
+            isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v)
+            for v in value
+        )
     )
     if not is_four_numbers:
-        raise ValueError("crop must be [x, y, w, h] with each value from 0 to 1")
+        raise ValueError("crop must be [x, y, w, h] with each value a finite number from 0 to 1")
     x, y, w, h = (float(v) for v in value)
     if min(x, y) < 0 or w <= 0 or h <= 0 or x + w > 1 or y + h > 1:
         raise ValueError(f"crop {[x, y, w, h]} must lie inside the frame (0 to 1 on each axis)")
