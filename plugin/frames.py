@@ -7,11 +7,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .probe import VideoInfo, ffmpeg_version
-from .process import ChildProcess, ProcessFailedError, check_seek
+from .process import ChildProcess, ProcessFailedError
 from .read_request import ReadRequest
 from .results import Frame
+from .seek_failure import check_seek
 
-PROCESS_TIMEOUT_S = 30.0
 FRAME_CEILING_BYTES = 2 * 1024 * 1024
 # `select` compares times that carry rounding error, so a frame 1 ms early still counts.
 SELECT_TOLERANCE_S = 0.001
@@ -52,14 +52,20 @@ def start_frames(
 ) -> ChildProcess:
     """Start the ffmpeg process that writes the JPEG frames of the request's range to stdout.
 
-    `-copyts` keeps the file's own timestamps. `-ss` and `-to` count from the file's start time.
-    `-to` lies one frame past the range's end, because in a container whose time base is one
-    frame, such as AVI, ffmpeg can drop a frame that starts less than a frame before `-to`;
-    `select` ends the range.
+    `-copyts` keeps the file's own timestamps. `-ss` counts from the file's start time and is
+    left out when the seek lies at that start: in an H.264 FLV file whose video starts after
+    the file, a seek to the start fails and ffmpeg reads on from a later keyframe.
+    `-noaccurate_seek` passes every decoded frame to `select`, which drops those before the
+    range, so a seek at the range's start still keeps a frame up to `SELECT_TOLERANCE_S` before
+    it. The decode stops one frame past the range's end: in a container whose time base is one
+    frame, such as AVI, the end of `trim` is rounded to a frame time, which can drop a frame
+    that starts less than a frame before it. `select` ends the range.
     """
     start_s, end_s = request.start_s, request.end_s
-    packet_filter = ["-bsf:v", packet_filter_for(request)] if plan.can_drop_packets else []
     frame_interval_s = 1 / info.fps if info.fps > 0 else 0.0
+    packet_filter = ["-bsf:v", packet_filter_for(request)] if plan.can_drop_packets else []
+    offset_s = plan.seek_s - info.start_s
+    seek = ["-noaccurate_seek", "-ss", f"{offset_s:.6f}"] if offset_s > 0 else []
     command = [
         ffmpeg,
         "-hide_banner",
@@ -67,16 +73,13 @@ def start_frames(
         "-nostdin",
         "-copyts",
         *packet_filter,
-        "-ss",
-        f"{plan.seek_s - info.start_s:.6f}",
-        "-to",
-        f"{end_s + frame_interval_s - info.start_s:.6f}",
+        *seek,
         "-i",
         str(path),
         "-map",
         f"0:{info.video_stream}",
         "-vf",
-        frame_filter(request),
+        frame_filter(request, stop_s=end_s + frame_interval_s),
         "-fps_mode",
         "passthrough",
         "-f",
@@ -91,7 +94,6 @@ def start_frames(
     return ChildProcess(
         command,
         limit_bytes=frame_count * FRAME_CEILING_BYTES,
-        timeout_s=PROCESS_TIMEOUT_S,
         label=str(path),
     )
 
@@ -110,17 +112,21 @@ def _step(request: ReadRequest, time: str) -> str:
     return f"floor(({time}-({request.start_s:.6f}))*{request.fps:g}+{tolerance:.6f})"
 
 
-def frame_filter(request: ReadRequest) -> str:
+def frame_filter(request: ReadRequest, *, stop_s: float) -> str:
     """The ffmpeg filter chain: pick frames at `fps`, crop, fit to `size` and report times.
 
-    Frames outside the range are dropped. The range is cut into steps of `1 / fps`, and the
-    first frame in each step is picked. A step with no frame gives no frame.
+    `trim` ends the stream at `stop_s`, in seconds, which stops the decode. Frames outside the
+    range are dropped. The range is cut into steps of `1 / fps`, and the first frame in each
+    step is picked. A step with no frame gives no frame.
     """
     tolerance = SELECT_TOLERANCE_S
     start_s, end_s = request.start_s, request.end_s
     is_in_range = f"gte(t,{start_s - tolerance:.6f})*lt(t,{end_s - tolerance:.6f})"
     is_new_step = f"gt({_step(request, 't')},{_step(request, 'prev_selected_t')})"
-    chain = [f"select='{is_in_range}*(isnan(prev_selected_t)+{is_new_step})'"]
+    chain = [
+        f"trim=end={stop_s:.6f}",
+        f"select='{is_in_range}*(isnan(prev_selected_t)+{is_new_step})'",
+    ]
     if request.crop:
         x, y, w, h = request.crop
         chain.append(f"crop=iw*{w}:ih*{h}:iw*{x}:ih*{y}")
@@ -147,20 +153,21 @@ def packet_filter_for(request: ReadRequest) -> str:
     return "noise=drop=" + expression.replace(",", "\\,")
 
 
-def collect_frames(job: ChildProcess) -> tuple[Frame, ...]:
-    """The frames the process wrote, each paired with its time from the `showinfo` lines.
+def collect_frames(job: ChildProcess, path: Path, *, deadline_s: float) -> tuple[Frame, ...]:
+    """The frames the process reading `path` wrote, each with its time from the `showinfo` lines.
 
-    A range that holds no frame gives none; ffmpeg 7.0 and later report that as a failure.
-    Raises SeekFailedError when ffmpeg could not seek to the read's start.
+    The process must finish by `deadline_s`, a `time.monotonic` time. A range that holds no
+    frame gives none; ffmpeg 7.0 and later report that as a failure. Raises SeekFailedError when
+    ffmpeg could not seek to the read's start.
     """
     try:
-        data, stderr = job.finish()
+        data, stderr = job.finish(deadline_s)
     except ProcessFailedError as error:
-        check_seek(error.stderr)
+        check_seek(error.stderr, path)
         if NO_FRAME_ERROR in error.stderr and not SHOWINFO_PATTERN.search(error.stderr):
             return ()
         raise
-    check_seek(stderr)
+    check_seek(stderr, path)
     times_s = frame_times(stderr)
     images = split_jpegs(data)
     if len(images) != len(times_s):

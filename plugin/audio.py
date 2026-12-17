@@ -9,9 +9,9 @@ from pathlib import Path
 from .onsets import audio_onsets
 from .packets import SEEK_MARGIN_CONTAINERS, SEEK_MARGIN_S
 from .probe import VideoInfo
-from .process import ChildProcess, check_seek
+from .process import ChildProcess, ProcessFailedError
+from .seek_failure import check_seek
 
-PROCESS_TIMEOUT_S = 30.0
 SAMPLE_RATE_HZ = 16_000
 BYTES_PER_SAMPLE = 2
 AUDIO_SEEK_MIN_S = 0.05
@@ -33,18 +33,22 @@ def start_audio(
     `-copyts` keeps the file's own timestamps, so the trim to the range and the shift that makes
     the range's start sample 0 work in file time. When the audio stream starts later than the
     range, the gap is filled with silence. The output ends where the range or the audio stream
-    ends. Without `should_seek` the process decodes from the start of the file. In MPEG-TS and
+    ends.
+
+    Without `should_seek` the process decodes from the start of the file. In MPEG-TS and
     MPEG-PS the seek lies `SEEK_MARGIN_S` before the range: with the seek at the range's start,
-    AC-3 audio in an MPEG-PS file came out one audio frame (32 ms) late, or ffmpeg failed. A
-    seek under 50 ms into the file is left out: an input seek that close to the start drops the
-    leading samples of an AAC stream.
+    AC-3 audio in an MPEG-PS file comes out one audio frame (32 ms) late, or ffmpeg fails. A
+    seek under 50 ms into the file is left out: an input seek that close to the start can drop the
+    leading samples of an AAC stream. A seek before the video stream's start is left out too:
+    ffmpeg seeks by the video stream, so the seek lands near the video's first frame, and the
+    audio before that point is lost.
     """
     start_s, end_s = span_s
     seek_s = start_s
     if info.container in SEEK_MARGIN_CONTAINERS:
         seek_s = max(info.start_s, start_s - SEEK_MARGIN_S)
     offset_s = seek_s - info.start_s
-    is_seeking = should_seek and offset_s >= AUDIO_SEEK_MIN_S
+    is_seeking = should_seek and offset_s >= AUDIO_SEEK_MIN_S and seek_s >= info.video_start_s
     input_seek = ["-ss", f"{offset_s:.6f}"] if is_seeking else []
     chain = (
         f"atrim=start={start_s:.6f}:end={end_s:.6f},asetpts=PTS-{start_s:.6f}/TB,"
@@ -63,15 +67,22 @@ def start_audio(
     return ChildProcess(
         command,
         limit_bytes=limit_bytes + AUDIO_MARGIN_BYTES,
-        timeout_s=PROCESS_TIMEOUT_S,
         label=str(path),
     )
 
 
-def collect_pcm(job: ChildProcess) -> bytes:
-    """The PCM the process wrote; raises SeekFailedError when ffmpeg could not seek."""
-    pcm, stderr = job.finish()
-    check_seek(stderr)
+def collect_pcm(job: ChildProcess, path: Path, *, deadline_s: float) -> bytes:
+    """The PCM the process reading `path` wrote, once it finishes by `deadline_s`.
+
+    `deadline_s` is a `time.monotonic` time. Raises SeekFailedError when ffmpeg could not seek,
+    whether it then exits with an error or not.
+    """
+    try:
+        pcm, stderr = job.finish(deadline_s)
+    except ProcessFailedError as error:
+        check_seek(error.stderr, path)
+        raise
+    check_seek(stderr, path)
     return pcm
 
 

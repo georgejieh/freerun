@@ -16,7 +16,8 @@ Each name used in more than one file means one thing in Python, Rust, the wire p
 | frame | One still image with its capture time |
 | clip | The audio of one read: one WAV covering the read's time range |
 | `ReadRequest` | One read as the plugin holds it: source, time range, frame rate, size, crop, whether it returns frames and whether it returns audio |
-| `VideoInfo` | What `ffprobe` reports about a video file: duration (unknown for a file that states none), display size, frame rate, whether it has audio, first timestamp, rotation and codec |
+| `VideoInfo` | What `ffprobe` reports about a video file: duration (unknown for a file that states none), display size, frame rate, whether it has audio, first timestamp, where its video and audio streams start, rotation and codec |
+| `FramePlan` | How the frame process of a read runs: where its input seek lies, whether it drops unpicked packets before decoding, and the advice its timeout error gives |
 | `has_audio` | Whether a video file has an audio stream (`VideoInfo`, and in the `freerun_metadata` result), or whether a read returns a clip (`ReadRequest`) |
 | audio onset | A time, in seconds on the source's clock, where a sound begins in the audio of a read. The read header lists them. A sound already present at the start of the read is not an onset |
 | read | One request for frames and a clip over a time range, at a frame rate, size and crop. The answer to a read is a `ReadResult` |

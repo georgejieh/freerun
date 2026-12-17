@@ -4,10 +4,12 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from .process import run
+from .probe import VideoInfo
+from .process import ChildProcess
 
-PACKETS_TIMEOUT_S = 30.0
 PACKETS_CEILING_BYTES = 16 * 1024 * 1024
+# From the start of the file up to the stream's first packet.
+FIRST_PACKET_INTERVAL = "%+#1"
 # Spans searched, one after another, for the keyframe before a time.
 KEYFRAME_SEARCH_S = (10.0, 60.0)
 # Containers without a keyframe index, MPEG-TS and MPEG-PS: a seek lands near the target, not on
@@ -29,11 +31,11 @@ class Packet:
     is_keyframe: bool
 
 
-def read_packets(path: Path, ffprobe: str, stream: int, interval: str) -> tuple[Packet, ...]:
-    """The packets of stream `stream` in `interval`, an entry of ffprobe's `-read_intervals`.
+def start_listing(path: Path, ffprobe: str, stream: int, interval: str) -> ChildProcess:
+    """Start the ffprobe process that lists the packets of stream `stream` in `interval`.
 
-    An interval with a start time begins with a seek, which lands at or before that time, so the
-    first packets can be earlier.
+    `interval` is an entry of ffprobe's `-read_intervals`. An interval with a start time begins
+    with a seek, which can land before that time, so the first packets can be earlier.
     """
     command = [
         ffprobe,
@@ -44,9 +46,15 @@ def read_packets(path: Path, ffprobe: str, stream: int, interval: str) -> tuple[
         "-print_format", "json",
         str(path),
     ]  # fmt: skip
-    stdout, _ = run(
-        command, limit_bytes=PACKETS_CEILING_BYTES, timeout_s=PACKETS_TIMEOUT_S, label=str(path)
-    )
+    return ChildProcess(command, limit_bytes=PACKETS_CEILING_BYTES, label=str(path))
+
+
+def listed_packets(job: ChildProcess, path: Path, *, deadline_s: float) -> tuple[Packet, ...]:
+    """The packets the listing of `path` found, once it finishes by `deadline_s`.
+
+    `deadline_s` is a `time.monotonic` time.
+    """
+    stdout, _ = job.finish(deadline_s)
     try:
         entries = json.loads(stdout).get("packets", [])
     except json.JSONDecodeError as error:
@@ -62,19 +70,23 @@ def read_packets(path: Path, ffprobe: str, stream: int, interval: str) -> tuple[
 
 
 def keyframe_before(
-    path: Path, ffprobe: str, stream: int, time_s: float, *, earliest_s: float
+    path: Path, ffprobe: str, info: VideoInfo, time_s: float, *, deadline_s: float
 ) -> float | None:
-    """Decode time of the last keyframe shown at or before `time_s`.
+    """Decode time of the last keyframe of the video stream shown at or before `time_s`.
 
-    The search goes back no further than `earliest_s` and the last span of `KEYFRAME_SEARCH_S`;
-    None when it finds no keyframe there.
+    `info` is the file's probe result. The search goes back no further than the start of the
+    file and the last span of `KEYFRAME_SEARCH_S`; None when it finds no keyframe there. Every
+    listing finishes by `deadline_s`, a `time.monotonic` time.
     """
+    earliest_s = info.start_s
     for search_s in KEYFRAME_SEARCH_S:
         from_s = max(earliest_s, time_s - search_s)
-        # A seek lands on a packet decoded at or before its target, which can be the packet after
-        # a keyframe shown at the target, so a search back to the earliest time does not seek.
+        # A seek can land on the packet after a keyframe shown at its target, so a search back to
+        # the earliest time does not seek.
         start = "" if from_s <= earliest_s else f"{from_s:.6f}"
-        packets = read_packets(path, ffprobe, stream, f"{start}%{time_s + TIME_TOLERANCE_S:.6f}")
+        interval = f"{start}%{time_s + TIME_TOLERANCE_S:.6f}"
+        job = start_listing(path, ffprobe, info.video_stream, interval)
+        packets = listed_packets(job, path, deadline_s=deadline_s)
         keyframes = [
             packet
             for packet in packets
@@ -90,12 +102,12 @@ def keyframe_before(
     return None
 
 
-def first_packet_s(path: Path, ffprobe: str, stream: int) -> float | None:
-    """Presentation time of the first packet of stream `stream`; None when it has none.
+def first_packet_s(job: ChildProcess, path: Path, *, deadline_s: float) -> float | None:
+    """Presentation time of the first packet a `FIRST_PACKET_INTERVAL` listing finds, or None.
 
-    ffprobe reads from the start of the file up to that packet.
+    The listing must finish by `deadline_s`, a `time.monotonic` time.
     """
-    packets = read_packets(path, ffprobe, stream, "%+#1")
+    packets = listed_packets(job, path, deadline_s=deadline_s)
     return next((packet.pts_s for packet in packets if packet.pts_s is not None), None)
 
 

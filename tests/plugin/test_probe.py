@@ -153,6 +153,12 @@ def test_late_audio_stream_start_is_recorded(media: dict[str, Path], ffprobe: st
 
 
 @pytest.mark.media
+def test_late_video_stream_start_is_recorded(media: dict[str, Path], ffprobe: str) -> None:
+    info = probe(media["late_video.mp4"], ffprobe)
+    assert (info.start_s, info.video_start_s, info.audio_start_s) == pytest.approx((0, 0.5, 0))
+
+
+@pytest.mark.media
 def test_probe_asks_for_named_fields_with_a_minimal_environment(
     media: dict[str, Path], ffprobe: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

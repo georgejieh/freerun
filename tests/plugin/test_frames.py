@@ -2,21 +2,34 @@
 
 import base64
 import math
+import re
 import struct
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from freerun.plugin import frames
-from freerun.plugin.frames import collect_frames, frame_times, split_jpegs
+from freerun.plugin import frames, process
+from freerun.plugin.frames import collect_frames, frame_times, packet_filter_for, split_jpegs
 from freerun.plugin.probe import probe
-from freerun.plugin.process import ProcessFailedError, SeekFailedError
+from freerun.plugin.process import ProcessFailedError
 from freerun.plugin.results import Frame
+from freerun.plugin.seek_failure import SeekFailedError
 from freerun.plugin.video_file import read_video_file
 from media_reads import FRAME_30_S, is_frame_command, read_file, record_commands, request
 
 SOF_MARKERS = {0xC0, 0xC1, 0xC2}
 SHOWINFO_LINE = "[Parsed_showinfo_3 @ 0x1] n:   0 pts:      0 pts_time:0\n"
+PATH = Path("clip.vob")
+SEEK_FAILED_LINE = "[in#0/mpeg @ 000001f7ccc02a40] could not seek to position 5.528\n"
+# The fake jobs below finish at once and ignore the deadline they are given.
+DEADLINE_S = 0.0
+# `count.mp4` is MPEG-4 part 2 at 30 fps with ffmpeg's default keyframe interval of 12 frames.
+COUNT_FPS = 30
+COUNT_KEYFRAME_INTERVAL = 12
+# `loop60.avi` holds 121 frames over 2 s, which a read at 10 fps cuts into 21 steps.
+LOOP60_PACKETS = 121
+LOOP60_STEPS_AT_10_FPS = 21
 
 
 def jpeg_size(frame: Frame) -> tuple[int, int]:
@@ -38,8 +51,30 @@ class FailedJob:
     def __init__(self, stderr: str) -> None:
         self.stderr = stderr
 
-    def finish(self) -> tuple[bytes, str]:
-        raise ProcessFailedError("clip.mp4 could not be read", self.stderr)
+    def finish(self, _: float) -> tuple[bytes, str]:
+        raise ProcessFailedError("clip.vob could not be read", self.stderr)
+
+
+class FinishedJob:
+    """A finished frame process that exited with code 0 after writing `stderr`."""
+
+    def __init__(self, stderr: str) -> None:
+        self.stderr = stderr
+
+    def finish(self, _: float) -> tuple[bytes, str]:
+        return b"", self.stderr
+
+
+def kept_packets(ffmpeg: str, path: Path, packet_filter: str, *input_options: str) -> int:
+    """How many video packets of `path` pass `packet_filter`, an input bitstream filter."""
+    command = [
+        ffmpeg, "-v", "error", *input_options, "-bsf:v", packet_filter, "-i", str(path),
+        "-map", "0:v", "-c", "copy", "-f", "framecrc", "-",
+    ]  # fmt: skip
+    listing = subprocess.run(
+        command, capture_output=True, check=True, env=process.environment()
+    ).stdout.decode("ascii")
+    return sum(1 for line in listing.splitlines() if line and not line.startswith("#"))
 
 
 def test_split_jpegs_separates_concatenated_images() -> None:
@@ -84,7 +119,8 @@ def test_frame_times_read_a_line_that_follows_a_progress_line() -> None:
 
 
 def test_a_range_without_a_frame_gives_no_frames() -> None:
-    assert collect_frames(FailedJob(f"{frames.NO_FRAME_ERROR}\n")) == ()
+    job = FailedJob(f"{frames.NO_FRAME_ERROR}\n")
+    assert collect_frames(job, PATH, deadline_s=DEADLINE_S) == ()
 
 
 @pytest.mark.parametrize(
@@ -94,16 +130,18 @@ def test_a_range_without_a_frame_gives_no_frames() -> None:
 )
 def test_a_frame_process_that_fails_is_an_error(stderr: str) -> None:
     with pytest.raises(ProcessFailedError):
-        collect_frames(FailedJob(stderr))
+        collect_frames(FailedJob(stderr), PATH, deadline_s=DEADLINE_S)
 
 
 def test_a_failed_seek_is_not_read_as_a_range_without_frames() -> None:
-    stderr = (
-        "[in#0/mpeg @ 000001f7ccc02a40] could not seek to position 5.528\n"
-        f"{frames.NO_FRAME_ERROR}\n"
-    )
+    job = FailedJob(f"{SEEK_FAILED_LINE}{frames.NO_FRAME_ERROR}\n")
     with pytest.raises(SeekFailedError, match=r"could not seek to position 5\.528"):
-        collect_frames(FailedJob(stderr))
+        collect_frames(job, PATH, deadline_s=DEADLINE_S)
+
+
+def test_a_failed_seek_is_found_when_ffmpeg_exits_without_an_error() -> None:
+    with pytest.raises(SeekFailedError, match=r"could not seek to position 5\.528"):
+        collect_frames(FinishedJob(SEEK_FAILED_LINE), PATH, deadline_s=DEADLINE_S)
 
 
 @pytest.mark.media
@@ -199,6 +237,24 @@ def test_a_frame_within_the_tolerance_before_the_range_is_read(
 
 
 @pytest.mark.media
+def test_a_read_that_starts_on_a_keyframe_decodes_from_that_keyframe(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start_s, end_s = 2.0, 2.5
+    assert start_s * COUNT_FPS % COUNT_KEYFRAME_INTERVAL == 0
+    commands = record_commands(monkeypatch)
+    read_file(media["count.mp4"], request(start_s, end_s, fps=10.0), ffmpeg, ffprobe=ffprobe)
+    (command,) = [command for command in commands if is_frame_command(command)]
+    counted = [command[0], "-v", "verbose", "-threads", "1", *command[1:]]
+    stderr = subprocess.run(
+        counted, capture_output=True, check=True, env=process.environment()
+    ).stderr.decode("utf-8", errors="replace")
+    decoded = int(re.search(r"(\d+) frames decoded", stderr)[1])
+    frames_to_stop = (end_s - start_s) * COUNT_FPS + 1
+    assert decoded < frames_to_stop + COUNT_KEYFRAME_INTERVAL
+
+
+@pytest.mark.media
 def test_metadata_that_looks_like_a_frame_line_is_ignored(
     media: dict[str, Path], ffmpeg: str, ffprobe: str
 ) -> None:
@@ -240,6 +296,24 @@ def test_the_packet_filter_runs_on_intra_video_with_uneven_frame_times(
     commands = record_commands(monkeypatch)
     read_file(media[name], request(0.25, 7.5, fps=7.0), ffmpeg, ffprobe=ffprobe)
     assert all("-bsf:v" in command for command in commands if is_frame_command(command))
+
+
+@pytest.mark.media
+def test_the_packet_filter_drops_all_but_the_first_packet_of_each_step(
+    media: dict[str, Path], ffmpeg: str
+) -> None:
+    packet_filter = packet_filter_for(request(0.0, 2.0, fps=10.0))
+    assert kept_packets(ffmpeg, media["loop60.avi"], packet_filter) == LOOP60_STEPS_AT_10_FPS
+
+
+@pytest.mark.media
+def test_the_packet_filter_keeps_packets_without_a_time(
+    media: dict[str, Path], ffmpeg: str
+) -> None:
+    packet_filter = packet_filter_for(request(0.0, 2.0, fps=10.0))
+    # Without `nofillin` ffmpeg gives an AVI packet its decode time as its presentation time.
+    kept = kept_packets(ffmpeg, media["loop60.avi"], packet_filter, "-fflags", "+nofillin")
+    assert kept == LOOP60_PACKETS
 
 
 @pytest.mark.media
