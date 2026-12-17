@@ -13,9 +13,9 @@ FIRST_PACKET_INTERVAL = "%+#1"
 # Spans searched, one after another, for the keyframe before a time.
 KEYFRAME_SEARCH_S = (10.0, 60.0)
 # Containers without a keyframe index, MPEG-TS and MPEG-PS: a seek lands near the target, not on
-# a keyframe, and often after the keyframe that precedes it. Reads seek this far before the
-# range. A frame read then moves its seek to the keyframe that precedes the range when that is
-# earlier.
+# a keyframe, and often after the keyframe that precedes it. Frame reads in them seek this far
+# before the range, then move the seek to the keyframe that precedes the range when that is
+# earlier. Audio reads seek this far before the range in every container.
 SEEK_MARGIN_CONTAINERS = frozenset({"mpegts", "mpeg"})
 SEEK_MARGIN_S = 3.0
 # Timestamps in a listing are rounded to the microsecond.

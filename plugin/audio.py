@@ -7,7 +7,7 @@ import wave
 from pathlib import Path
 
 from .onsets import audio_onsets
-from .packets import SEEK_MARGIN_CONTAINERS, SEEK_MARGIN_S
+from .packets import SEEK_MARGIN_S
 from .probe import VideoInfo
 from .process import ChildProcess, ProcessFailedError
 from .seek_failure import check_seek
@@ -33,23 +33,12 @@ def start_audio(
     `-copyts` keeps the file's own timestamps, so the trim to the range and the shift that makes
     the range's start sample 0 work in file time. When the audio stream starts later than the
     range, the gap is filled with silence. The output ends where the range or the audio stream
-    ends.
-
-    Without `should_seek` the process decodes from the start of the file. In MPEG-TS and
-    MPEG-PS the seek lies `SEEK_MARGIN_S` before the range: with the seek at the range's start,
-    AC-3 audio in an MPEG-PS file comes out one audio frame (32 ms) late, or ffmpeg fails. A
-    seek under 50 ms into the file is left out: an input seek that close to the start can drop the
-    leading samples of an AAC stream. A seek before the video stream's start is left out too:
-    ffmpeg seeks by the video stream, so the seek lands near the video's first frame, and the
-    audio before that point is lost.
+    ends. The process seeks to `audio_seek_s`; without `should_seek` it decodes from the start of
+    the file.
     """
     start_s, end_s = span_s
-    seek_s = start_s
-    if info.container in SEEK_MARGIN_CONTAINERS:
-        seek_s = max(info.start_s, start_s - SEEK_MARGIN_S)
-    offset_s = seek_s - info.start_s
-    is_seeking = should_seek and offset_s >= AUDIO_SEEK_MIN_S and seek_s >= info.video_start_s
-    input_seek = ["-ss", f"{offset_s:.6f}"] if is_seeking else []
+    seek_s = audio_seek_s(info, start_s) if should_seek else None
+    input_seek = [] if seek_s is None else ["-ss", f"{seek_s - info.start_s:.6f}"]
     chain = (
         f"atrim=start={start_s:.6f}:end={end_s:.6f},asetpts=PTS-{start_s:.6f}/TB,"
         "aresample=async=1:first_pts=0"
@@ -69,6 +58,23 @@ def start_audio(
         limit_bytes=limit_bytes + AUDIO_MARGIN_BYTES,
         label=str(path),
     )
+
+
+def audio_seek_s(info: VideoInfo, start_s: float) -> float | None:
+    """Where an audio read of a range from `start_s` seeks to, in seconds; None for no seek.
+
+    The seek lies `SEEK_MARGIN_S` before the range, and the trim drops what lies before it. With
+    the seek at the range's start, the clip can start with silence where the file has sound, and
+    AC-3 audio in an MPEG-PS file comes out one audio frame (32 ms at 48 kHz) late, or ffmpeg
+    fails. A seek under 50 ms into the file is left out: an input seek that close to the start
+    can drop the leading samples of an AAC stream. A seek before the video stream's start is
+    left out too: ffmpeg usually seeks by the video stream, so the seek lands near the video's
+    first frame, and the audio before that point is lost.
+    """
+    seek_s = max(info.start_s, start_s - SEEK_MARGIN_S)
+    if seek_s - info.start_s < AUDIO_SEEK_MIN_S or seek_s < info.video_start_s:
+        return None
+    return seek_s
 
 
 def collect_pcm(job: ChildProcess, path: Path, *, deadline_s: float) -> bytes:

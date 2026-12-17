@@ -1,13 +1,16 @@
 """Tests for reading the audio of a range."""
 
+import array
 import base64
 import io
 import re
 import wave
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from freerun.plugin.audio import clip, collect_pcm
+from freerun.plugin.audio import audio_seek_s, clip, collect_pcm
+from freerun.plugin.packets import SEEK_MARGIN_S
 from freerun.plugin.probe import VideoInfo, probe
 from freerun.plugin.process import ProcessFailedError
 from freerun.plugin.seek_failure import SeekFailedError
@@ -29,6 +32,14 @@ PATH = Path("clip.vob")
 SEEK_FAILED_LINE = "[in#0/mpeg @ 0000012b2e5e7d80] could not seek to position 5.528\n"
 # The fake jobs below finish at once and ignore the deadline they are given.
 DEADLINE_S = 0.0
+LATE_VIDEO_INFO = replace(INFO, duration_s=20.0, video_start_s=5.0)
+SAMPLES_2_MS = RATE_HZ // 500
+
+
+def wav_samples(wav_b64: str) -> array.array:
+    """The 16-bit samples of a base64 WAV."""
+    with wave.open(io.BytesIO(base64.b64decode(wav_b64))) as wav:
+        return array.array("h", wav.readframes(wav.getnframes()))
 
 
 class FinishedJob:
@@ -282,3 +293,34 @@ def test_onsets_of_late_audio_are_in_file_time_in_every_container(
     result = read_video_file(path, read, ffmpeg, ffprobe=ffprobe, info=info)
     expected_s = [info.start_s + beep_s for beep_s in beeps_s]
     assert onset_times(result.notes) == pytest.approx(expected_s, abs=FRAME_30_S)
+
+
+def test_an_audio_seek_that_lands_on_the_video_start_is_kept() -> None:
+    start_s = LATE_VIDEO_INFO.video_start_s + SEEK_MARGIN_S
+    assert audio_seek_s(LATE_VIDEO_INFO, start_s) == LATE_VIDEO_INFO.video_start_s
+
+
+def test_an_audio_seek_before_a_late_video_start_is_left_out() -> None:
+    start_s = LATE_VIDEO_INFO.video_start_s + SEEK_MARGIN_S / 2
+    assert audio_seek_s(LATE_VIDEO_INFO, start_s) is None
+
+
+@pytest.mark.media
+def test_audio_after_a_seek_has_sound_from_its_first_samples(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str
+) -> None:
+    read = request(4.0, 4.5, has_frames=False, has_audio=True)
+    result = read_file(media["count.mp4"], read, ffmpeg, ffprobe=ffprobe)
+    assert "no audio onsets found" in result.notes
+    samples = wav_samples(result.wav_b64)
+    peak = max(abs(sample) for sample in samples)
+    assert max(abs(sample) for sample in samples[:SAMPLES_2_MS]) > peak / 2
+
+
+@pytest.mark.media
+def test_the_onset_after_an_audio_seek_is_the_file_s_own(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str
+) -> None:
+    read = request(6.0, 7.0, has_frames=False, has_audio=True)
+    result = read_file(media["onset_g60.mkv"], read, ffmpeg, ffprobe=ffprobe)
+    assert onset_times(result.notes) == pytest.approx([6.1], abs=0.04)

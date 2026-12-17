@@ -4,17 +4,25 @@ import base64
 import json
 import math
 import struct
+import time
 from pathlib import Path
 
 import pytest
-from freerun.plugin import handlers
+from freerun.plugin import handlers, video_file
+from freerun.plugin import probe as probe_module
 from freerun.plugin.budget import Limits
 from freerun.plugin.handlers import NO_LIVE_RECORDING, FileTools
+from freerun.plugin.probe import VideoInfo
 from freerun.plugin.process import ProcessTimeoutError
 from freerun.plugin.route import RouteTable
 from freerun.plugin.settings import Settings
 
 CODEX_SESSION = "codex-session"
+INFO = VideoInfo(duration_s=10.0, width=320, height=180, fps=30.0, start_s=0.0, rotation=0)
+# How long each stand-in process of a slow read runs, in seconds.
+PROBE_RUN_S = 1.0
+VERSION_RUN_S = 9.0
+DECODE_RUN_S = 29.0
 
 
 @pytest.fixture
@@ -132,7 +140,7 @@ def test_handlers_turn_failures_into_errors(
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"")
 
-    def failing_probe(*_: object) -> None:
+    def failing_probe(*_: object, **__: object) -> None:
         raise error
 
     monkeypatch.setattr(handlers, "find_tool", lambda name: name)
@@ -171,3 +179,63 @@ def test_delivered_frames_stay_within_the_frame_setting(media: dict[str, Path]) 
     tools = FileTools(Settings(max_frames_per_read=5), RouteTable(), Limits())
     envelope = tools.read({"source": str(media["count.mp4"]), "start_s": 0, "end_s": 1, "fps": 30})
     assert sum(part["type"] == "image_url" for part in envelope["content"]) <= 5
+
+
+class FakeClock:
+    """A `time.monotonic` that moves only when a stand-in process runs."""
+
+    def __init__(self) -> None:
+        self.now_s = 0.0
+
+    def monotonic(self) -> float:
+        return self.now_s
+
+    def run(self, duration_s: float, deadline_s: float) -> None:
+        """Move on by `duration_s`; past `deadline_s`, stop there with ProcessTimeoutError."""
+        if self.now_s + duration_s > deadline_s:
+            self.now_s = max(self.now_s, deadline_s)
+            raise ProcessTimeoutError("a stand-in process ran past its deadline")
+        self.now_s += duration_s
+
+
+class SlowFrameJob:
+    """A frame process that runs `DECODE_RUN_S` on `clock`, then writes one frame at 0 s."""
+
+    def __init__(self, clock: FakeClock) -> None:
+        self.clock = clock
+
+    def finish(self, deadline_s: float) -> tuple[bytes, str]:
+        self.clock.run(DECODE_RUN_S, deadline_s)
+        return b"\xff\xd8\xff\xd9", "[Parsed_showinfo_3 @ 0x1] n:   0 pts:      0 pts_time:0\n"
+
+    def close(self) -> None:
+        """Nothing to stop."""
+
+
+def test_a_read_with_a_cold_version_cache_ends_at_its_deadline(
+    tools: FileTools, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"")
+    clock = FakeClock()
+    monkeypatch.setattr(time, "monotonic", clock.monotonic)
+
+    def deadline_of(options: dict[str, object]) -> float:
+        return options.get("deadline_s") or clock.now_s + options["timeout_s"]
+
+    def slow_probe(*_: object, **options: object) -> VideoInfo:
+        clock.run(PROBE_RUN_S, deadline_of({"timeout_s": probe_module.PROBE_TIMEOUT_S, **options}))
+        return INFO
+
+    def slow_version_lookup(*_: object, **options: object) -> tuple[bytes, str]:
+        clock.run(VERSION_RUN_S, deadline_of(options))
+        return b"ffmpeg version 9.0.1", ""
+
+    monkeypatch.setattr(handlers, "probe", slow_probe)
+    monkeypatch.setattr(probe_module, "_versions", {})
+    monkeypatch.setattr(probe_module, "run", slow_version_lookup)
+    monkeypatch.setattr(video_file, "start_frames", lambda *_: SlowFrameJob(clock))
+    args = {"source": str(clip), "start_s": 0, "end_s": 1, "fps": 1, "modalities": ["frames"]}
+    result = tools.read(args)
+    assert "took longer than 30 s to read" in error_of(result)
+    assert clock.now_s == video_file.READ_TIMEOUT_S

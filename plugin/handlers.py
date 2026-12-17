@@ -3,6 +3,7 @@
 import dataclasses
 import json
 import logging
+import time
 from pathlib import Path
 
 from .budget import Limits, fit_request, fit_result
@@ -11,7 +12,7 @@ from .read_request import parse_read_args
 from .results import to_envelope
 from .route import RouteTable
 from .settings import Settings
-from .video_file import file_span, read_video_file
+from .video_file import READ_TIMEOUT_S, file_span, read_video_file
 
 logger = logging.getLogger(__name__)
 
@@ -57,11 +58,15 @@ class FileTools:
         )
 
     def read(self, args: dict[str, object], **context: object) -> dict[str, object] | str:
-        """Frames and audio of a range of the video file named by `source`."""
+        """Frames and audio of a range of the video file named by `source`.
+
+        The probe and every process of the read finish within `READ_TIMEOUT_S` of the call.
+        """
+        deadline_s = time.monotonic() + READ_TIMEOUT_S
         try:
             path = video_path(args)
             ffprobe = required_tool("ffprobe")
-            info = probe(path, ffprobe)
+            info = probe(path, ffprobe, deadline_s=deadline_s)
             request, notes = parse_read_args(
                 args,
                 self._settings,
@@ -72,7 +77,9 @@ class FileTools:
             route = self._routes.route_for(str(context.get("session_id") or ""))
             request, fit_notes = fit_request(request, route, self._limits)
             ffmpeg = required_tool("ffmpeg")
-            result = read_video_file(path, request, ffmpeg, ffprobe=ffprobe, info=info)
+            result = read_video_file(
+                path, request, ffmpeg, ffprobe=ffprobe, info=info, deadline_s=deadline_s
+            )
         except READ_ERRORS as error:
             return failure(args, error)
         result = dataclasses.replace(result, notes=(*notes, *fit_notes, *result.notes))

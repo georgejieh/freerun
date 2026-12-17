@@ -1,4 +1,4 @@
-"""Requests, reads and checks that the tests of video file reads share."""
+"""Requests, reads, stand-in processes and checks that the tests of video file reads share."""
 
 import array
 import base64
@@ -6,19 +6,24 @@ import io
 import math
 import re
 import subprocess
+import time
 import wave
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from freerun.plugin.probe import probe
+from freerun.plugin import video_file
+from freerun.plugin.probe import ffmpeg_version, probe
+from freerun.plugin.process import ProcessFailedError
 from freerun.plugin.read_request import ReadRequest
 from freerun.plugin.results import ReadResult
 from freerun.plugin.video_file import read_video_file
 
 RATE_HZ = 16_000
+SEEK_FAILED_LINE = "[in#0/mpeg @ 0000012b2e5e7d80] could not seek to position 5.528\n"
 # One frame at 30 fps: the most a time may be off.
 FRAME_30_S = 0.034
+VERSION_LOOKUP_S = 10.0
 
 BASE_REQUEST = ReadRequest(
     source="file",
@@ -103,3 +108,37 @@ def is_frame_command(command: list[str]) -> bool:
 def seek_of(command: list[str]) -> float:
     """The input seek of an ffmpeg command, in seconds from the file's start."""
     return float(command[command.index("-ss") + 1])
+
+
+class FailedJob:
+    """An ffmpeg process that exited with an error after writing `stderr`."""
+
+    def __init__(self, stderr: str) -> None:
+        self.stderr = stderr
+
+    def finish(self, _: float) -> tuple[bytes, str]:
+        raise ProcessFailedError("clip.mp4 could not be read", self.stderr)
+
+    def close(self) -> None:
+        """Nothing to stop."""
+
+
+def failing_then(first: Exception, then: Exception) -> object:
+    """A stand-in for a collect function that raises `first`, then `then` on every later call."""
+    errors = [first]
+
+    def collect(*_: object, **__: object) -> object:
+        raise errors.pop() if errors else then
+
+    return collect
+
+
+def frame_commands(commands: list[list[str]]) -> list[list[str]]:
+    """The ffmpeg frame reads among `commands`."""
+    return [command for command in commands if is_frame_command(command)]
+
+
+def end_reads_after(monkeypatch: pytest.MonkeyPatch, ffmpeg: str, timeout_s: float) -> None:
+    """Make every read end `timeout_s` after it starts, with ffmpeg's version looked up first."""
+    ffmpeg_version(ffmpeg, deadline_s=time.monotonic() + VERSION_LOOKUP_S)
+    monkeypatch.setattr(video_file, "READ_TIMEOUT_S", timeout_s)

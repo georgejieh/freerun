@@ -45,6 +45,31 @@ def parse_read_args(
     message the model can act on.
     """
     notes: list[str] = []
+    start_s, end_s = clamped_range(args, recording_span_s, notes)
+    fps = fitted_fps(args, settings, capture_fps=capture_fps, span_s=end_s - start_s, notes=notes)
+    crop = parse_crop(args.get("crop"))
+    size = fit_size(number(args, "size", settings.read_size), crop, frame_size, notes)
+    modalities = parse_modalities(args.get("modalities", ["frames", "audio"]))
+    request = ReadRequest(
+        source=str(args.get("source", "live")),
+        start_s=start_s,
+        end_s=end_s,
+        fps=fps,
+        size=size,
+        crop=crop,
+        has_frames="frames" in modalities,
+        has_audio="audio" in modalities,
+    )
+    return request, tuple(notes)
+
+
+def clamped_range(
+    args: Mapping[str, object], recording_span_s: tuple[float, float], notes: list[str]
+) -> tuple[float, float]:
+    """The range `start_s` to `end_s` the arguments ask for, clamped to `recording_span_s`.
+
+    The range defaults to the recording's last `DEFAULT_SPAN_S`. A clamp is noted in `notes`.
+    """
     first_s, last_s = recording_span_s
     end_s = number(args, "end_s", last_s)
     start_s = number(args, "start_s", max(first_s, end_s - DEFAULT_SPAN_S))
@@ -57,7 +82,21 @@ def parse_read_args(
     if start_s < first_s or end_s > last_s:
         start_s, end_s = max(first_s, start_s), min(last_s, end_s)
         notes.append(f"range clamped to the recording: {start_s:.2f} to {end_s:.2f} s")
+    return start_s, end_s
 
+
+def fitted_fps(
+    args: Mapping[str, object],
+    settings: Settings,
+    *,
+    capture_fps: float,
+    span_s: float,
+    notes: list[str],
+) -> float:
+    """The `fps` argument, lowered to the recording's rate and to the frame cap over `span_s`.
+
+    Each lowering is noted in `notes`.
+    """
     fps = number(args, "fps", settings.read_fps)
     if fps <= 0:
         raise ValueError(f"fps must be above 0, got {fps}")
@@ -65,7 +104,6 @@ def parse_read_args(
     if fps > fps_limit:
         notes.append(f"fps lowered from {fps:g} to the recording's {fps_limit:g}")
         fps = fps_limit
-    span_s = end_s - start_s
     if span_s * fps > settings.max_frames_per_read:
         capped = settings.max_frames_per_read / span_s
         notes.append(
@@ -73,31 +111,18 @@ def parse_read_args(
             f"{settings.max_frames_per_read} frames; read a shorter range for more"
         )
         fps = capped
+    return fps
 
-    crop = parse_crop(args.get("crop"))
-    size = fit_size(number(args, "size", settings.read_size), crop, frame_size, notes)
 
-    modalities = args.get("modalities", ["frames", "audio"])
-    is_name_list = isinstance(modalities, list | tuple) and all(
-        isinstance(name, str) for name in modalities
-    )
-    if not is_name_list or not modalities:
+def parse_modalities(value: object) -> frozenset[str]:
+    """The names in the `modalities` argument, a non-empty list of `frames` and `audio`."""
+    is_name_list = isinstance(value, list | tuple) and all(isinstance(name, str) for name in value)
+    if not is_name_list or not value:
         raise ValueError("modalities must be a list naming at least one of: frames, audio")
-    unknown = set(modalities) - MODALITIES
+    unknown = set(value) - MODALITIES
     if unknown:
         raise ValueError(f"unknown modalities {sorted(unknown)}; use frames, audio or both")
-
-    request = ReadRequest(
-        source=str(args.get("source", "live")),
-        start_s=start_s,
-        end_s=end_s,
-        fps=fps,
-        size=size,
-        crop=crop,
-        has_frames="frames" in modalities,
-        has_audio="audio" in modalities,
-    )
-    return request, tuple(notes)
+    return frozenset(value)
 
 
 def fit_size(

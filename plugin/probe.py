@@ -5,6 +5,7 @@ import math
 import re
 import shutil
 import threading
+import time
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -13,7 +14,6 @@ from .process import run
 
 PROBE_TIMEOUT_S = 30.0
 PROBE_CEILING_BYTES = 1024 * 1024
-VERSION_TIMEOUT_S = 10.0
 VERSION_CEILING_BYTES = 64 * 1024
 PROBE_ENTRIES = (
     "format=format_name,start_time,duration"
@@ -70,8 +70,14 @@ def find_tool(name: str) -> str | None:
     return shutil.which(name)
 
 
-def probe(path: Path, ffprobe: str) -> VideoInfo:
-    """Metadata of the video file at `path`; raises ValueError naming it when it is not one."""
+def probe(path: Path, ffprobe: str, *, deadline_s: float | None = None) -> VideoInfo:
+    """Metadata of the video file at `path`; raises ValueError naming it when it is not one.
+
+    ffprobe must finish by `deadline_s`, a `time.monotonic` time, or within `PROBE_TIMEOUT_S`
+    when it is None.
+    """
+    if deadline_s is None:
+        deadline_s = time.monotonic() + PROBE_TIMEOUT_S
     command = [
         ffprobe,
         "-v",
@@ -83,7 +89,7 @@ def probe(path: Path, ffprobe: str) -> VideoInfo:
         str(path),
     ]
     stdout, _ = run(
-        command, limit_bytes=PROBE_CEILING_BYTES, timeout_s=PROBE_TIMEOUT_S, label=str(path)
+        command, limit_bytes=PROBE_CEILING_BYTES, deadline_s=deadline_s, label=str(path)
     )
     try:
         report = json.loads(stdout)
@@ -170,14 +176,17 @@ def _rate(video: dict[str, object], key: str) -> Fraction | None:
     return Fraction(int(numerator), int(denominator))
 
 
-def ffmpeg_version(ffmpeg: str) -> tuple[int, int] | None:
-    """Major and minor version of the ffmpeg at `ffmpeg`, read once per path; None when unknown."""
+def ffmpeg_version(ffmpeg: str, *, deadline_s: float) -> tuple[int, int] | None:
+    """Major and minor version of the ffmpeg at `ffmpeg`, read once per path; None when unknown.
+
+    A lookup must finish by `deadline_s`, a `time.monotonic` time.
+    """
     with _version_lock:
         if ffmpeg not in _versions:
             stdout, _ = run(
                 [ffmpeg, "-version"],
                 limit_bytes=VERSION_CEILING_BYTES,
-                timeout_s=VERSION_TIMEOUT_S,
+                deadline_s=deadline_s,
                 label="ffmpeg -version",
             )
             _versions[ffmpeg] = parse_version(stdout.decode("utf-8", errors="replace"))
