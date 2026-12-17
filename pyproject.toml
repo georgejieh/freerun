@@ -17,6 +17,7 @@ ignore = [
   "D107",     # __init__ is documented on the class
   "PLR2004",  # named constants are enforced by review, with the unit in the name
   "TRY003",   # messages are written where the error is raised
+  "TRY004",   # bad tool arguments raise ValueError, which handlers turn into tool errors
 ]
 
 [tool.ruff.lint.pydocstyle]
