@@ -40,4 +40,5 @@ addopts = "-q --strict-markers"
 markers = [
   "media: needs ffmpeg on PATH or bundled with Hermes",
   "native: needs a built freerund binary",
+  "godot: needs a Godot 4.7 binary, FREERUN_GODOT or godot on PATH",
 ]

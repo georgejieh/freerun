@@ -1,0 +1,14 @@
+config_version=5
+
+[application]
+
+config/name="freerun replay test"
+run/main_scene="res://main.tscn"
+
+[autoload]
+
+FreerunReplay="*res://addons/freerun/freerun_replay.gd"
+
+[editor_plugins]
+
+enabled=PackedStringArray("res://addons/freerun/plugin.cfg")
