@@ -29,6 +29,10 @@ STDERR_CEILING_BYTES = 8 * 1024 * 1024
 PIPE_CHUNK_BYTES = 64 * 1024
 # `select` compares times that carry rounding error, so a frame 1 ms early still counts.
 SELECT_TOLERANCE_S = 0.001
+# Codecs whose every frame decodes alone, so packets between picked frames can be dropped unread.
+INTRA_CODECS = frozenset(
+    {"mjpeg", "png", "prores", "dnxhd", "rawvideo", "huffyuv", "ffvhuff", "utvideo", "magicyuv"}
+)
 JPEG_BOUNDARY = b"\xff\xd9\xff\xd8"
 JPEG_START = b"\xff\xd8"
 SHOWINFO_PATTERN = re.compile(r"\] n:\s*\d+ pts:\s*-?\d+ pts_time:(-?[\d.]+)")
@@ -164,11 +168,15 @@ def _start_frames(
     `-copyts` keeps the file's own timestamps. `-ss` and `-to` count from the file's start time.
     """
     start_s, end_s = span_s
+    packet_filter = (
+        ["-bsf:v", _packet_filter(request, start_s)] if info.codec in INTRA_CODECS else []
+    )
     command = [
         ffmpeg,
         "-hide_banner",
         "-nostdin",
         "-copyts",
+        *packet_filter,
         "-ss",
         f"{start_s - info.start_s:.6f}",
         "-to",
@@ -177,7 +185,7 @@ def _start_frames(
         str(path),
         "-an",
         "-vf",
-        _frame_filter(request),
+        _frame_filter(request, start_s),
         "-fps_mode",
         "passthrough",
         "-f",
@@ -192,10 +200,15 @@ def _start_frames(
     return _Process(command, frame_count * FRAME_CEILING_BYTES, str(path))
 
 
-def _frame_filter(request: ReadRequest) -> str:
-    """The ffmpeg filter chain: pick frames at `fps`, crop, fit to `size` and report times."""
-    interval_s = 1 / request.fps - SELECT_TOLERANCE_S
-    chain = [f"select='isnan(prev_selected_t)+gte(t-prev_selected_t,{interval_s:.6f})'"]
+def _frame_filter(request: ReadRequest, start_s: float) -> str:
+    """The ffmpeg filter chain: pick frames at `fps`, crop, fit to `size` and report times.
+
+    The range from `start_s` is cut into steps of `1 / fps`, and the first frame in each step is
+    picked. A step with no frame gives no frame.
+    """
+    step = f"floor((t-({start_s:.6f}))*{request.fps:g}+{SELECT_TOLERANCE_S * request.fps:.6f})"
+    previous = step.replace("(t-", "(prev_selected_t-")
+    chain = [f"select='isnan(prev_selected_t)+gt({step},{previous})'"]
     if request.crop:
         x, y, w, h = request.crop
         chain.append(f"crop=iw*{w}:ih*{h}:iw*{x}:ih*{y}")
@@ -205,6 +218,18 @@ def _frame_filter(request: ReadRequest) -> str:
     )
     chain.append("showinfo")
     return ",".join(chain)
+
+
+def _packet_filter(request: ReadRequest, start_s: float) -> str:
+    """An input bitstream filter that drops packets `select` would not pick, before decoding.
+
+    A packet is kept when a step boundary falls less than one packet duration before it, or when
+    its duration is unknown. Only valid for codecs in `INTRA_CODECS`.
+    """
+    interval_s = 1 / request.fps
+    offset = f"pts*tb-({start_s:.6f})+{SELECT_TOLERANCE_S}"
+    drop = f"gt(d\\,0)*gte(mod({offset}\\,{interval_s:.9f})\\,d*tb+{SELECT_TOLERANCE_S})"
+    return f"noise=drop={drop}"
 
 
 def _start_audio(path: Path, ffmpeg: str, info: VideoInfo, span_s: tuple[float, float]) -> _Process:
