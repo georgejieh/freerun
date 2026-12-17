@@ -8,6 +8,7 @@ import pytest
 from freerun.plugin import probe as probe_module
 from freerun.plugin.probe import (
     VideoInfo,
+    duration,
     find_tool,
     frame_rate,
     is_main_video,
@@ -49,6 +50,29 @@ def test_vfr_fixture_probes_its_full_duration(media: dict[str, Path], ffprobe: s
     info = probe(media["vfr.mkv"], ffprobe)
     assert info.duration_s == pytest.approx(8.0, abs=0.2)
     assert info.fps > 0
+
+
+@pytest.mark.media
+def test_a_stream_that_states_no_duration_has_an_unknown_one(
+    media: dict[str, Path], ffprobe: str
+) -> None:
+    info = probe(media["no_duration.h264"], ffprobe)
+    assert (info.duration_s, info.end_s) == (None, None)
+
+
+@pytest.mark.media
+def test_a_matroska_file_that_starts_late_ends_at_its_stated_duration(
+    media: dict[str, Path], ffprobe: str
+) -> None:
+    info = probe(media["late_start.mkv"], ffprobe)
+    assert info.start_s == pytest.approx(12000.0)
+    assert info.duration_s == pytest.approx(2.0, abs=0.05)
+    assert info.end_s == pytest.approx(12002.0, abs=0.05)
+
+
+def test_duration_falls_back_to_the_video_stream() -> None:
+    assert duration({"duration": "N/A"}, {"duration": "4.5"}, "h264", 0.0) == 4.5
+    assert duration({}, {}, "h264", 0.0) is None
 
 
 @pytest.mark.media

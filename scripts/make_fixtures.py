@@ -5,8 +5,9 @@ Usage: python scripts/make_fixtures.py [--out DIR]
 Every fixture is built from fixed settings, so two runs give the same timing and layout. A fixture
 that already exists is kept.
 
-Built-in encoders only (MPEG-4 part 2, MJPEG, PNG, AAC, PCM), apart from `gop2.ts`, which needs
-libx264, as in the ffmpeg builds of Hermes, Debian, Homebrew and Chocolatey.
+Built-in encoders only (MPEG-4 part 2, MPEG-2, MJPEG, PNG, AAC, PCM), apart from the H.264 fixtures
+(`gop2.ts`, `gop5.ts` and `no_duration.h264`), which need libx264, as in the ffmpeg builds of
+Hermes, Debian, Homebrew and Chocolatey.
 """
 
 import argparse
@@ -24,13 +25,18 @@ TIMEOUT_S = 120
 VIDEO = ("-c:v", "mpeg4", "-q:v", "4", "-pix_fmt", "yuv420p")
 AUDIO = ("-c:a", "aac", "-b:a", "96k")
 # The `av_offset.mp4` flashes and beeps: white frames at 1, 3 and 5 s, beeps 300 ms later.
-# `late_audio.mp4` has its beeps with the flashes, in an audio stream that starts 300 ms late and
-# ends at 6.5 s.
+# `late_audio.mp4` has the same flashes and beeps, in an audio stream that starts 300 ms late and
+# ends at 6.5 s, so the beeps fall at 1.3, 3.3 and 5.3 s.
 FLASH_TIMES_S = (1.0, 3.0, 5.0)
 BEEP_DELAY_S = 0.3
 LATE_AUDIO_END_S = 6.5
 VFR_TIMES = "setpts='if(lt(N,60),N/30,2+(N-60)/10)/TB'"
 GOP_S = 2.0
+LONG_GOP_S = 5.0
+LATE_VIDEO_S = 0.5
+LATE_START_S = 12000.0
+# A title that looks like a `showinfo` frame line when ffmpeg prints the file's metadata.
+SHOWINFO_LOOKALIKE = "x] n: 0 pts: 0 pts_time:99.5 "
 # The second stream of each kind in `multi_stream.mp4` is marked default, so ffmpeg's own
 # stream choice picks it; the first audio stream has a beep at this time.
 MULTI_STREAM_BEEP_S = 1.0
@@ -160,7 +166,7 @@ def make_av_offset(ffmpeg: str, out: Path) -> None:
 
 
 def make_late_audio(ffmpeg: str, out: Path) -> None:
-    """Flashes and beeps together at 1, 3 and 5 s; the audio stream runs from 0.3 to 6.5 s."""
+    """Flashes at 1, 3 and 5 s, beeps at 1.3, 3.3 and 5.3 s; the audio runs from 0.3 to 6.5 s."""
     synced = out.with_name("late_audio_source.mp4")
     make_flashes(ffmpeg, synced, 0.0)
     run_ffmpeg(
@@ -184,6 +190,39 @@ def make_late_audio(ffmpeg: str, out: Path) -> None:
     synced.unlink()
 
 
+def make_late_audio_copy(ffmpeg: str, out: Path) -> None:
+    """`late_audio.mp4` copied into the container `out` names, with its codec headers in band."""
+    source = out.with_name("late_audio_copy_source.mp4")
+    make_late_audio(ffmpeg, source)
+    run_ffmpeg(ffmpeg, "-i", str(source), "-c", "copy", "-bsf:v", "dump_extra", str(out))
+    source.unlink()
+
+
+def make_late_video(ffmpeg: str, out: Path) -> None:
+    """2 s of test pattern and tone, with the video stream starting 0.5 s after the audio."""
+    source = out.with_name("late_video_source.mp4")
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc=size=160x90:rate=30:duration=2"),
+        *lavfi("sine=frequency=440:sample_rate=48000:duration=2"),
+        *VIDEO,
+        *AUDIO,
+        str(source),
+    )
+    run_ffmpeg(
+        ffmpeg,
+        "-itsoffset",
+        f"{LATE_VIDEO_S}",
+        "-i",
+        str(source),
+        "-i",
+        str(source),
+        *("-map", "0:v", "-map", "1:a", "-c", "copy"),
+        str(out),
+    )
+    source.unlink()
+
+
 def make_gop2(ffmpeg: str, out: Path) -> None:
     """10 s, 320x180, 30 fps H.264 in MPEG-TS with a keyframe every 2 s."""
     keyframe_interval = str(round(GOP_S * 30))
@@ -200,6 +239,54 @@ def make_gop2(ffmpeg: str, out: Path) -> None:
         "0",
         "-pix_fmt",
         "yuv420p",
+        str(out),
+    )
+
+
+def make_gop5(ffmpeg: str, out: Path) -> None:
+    """12 s, 160x90, 30 fps, keyframes every 5 s: H.264 for `.ts`, MPEG-2 for `.mpg`."""
+    keyframe_interval = str(round(LONG_GOP_S * 30))
+    if out.suffix == ".ts":
+        codec = ("-c:v", "libx264", "-preset", "ultrafast", "-sc_threshold", "0")
+    else:
+        codec = ("-c:v", "mpeg2video", "-q:v", "5")
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc=size=160x90:rate=30:duration=12"),
+        *codec,
+        *("-g", keyframe_interval, "-keyint_min", keyframe_interval, "-pix_fmt", "yuv420p"),
+        str(out),
+    )
+
+
+def make_no_duration(ffmpeg: str, out: Path) -> None:
+    """1 s of raw H.264, a stream that states no duration."""
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc=size=160x90:rate=30:duration=1"),
+        *("-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-f", "h264"),
+        str(out),
+    )
+
+
+def make_late_start(ffmpeg: str, out: Path) -> None:
+    """2 s of test pattern in Matroska, with timestamps starting at 12000 s."""
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc=size=160x90:rate=30:duration=2"),
+        *VIDEO,
+        *("-output_ts_offset", f"{LATE_START_S}"),
+        str(out),
+    )
+
+
+def make_showinfo_title(ffmpeg: str, out: Path) -> None:
+    """2 s of test pattern whose title looks like a line `showinfo` writes for a frame."""
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc=size=160x90:rate=30:duration=2"),
+        *VIDEO,
+        *("-metadata", f"title={SHOWINFO_LOOKALIKE}"),
         str(out),
     )
 
@@ -275,8 +362,17 @@ FIXTURES: dict[str, Callable[[str, Path], None]] = {
     "loop60.avi": make_loop60,
     "vfr_mjpeg.mkv": make_vfr_mjpeg,
     "vfr_mjpeg.mov": make_vfr_mjpeg,
+    "vfr_mjpeg.avi": make_vfr_mjpeg,
     "late_audio.mp4": make_late_audio,
+    "late_audio.ts": make_late_audio_copy,
+    "late_audio.mkv": make_late_audio_copy,
+    "late_video.mp4": make_late_video,
     "gop2.ts": make_gop2,
+    "gop5.ts": make_gop5,
+    "gop5.mpg": make_gop5,
+    "no_duration.h264": make_no_duration,
+    "late_start.mkv": make_late_start,
+    "showinfo_title.mp4": make_showinfo_title,
     "multi_stream.mp4": make_multi_stream,
 }
 

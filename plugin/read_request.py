@@ -32,25 +32,30 @@ def parse_read_args(
     args: Mapping[str, object],
     settings: Settings,
     *,
-    duration_s: float,
+    recording_span_s: tuple[float, float],
     capture_fps: float,
     frame_size: tuple[int, int],
 ) -> tuple[ReadRequest, tuple[str, ...]]:
-    """The read the arguments ask for, fitted to a recording of `duration_s` at `capture_fps`.
+    """The read the arguments ask for, fitted to a recording at `capture_fps`.
 
-    `frame_size` is the recording's width and height; frames are never scaled above it.
-    Values the read can honour in part are clamped and described in the returned notes.
-    Arguments that make no sense raise ValueError with a message the model can act on.
+    `recording_span_s` is where the recording starts and ends, in seconds; the range is
+    clamped to it before the frame rate is fitted. `frame_size` is the recording's width and
+    height; frames are never scaled above it. Values the read can honour in part are clamped
+    and described in the returned notes. Arguments that make no sense raise ValueError with a
+    message the model can act on.
     """
     notes: list[str] = []
-    end_s = number(args, "end_s", duration_s)
-    start_s = number(args, "start_s", max(0.0, end_s - DEFAULT_SPAN_S))
+    first_s, last_s = recording_span_s
+    end_s = number(args, "end_s", last_s)
+    start_s = number(args, "start_s", max(first_s, end_s - DEFAULT_SPAN_S))
     if end_s <= start_s:
         raise ValueError(f"end_s ({end_s}) must be after start_s ({start_s})")
-    if start_s >= duration_s:
-        raise ValueError(f"start_s ({start_s}) is past the end of the recording ({duration_s} s)")
-    if start_s < 0 or end_s > duration_s:
-        start_s, end_s = max(0.0, start_s), min(duration_s, end_s)
+    if start_s >= last_s:
+        raise ValueError(f"start_s ({start_s}) is past the end of the recording ({last_s} s)")
+    if end_s <= first_s:
+        raise ValueError(f"end_s ({end_s}) is before the recording starts ({first_s} s)")
+    if start_s < first_s or end_s > last_s:
+        start_s, end_s = max(first_s, start_s), min(last_s, end_s)
         notes.append(f"range clamped to the recording: {start_s:.2f} to {end_s:.2f} s")
 
     fps = number(args, "fps", settings.read_fps)

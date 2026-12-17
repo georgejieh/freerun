@@ -41,6 +41,8 @@ def test_settings_treat_none_as_absent() -> None:
         ("read_fps", math.nan),
         ("read_fps", math.inf),
         ("read_size", 0),
+        ("read_size", 10**400),
+        ("read_fps", 10**400),
     ],
 )
 def test_settings_reject_values_that_are_not_positive_and_finite(

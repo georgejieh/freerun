@@ -35,16 +35,19 @@ class ReadResult:
 def to_envelope(result: ReadResult, source: str) -> dict[str, object]:
     """The read as a Hermes multimodal tool result: a header, timed frames, then the clip.
 
-    `text_summary` is what Hermes shows in place of the result on a route that takes no media.
+    `text_summary` is the header without the note on untrusted content, since it carries none of
+    the media. Hermes shows it in its progress lines, and in place of the result on a route that
+    takes only text.
     """
     has_audio = result.wav_b64 is not None
-    header = [
-        f"freerun read of {source}: {result.start_s:.2f} to {result.end_s:.2f} s, "
-        f"{len(result.frames)} frames, audio {'included' if has_audio else 'not included'}.",
+    summary = [
+        f"freerun read of {source}: {result.start_s:.2f} to {result.end_s:.2f} s.",
         *result.notes,
-        UNTRUSTED_NOTE,
+        media_line(len(result.frames), has_audio=has_audio),
     ]
-    content: list[dict[str, object]] = [{"type": "text", "text": "\n".join(header)}]
+    content: list[dict[str, object]] = [
+        {"type": "text", "text": "\n".join([*summary, UNTRUSTED_NOTE])}
+    ]
     for frame in result.frames:
         content.append({"type": "text", "text": f"t={frame.t_s:.2f}s"})
         content.append(
@@ -57,8 +60,16 @@ def to_envelope(result: ReadResult, source: str) -> dict[str, object]:
         content.append(
             {"type": "input_audio", "input_audio": {"data": result.wav_b64, "format": "wav"}}
         )
-    summary = (
-        f"freerun read of {source}, {result.start_s:.2f} to {result.end_s:.2f} s: the frames and "
-        "audio of this read are not available on this route, so none of them were seen."
-    )
-    return {"_multimodal": True, "content": content, "text_summary": summary}
+    return {"_multimodal": True, "content": content, "text_summary": "\n".join(summary)}
+
+
+def media_line(frame_count: int, *, has_audio: bool) -> str:
+    """A sentence saying what media a read carries."""
+    frames = f"{frame_count} frame" + ("" if frame_count == 1 else "s")
+    if frame_count and has_audio:
+        return f"Media: {frames} and an audio clip."
+    if frame_count:
+        return f"Media: {frames}, no audio clip."
+    if has_audio:
+        return "Media: an audio clip, no frames."
+    return "Media: none."

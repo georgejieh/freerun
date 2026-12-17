@@ -1,6 +1,7 @@
 """Tests for turning a read into a Hermes tool result."""
 
-from freerun.plugin.results import UNTRUSTED_NOTE, Frame, ReadResult, to_envelope
+import pytest
+from freerun.plugin.results import UNTRUSTED_NOTE, Frame, ReadResult, media_line, to_envelope
 
 RESULT = ReadResult(
     start_s=2.0,
@@ -19,7 +20,8 @@ def test_envelope_is_multimodal() -> None:
 
 def test_header_names_range_notes_and_untrusted_content() -> None:
     header = to_envelope(RESULT, "/videos/run.avi")["content"][0]["text"]
-    assert "/videos/run.avi: 2.00 to 4.00 s, 2 frames, audio included" in header
+    assert "/videos/run.avi: 2.00 to 4.00 s." in header
+    assert "Media: 2 frames and an audio clip." in header
     assert "fps lowered to 2" in header
     assert UNTRUSTED_NOTE in header
 
@@ -41,11 +43,29 @@ def test_no_audio_part_without_a_clip() -> None:
     silent = ReadResult(0.0, 1.0, (), None, ())
     content = to_envelope(silent, "x")["content"]
     assert len(content) == 1
-    assert "audio not included" in content[0]["text"]
+    assert "Media: none." in content[0]["text"]
 
 
-def test_text_summary_says_the_media_was_not_seen() -> None:
-    summary = to_envelope(RESULT, "/videos/run.avi")["text_summary"]
-    assert "/videos/run.avi, 2.00 to 4.00 s" in summary
-    assert "not available on this route" in summary
-    assert "2 frames" not in summary
+def test_text_summary_is_the_header_without_the_untrusted_note() -> None:
+    envelope = to_envelope(RESULT, "/videos/run.avi")
+    summary = envelope["text_summary"]
+    assert summary.splitlines() == [
+        "freerun read of /videos/run.avi: 2.00 to 4.00 s.",
+        "fps lowered to 2",
+        "Media: 2 frames and an audio clip.",
+    ]
+    assert envelope["content"][0]["text"] == f"{summary}\n{UNTRUSTED_NOTE}"
+
+
+@pytest.mark.parametrize(
+    ("frame_count", "has_audio", "line"),
+    [
+        (1, False, "Media: 1 frame, no audio clip."),
+        (0, True, "Media: an audio clip, no frames."),
+        (0, False, "Media: none."),
+    ],
+)
+def test_media_line_names_what_the_read_carries(
+    frame_count: int, *, has_audio: bool, line: str
+) -> None:
+    assert media_line(frame_count, has_audio=has_audio) == line

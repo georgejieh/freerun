@@ -24,6 +24,14 @@ class ProcessTimeoutError(ValueError):
     """A child process ran past its deadline and was stopped."""
 
 
+class ProcessFailedError(ValueError):
+    """A child process exited with an error; `stderr` holds what it wrote there."""
+
+    def __init__(self, message: str, stderr: str) -> None:
+        super().__init__(message)
+        self.stderr = stderr
+
+
 class ChildProcess:
     """A child process whose stdout is read up to a byte limit and whose stderr is kept.
 
@@ -78,7 +86,11 @@ class ChildProcess:
             return
 
     def finish(self) -> tuple[bytes, str]:
-        """Wait for the process and return its stdout and stderr; raise ValueError on failure."""
+        """Wait for the process and return its stdout and stderr.
+
+        Raises ProcessTimeoutError past the deadline, ProcessFailedError on a non-zero exit code,
+        and ValueError when the output passes its limit.
+        """
         try:
             for thread in self._threads:
                 thread.join(max(0.0, self._deadline_s - time.monotonic()))
@@ -98,7 +110,7 @@ class ChildProcess:
         if self._process.returncode != 0:
             lines = [line for line in text.splitlines() if line.strip()]
             reason = lines[-1] if lines else f"exit code {self._process.returncode}"
-            raise ValueError(f"{self._label} could not be read: {reason}")
+            raise ProcessFailedError(f"{self._label} could not be read: {reason}", text)
         return bytes(self._stdout), text
 
     def close(self) -> None:

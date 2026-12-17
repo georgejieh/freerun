@@ -4,13 +4,13 @@ import base64
 import json
 import math
 import struct
-import subprocess
 from pathlib import Path
 
 import pytest
 from freerun.plugin import handlers
 from freerun.plugin.budget import Limits
 from freerun.plugin.handlers import NO_LIVE_RECORDING, FileTools
+from freerun.plugin.process import ProcessTimeoutError
 from freerun.plugin.route import RouteTable
 from freerun.plugin.settings import Settings
 
@@ -80,6 +80,30 @@ def test_bad_arguments_become_an_error(tools: FileTools, media: dict[str, Path])
 
 
 @pytest.mark.media
+def test_a_range_from_before_a_late_start_is_clamped_before_fps_is_fitted(
+    tools: FileTools, media: dict[str, Path]
+) -> None:
+    envelope = tools.read(
+        {"source": str(media["offset.mp4"]), "start_s": 0, "end_s": 3, "fps": 30},
+        session_id=CODEX_SESSION,
+    )
+    header = envelope["content"][0]["text"]
+    assert "range clamped to the recording: 1.48 to 3.00 s" in header
+    assert "fps lowered" not in header
+    assert sum(part["type"] == "image_url" for part in envelope["content"]) == 45
+
+
+@pytest.mark.media
+def test_a_file_without_a_duration_gets_an_error_saying_so(
+    tools: FileTools, media: dict[str, Path]
+) -> None:
+    result = tools.read({"source": str(media["no_duration.h264"])}, session_id=CODEX_SESSION)
+    assert "has no known duration" in error_of(result)
+    report = json.loads(tools.metadata({"source": str(media["no_duration.h264"])}))
+    assert (report["duration_s"], report["end_s"]) == (None, None)
+
+
+@pytest.mark.media
 def test_unreadable_file_becomes_an_error(tools: FileTools, media: dict[str, Path]) -> None:
     assert "broken.mp4" in error_of(tools.read({"source": str(media["broken.mp4"])}))
 
@@ -96,7 +120,7 @@ def test_envelope_shape_matches_hermes(tools: FileTools, media: dict[str, Path])
 @pytest.mark.parametrize(
     "error",
     [
-        subprocess.TimeoutExpired(["ffprobe"], 30),
+        ProcessTimeoutError("ffprobe took longer than 30 s on clip.mp4"),
         FileNotFoundError(2, "No such file", "ffprobe"),
         OverflowError("too large"),
         ValueError("bad file"),
