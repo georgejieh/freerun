@@ -1,0 +1,97 @@
+"""Tests for checking and clamping read arguments."""
+
+import pytest
+from freerun.plugin.read_request import ReadRequest, parse_read_args
+from freerun.plugin.settings import Settings
+
+SETTINGS = Settings()
+
+
+def parse(
+    args: dict[str, object], *, duration_s: float = 30.0, capture_fps: float = 30.0
+) -> tuple[ReadRequest, tuple[str, ...]]:
+    return parse_read_args(args, SETTINGS, duration_s=duration_s, capture_fps=capture_fps)
+
+
+def test_defaults_read_the_last_ten_seconds_with_frames_and_audio() -> None:
+    request, notes = parse({})
+    assert (request.start_s, request.end_s, request.fps, request.size) == (20.0, 30.0, 2.0, 768)
+    assert request.has_frames and request.has_audio and request.skip_unchanged
+    assert request.source == "live"
+    assert notes == ()
+
+
+def test_end_before_start_is_rejected() -> None:
+    with pytest.raises(ValueError, match="after start_s"):
+        parse({"start_s": 5, "end_s": 4})
+
+
+def test_start_past_the_end_is_rejected() -> None:
+    with pytest.raises(ValueError, match="past the end"):
+        parse({"start_s": 31, "end_s": 40})
+
+
+def test_range_beyond_the_recording_is_clamped_with_a_note() -> None:
+    request, notes = parse({"start_s": -2, "end_s": 40})
+    assert (request.start_s, request.end_s) == (0.0, 30.0)
+    assert any("clamped" in note for note in notes)
+
+
+def test_fps_above_the_capture_rate_is_lowered() -> None:
+    request, notes = parse({"start_s": 0, "end_s": 1, "fps": 60}, capture_fps=30.0)
+    assert request.fps == 30.0
+    assert any("recording's 30" in note for note in notes)
+
+
+def test_fps_must_be_positive() -> None:
+    with pytest.raises(ValueError, match="above 0"):
+        parse({"fps": 0})
+
+
+def test_frame_cap_lowers_fps() -> None:
+    request, notes = parse({"start_s": 0, "end_s": 30, "fps": 10})
+    assert request.fps == pytest.approx(SETTINGS.max_frames_per_read / 30)
+    assert any("frames" in note for note in notes)
+
+
+@pytest.mark.parametrize("crop", [[0.5, 0.5, 0.6, 0.1], [-0.1, 0, 0.5, 0.5], [0, 0, 0, 0.5]])
+def test_crop_outside_the_unit_square_is_rejected(crop: list[float]) -> None:
+    with pytest.raises(ValueError, match="crop"):
+        parse({"crop": crop})
+
+
+def test_crop_must_have_four_numbers() -> None:
+    with pytest.raises(ValueError, match=r"\[x, y, w, h\]"):
+        parse({"crop": [0, 0, 1]})
+
+
+def test_valid_crop_is_kept() -> None:
+    request, _ = parse({"crop": [0.25, 0.25, 0.5, 0.5]})
+    assert request.crop == (0.25, 0.25, 0.5, 0.5)
+
+
+@pytest.mark.parametrize(("size", "expected"), [(64, 128), (4096, 2048)])
+def test_size_is_clamped(size: int, expected: int) -> None:
+    request, notes = parse({"size": size})
+    assert request.size == expected
+    assert notes
+
+
+def test_empty_modalities_are_rejected() -> None:
+    with pytest.raises(ValueError, match="at least one"):
+        parse({"modalities": []})
+
+
+def test_unknown_modality_is_rejected() -> None:
+    with pytest.raises(ValueError, match="unknown modalities"):
+        parse({"modalities": ["frames", "smell"]})
+
+
+def test_audio_only_read() -> None:
+    request, _ = parse({"modalities": ["audio"]})
+    assert request.has_audio and not request.has_frames
+
+
+def test_non_numeric_time_is_rejected() -> None:
+    with pytest.raises(ValueError, match="must be a number"):
+        parse({"start_s": "1"})

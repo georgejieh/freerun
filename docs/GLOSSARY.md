@@ -24,6 +24,6 @@ Each name used in more than one file means one thing in Python, Rust, the wire p
 | anchor | What an overlay item is attached to: a screen rectangle, a UI element or a text match |
 | companion | The loop that watches alongside the user between turns and writes notes or overlay items |
 | route | How media reaches the model for the current provider: `codex` or `frames_only` |
-| budget | The media a conversation may still send before a request would exceed a provider limit |
+| budget | The most one read may return (frames, long edge, audio seconds and base64 bytes), so the read fits in one provider request. Held as `Limits` |
 | `*_us` | A time in microseconds on the recording's monotonic clock |
 | `*_s` | A duration or time in seconds, as the model sees it |
