@@ -11,13 +11,15 @@ import time
 from pathlib import Path
 
 if sys.platform == "win32":
-    from .windows_job import Job, start_in_job
+    from .windows_job import Job, ProcessTree, start_in_job
 
 logger = logging.getLogger(__name__)
 
 PIPE_CHUNK_BYTES = 64 * 1024
 STDERR_CEILING_BYTES = 8 * 1024 * 1024
 CLEANUP_WAIT_S = 5.0
+# What ffmpeg writes when its input seek fails. It goes on reading and can exit with code 0.
+SEEK_FAILED_MESSAGE = "could not seek to position"
 
 
 class ProcessTimeoutError(ValueError):
@@ -32,6 +34,17 @@ class ProcessFailedError(ValueError):
         self.stderr = stderr
 
 
+class SeekFailedError(ValueError):
+    """ffmpeg could not seek to the input position it was given, so its output misses the range."""
+
+
+def check_seek(stderr: str) -> None:
+    """Raise SeekFailedError when ffmpeg's `stderr` says an input seek failed."""
+    if SEEK_FAILED_MESSAGE in stderr:
+        lines = [line for line in stderr.splitlines() if SEEK_FAILED_MESSAGE in line]
+        raise SeekFailedError(f"ffmpeg {lines[0].split('] ', 1)[-1]}")
+
+
 class ChildProcess:
     """A child process whose stdout is read up to a byte limit and whose stderr is kept.
 
@@ -39,7 +52,8 @@ class ChildProcess:
     that the processes it starts, such as the program a launcher runs, are stopped with it.
     `close` is the one cleanup path, bounded by `CLEANUP_WAIT_S`: it stops the process tree,
     waits for it, joins the reader threads and closes the pipes. `finish` calls it; calling it
-    again does nothing, so callers also call it in a `finally` block.
+    again does nothing, so callers also call it in a `finally` block. A reader thread that
+    cannot start stops the process and raises ValueError.
     """
 
     def __init__(
@@ -53,14 +67,19 @@ class ChildProcess:
         self._stderr = bytearray()
         self._is_over_limit = False
         self._is_closed = False
-        self._process, self._job = _start(command)
+        self._process, self._tree = _start(command)
         self._deadline_s = time.monotonic() + timeout_s
-        self._threads = [
-            threading.Thread(target=self._read_stdout, daemon=True),
-            threading.Thread(target=self._read_stderr, daemon=True),
-        ]
-        for thread in self._threads:
-            thread.start()
+        self._threads: list[threading.Thread] = []
+        try:
+            for read in (self._read_stdout, self._read_stderr):
+                thread = threading.Thread(target=read, daemon=True)
+                thread.start()
+                self._threads.append(thread)
+        except RuntimeError as error:
+            self.close()
+            raise ValueError(
+                f"{label} could not be read: no thread could read {self._program}: {error}"
+            ) from error
 
     def _read_stdout(self) -> None:
         """Collect stdout; kill the process when it passes the byte limit."""
@@ -123,8 +142,8 @@ class ChildProcess:
             return
         self._is_closed = True
         deadline_s = time.monotonic() + CLEANUP_WAIT_S
-        if self._process.poll() is None or any(thread.is_alive() for thread in self._threads):
-            self._kill()
+        # Even after the process exits, processes it started can keep running.
+        self._kill()
         try:
             self._process.wait(max(0.0, deadline_s - time.monotonic()))
         except subprocess.TimeoutExpired:
@@ -132,8 +151,8 @@ class ChildProcess:
         for thread in self._threads:
             thread.join(max(0.0, deadline_s - time.monotonic()))
         is_reading = any(thread.is_alive() for thread in self._threads)
-        if self._job is not None:
-            self._job.close()
+        if self._tree is not None:
+            self._tree.close()
         if is_reading:
             logger.warning("%s on %s left its output pipes open", self._program, self._label)
             return
@@ -141,11 +160,16 @@ class ChildProcess:
         self._process.stderr.close()
 
     def _kill(self) -> None:
-        """Kill the process and every process it started; log a failure and never raise."""
+        """Kill the process and every process it started; log a failure and never raise.
+
+        When a job cannot be terminated, its handle is closed, which kills what is in it.
+        """
         try:
-            _kill_tree(self._process, self._job)
+            _kill_tree(self._process, self._tree)
         except OSError as error:
             logger.warning("stopping %s on %s failed: %s", self._program, self._label, error)
+            if self._tree is not None:
+                self._tree.close()
         try:
             self._process.kill()
         except OSError as error:
@@ -162,8 +186,12 @@ def run(command: list[str], *, limit_bytes: int, timeout_s: float, label: str) -
     return ChildProcess(command, limit_bytes=limit_bytes, timeout_s=timeout_s, label=label).finish()
 
 
-def _start(command: list[str]) -> tuple[subprocess.Popen[bytes], Job | None]:
-    """Start `command` with piped output, in a job object on Windows and a new session elsewhere."""
+def _start(command: list[str]) -> tuple[subprocess.Popen[bytes], Job | ProcessTree | None]:
+    """Start `command` with piped output, in a job object on Windows and a new session elsewhere.
+
+    Returns the process and what stops the processes it starts: a job, or a `ProcessTree` when
+    no job could be set up, on Windows; None elsewhere, where its process group is used.
+    """
     options = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
@@ -175,10 +203,10 @@ def _start(command: list[str]) -> tuple[subprocess.Popen[bytes], Job | None]:
     return subprocess.Popen(command, start_new_session=True, **options), None
 
 
-def _kill_tree(process: subprocess.Popen[bytes], job: Job | None) -> None:
-    """Kill every process in the job of `process`, or in its process group."""
-    if job is not None:
-        job.terminate()
+def _kill_tree(process: subprocess.Popen[bytes], tree: Job | ProcessTree | None) -> None:
+    """Kill every process in `tree`, or in the process group of `process` when it is None."""
+    if tree is not None:
+        tree.terminate()
     elif sys.platform != "win32":
         with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)

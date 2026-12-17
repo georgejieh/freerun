@@ -65,8 +65,9 @@ func _load_script(path: String) -> String:
 		if not _is_number(replay["seed"]):
 			return "seed must be a number"
 		seed(int(replay["seed"]))
-	if not _is_number(replay.get("quit_after_s")) or float(replay["quit_after_s"]) <= 0.0:
-		return "quit_after_s must be a number above 0"
+	if not _is_number(replay.get("quit_after_s")) or not is_finite(float(replay["quit_after_s"])) \
+			or float(replay["quit_after_s"]) <= 0.0:
+		return "quit_after_s must be a finite number above 0"
 	_quit_after_s = float(replay["quit_after_s"])
 	var inputs: Variant = replay.get("inputs", [])
 	if typeof(inputs) != TYPE_ARRAY:

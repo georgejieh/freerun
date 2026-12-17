@@ -21,7 +21,7 @@ def test_envelope_is_multimodal() -> None:
 def test_header_names_range_notes_and_untrusted_content() -> None:
     header = to_envelope(RESULT, "/videos/run.avi")["content"][0]["text"]
     assert "/videos/run.avi: 2.00 to 4.00 s." in header
-    assert "Media: 2 frames and an audio clip." in header
+    assert "This read carries 2 frames and an audio clip as attachments" in header
     assert "fps lowered to 2" in header
     assert UNTRUSTED_NOTE in header
 
@@ -43,7 +43,7 @@ def test_no_audio_part_without_a_clip() -> None:
     silent = ReadResult(0.0, 1.0, (), None, ())
     content = to_envelope(silent, "x")["content"]
     assert len(content) == 1
-    assert "Media: none." in content[0]["text"]
+    assert "This read carries no frames and no audio clip." in content[0]["text"]
 
 
 def test_text_summary_is_the_header_without_the_untrusted_note() -> None:
@@ -52,7 +52,8 @@ def test_text_summary_is_the_header_without_the_untrusted_note() -> None:
     assert summary.splitlines() == [
         "freerun read of /videos/run.avi: 2.00 to 4.00 s.",
         "fps lowered to 2",
-        "Media: 2 frames and an audio clip.",
+        "This read carries 2 frames and an audio clip as attachments; a model that sees only "
+        "this text received none of them.",
     ]
     assert envelope["content"][0]["text"] == f"{summary}\n{UNTRUSTED_NOTE}"
 
@@ -60,9 +61,25 @@ def test_text_summary_is_the_header_without_the_untrusted_note() -> None:
 @pytest.mark.parametrize(
     ("frame_count", "has_audio", "line"),
     [
-        (1, False, "Media: 1 frame, no audio clip."),
-        (0, True, "Media: an audio clip, no frames."),
-        (0, False, "Media: none."),
+        (
+            1,
+            False,
+            "This read carries 1 frame as an attachment and no audio clip; a model that sees "
+            "only this text did not receive it.",
+        ),
+        (
+            3,
+            False,
+            "This read carries 3 frames as attachments and no audio clip; a model that sees "
+            "only this text received none of them.",
+        ),
+        (
+            0,
+            True,
+            "This read carries an audio clip as an attachment and no frames; a model that sees "
+            "only this text did not receive it.",
+        ),
+        (0, False, "This read carries no frames and no audio clip."),
     ],
 )
 def test_media_line_names_what_the_read_carries(

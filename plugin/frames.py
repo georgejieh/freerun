@@ -1,0 +1,204 @@
+"""The ffmpeg process that writes the frames of a range as JPEG images, and the frames it wrote."""
+
+import base64
+import math
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from .probe import VideoInfo, ffmpeg_version
+from .process import ChildProcess, ProcessFailedError, check_seek
+from .read_request import ReadRequest
+from .results import Frame
+
+PROCESS_TIMEOUT_S = 30.0
+FRAME_CEILING_BYTES = 2 * 1024 * 1024
+# `select` compares times that carry rounding error, so a frame 1 ms early still counts.
+SELECT_TOLERANCE_S = 0.001
+# Codecs whose every frame decodes alone, so packets between picked frames can be dropped unread.
+INTRA_CODECS = frozenset(
+    {"mjpeg", "png", "prores", "dnxhd", "rawvideo", "huffyuv", "ffvhuff", "utvideo", "magicyuv"}
+)
+# Input bitstream filters need ffmpeg 7.0 or later.
+PACKET_FILTER_MIN_VERSION = (7, 0)
+# What ffmpeg 7.0 and later write when a read has no frame to encode.
+NO_FRAME_ERROR = "Could not open encoder before EOF"
+JPEG_BOUNDARY = b"\xff\xd9\xff\xd8"
+JPEG_START = b"\xff\xd8"
+# A line starts after a newline, or after the carriage return that ends a progress line.
+SHOWINFO_PREFIX = r"(?:^|\r)\[Parsed_showinfo_\d+ @ (?:0x)?[0-9a-fA-F]+\] "
+SHOWINFO_TIME_BASE = re.compile(SHOWINFO_PREFIX + r"config in time_base: (\d+)/(\d+)", re.MULTILINE)
+SHOWINFO_PATTERN = re.compile(
+    SHOWINFO_PREFIX + r"n:\s*\d+ pts:\s*(-?\d+) pts_time:(\S+)", re.MULTILINE
+)
+TIMEOUT_ADVICE = "read a shorter range"
+INTRA_TIMEOUT_ADVICE = "read a shorter range or lower fps"
+
+
+@dataclass(frozen=True, slots=True)
+class FramePlan:
+    """How the frame read runs: where it seeks to, in file time, and whether it drops packets.
+
+    `timeout_advice` is what the error tells the model when the read runs out of time.
+    """
+
+    seek_s: float
+    can_drop_packets: bool
+    timeout_advice: str
+
+
+def start_frames(
+    path: Path, request: ReadRequest, ffmpeg: str, info: VideoInfo, plan: FramePlan
+) -> ChildProcess:
+    """Start the ffmpeg process that writes the JPEG frames of the request's range to stdout.
+
+    `-copyts` keeps the file's own timestamps. `-ss` and `-to` count from the file's start time.
+    `-to` lies one frame past the range's end, because in a container whose time base is one
+    frame, such as AVI, ffmpeg can drop a frame that starts less than a frame before `-to`;
+    `select` ends the range.
+    """
+    start_s, end_s = request.start_s, request.end_s
+    packet_filter = ["-bsf:v", packet_filter_for(request)] if plan.can_drop_packets else []
+    frame_interval_s = 1 / info.fps if info.fps > 0 else 0.0
+    command = [
+        ffmpeg,
+        "-hide_banner",
+        "-nostats",
+        "-nostdin",
+        "-copyts",
+        *packet_filter,
+        "-ss",
+        f"{plan.seek_s - info.start_s:.6f}",
+        "-to",
+        f"{end_s + frame_interval_s - info.start_s:.6f}",
+        "-i",
+        str(path),
+        "-map",
+        f"0:{info.video_stream}",
+        "-vf",
+        frame_filter(request),
+        "-fps_mode",
+        "passthrough",
+        "-f",
+        "image2pipe",
+        "-c:v",
+        "mjpeg",
+        "-q:v",
+        "4",
+        "-",
+    ]
+    frame_count = math.ceil((end_s - start_s) * request.fps) + 2
+    return ChildProcess(
+        command,
+        limit_bytes=frame_count * FRAME_CEILING_BYTES,
+        timeout_s=PROCESS_TIMEOUT_S,
+        label=str(path),
+    )
+
+
+def can_drop_packets(info: VideoInfo, ffmpeg: str) -> bool:
+    """Whether the packet filter can run: intra-only video and an ffmpeg that has input filters."""
+    if info.codec not in INTRA_CODECS:
+        return False
+    version = ffmpeg_version(ffmpeg)
+    return version is not None and version >= PACKET_FILTER_MIN_VERSION
+
+
+def _step(request: ReadRequest, time: str) -> str:
+    """The expression for the index of the `1 / fps` step of the range that `time` falls in."""
+    tolerance = SELECT_TOLERANCE_S * request.fps
+    return f"floor(({time}-({request.start_s:.6f}))*{request.fps:g}+{tolerance:.6f})"
+
+
+def frame_filter(request: ReadRequest) -> str:
+    """The ffmpeg filter chain: pick frames at `fps`, crop, fit to `size` and report times.
+
+    Frames outside the range are dropped. The range is cut into steps of `1 / fps`, and the
+    first frame in each step is picked. A step with no frame gives no frame.
+    """
+    tolerance = SELECT_TOLERANCE_S
+    start_s, end_s = request.start_s, request.end_s
+    is_in_range = f"gte(t,{start_s - tolerance:.6f})*lt(t,{end_s - tolerance:.6f})"
+    is_new_step = f"gt({_step(request, 't')},{_step(request, 'prev_selected_t')})"
+    chain = [f"select='{is_in_range}*(isnan(prev_selected_t)+{is_new_step})'"]
+    if request.crop:
+        x, y, w, h = request.crop
+        chain.append(f"crop=iw*{w}:ih*{h}:iw*{x}:ih*{y}")
+    size = request.size
+    chain.append(
+        f"scale=w={size}:h={size}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+    )
+    chain.append("showinfo")
+    return ",".join(chain)
+
+
+def packet_filter_for(request: ReadRequest) -> str:
+    """An input bitstream filter that drops, before decoding, the packets `select` would not pick.
+
+    `select` picks a frame when its step is later than the previous picked frame's. In decode
+    order that is the first packet of each step, so a packet is kept when its step is later
+    than the previous packet's, wherever that packet lies; gaps between packets do not matter.
+    Variable 0 holds the previous packet's step. The first packet, and a packet without a time,
+    are kept.
+    """
+    step = _step(request, "pts*tb")
+    is_dropped = "gt(n,0)*lte(ld(1),ld(0))*not(eq(pts,nopts))"
+    expression = f"st(1,{step});st(2,{is_dropped});st(0,ld(1));ld(2)"
+    return "noise=drop=" + expression.replace(",", "\\,")
+
+
+def collect_frames(job: ChildProcess) -> tuple[Frame, ...]:
+    """The frames the process wrote, each paired with its time from the `showinfo` lines.
+
+    A range that holds no frame gives none; ffmpeg 7.0 and later report that as a failure.
+    Raises SeekFailedError when ffmpeg could not seek to the read's start.
+    """
+    try:
+        data, stderr = job.finish()
+    except ProcessFailedError as error:
+        check_seek(error.stderr)
+        if NO_FRAME_ERROR in error.stderr and not SHOWINFO_PATTERN.search(error.stderr):
+            return ()
+        raise
+    check_seek(stderr)
+    times_s = frame_times(stderr)
+    images = split_jpegs(data)
+    if len(images) != len(times_s):
+        raise ValueError(f"ffmpeg wrote {len(images)} frames and {len(times_s)} timestamps")
+    return tuple(
+        Frame(t_s=t_s, jpeg_b64=base64.b64encode(image).decode("ascii"))
+        for t_s, image in zip(times_s, images, strict=True)
+    )
+
+
+def frame_times(stderr: str) -> list[float]:
+    """Time of each frame `showinfo` reported in ffmpeg's `stderr`, in seconds.
+
+    Times come from each frame's pts and the filter's time base, which keep full precision;
+    `pts_time` is used when the time base line is missing.
+    """
+    matches = SHOWINFO_PATTERN.findall(stderr)
+    time_base = SHOWINFO_TIME_BASE.search(stderr)
+    if time_base is None or "0" in {time_base[1], time_base[2]}:
+        return [float(pts_time) for _, pts_time in matches]
+    numerator, denominator = int(time_base[1]), int(time_base[2])
+    return [int(pts) * numerator / denominator for pts, _ in matches]
+
+
+def split_jpegs(data: bytes) -> list[bytes]:
+    """The JPEG images in `data`, a concatenation of complete files.
+
+    Entropy-coded data escapes every 0xFF byte, so an end marker followed by a start marker only
+    occurs between two images.
+    """
+    images: list[bytes] = []
+    start = 0
+    while start < len(data):
+        boundary = data.find(JPEG_BOUNDARY, start)
+        end = len(data) if boundary < 0 else boundary + 2
+        image = data[start:end]
+        if not image.startswith(JPEG_START):
+            raise ValueError("ffmpeg output is not a sequence of JPEG images")
+        images.append(image)
+        start = end
+    return images

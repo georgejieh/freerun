@@ -64,12 +64,21 @@ def to_envelope(result: ReadResult, source: str) -> dict[str, object]:
 
 
 def media_line(frame_count: int, *, has_audio: bool) -> str:
-    """A sentence saying what media a read carries."""
+    """A sentence saying what media a read carries, true for any reader of the text alone.
+
+    The text is shown in progress lines, and it is the whole result for a model that takes only
+    text, so it says that the media are attachments such a model did not receive.
+    """
     frames = f"{frame_count} frame" + ("" if frame_count == 1 else "s")
+    attachment_count = frame_count + has_audio
+    if attachment_count == 0:
+        return "This read carries no frames and no audio clip."
     if frame_count and has_audio:
-        return f"Media: {frames} and an audio clip."
-    if frame_count:
-        return f"Media: {frames}, no audio clip."
-    if has_audio:
-        return "Media: an audio clip, no frames."
-    return "Media: none."
+        carried = f"{frames} and an audio clip as attachments"
+    elif frame_count:
+        noun = "an attachment" if frame_count == 1 else "attachments"
+        carried = f"{frames} as {noun} and no audio clip"
+    else:
+        carried = "an audio clip as an attachment and no frames"
+    missed = "did not receive it" if attachment_count == 1 else "received none of them"
+    return f"This read carries {carried}; a model that sees only this text {missed}."

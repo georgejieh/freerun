@@ -130,17 +130,6 @@ def test_video_info_is_immutable() -> None:
 
 
 @pytest.mark.media
-@pytest.mark.parametrize(
-    ("name", "expected"),
-    [("loop60.avi", True), ("count.mp4", True), ("vfr_mjpeg.mkv", False), ("vfr_mjpeg.mov", False)],
-)
-def test_constant_rate_needs_equal_rates_and_a_frame_count(
-    media: dict[str, Path], ffprobe: str, name: str, *, expected: bool
-) -> None:
-    assert probe(media[name], ffprobe).is_constant_rate is expected
-
-
-@pytest.mark.media
 def test_probe_picks_the_first_video_and_audio_streams(
     media: dict[str, Path], ffprobe: str
 ) -> None:

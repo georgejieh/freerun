@@ -1,0 +1,249 @@
+"""Tests for reading the audio of a range."""
+
+import base64
+import io
+import re
+import wave
+from pathlib import Path
+
+import pytest
+from freerun.plugin.audio import clip, collect_pcm
+from freerun.plugin.probe import VideoInfo, probe
+from freerun.plugin.process import SeekFailedError
+from freerun.plugin.video_file import read_video_file
+from media_reads import (
+    FRAME_30_S,
+    RATE_HZ,
+    onset_times,
+    read_file,
+    request,
+    tone,
+    wav_frame_count,
+)
+
+INFO = VideoInfo(
+    duration_s=1.0, width=320, height=180, fps=30.0, start_s=0.0, rotation=0, audio_stream=1
+)
+
+
+class FinishedJob:
+    """A finished audio process that wrote `pcm` and `stderr`."""
+
+    def __init__(self, pcm: bytes, stderr: str) -> None:
+        self.output = (pcm, stderr)
+
+    def finish(self) -> tuple[bytes, str]:
+        return self.output
+
+
+def test_a_40_ms_clip_is_returned() -> None:
+    wav_b64, notes = clip(tone(0.04), (0.0, 0.04), INFO)
+    assert wav_b64 is not None
+    assert wav_frame_count(wav_b64) == round(0.04 * RATE_HZ)
+    assert not any(note.startswith(("no audio between", "audio covers")) for note in notes)
+
+
+def test_a_range_with_40_ms_of_audio_returns_it_padded() -> None:
+    wav_b64, notes = clip(tone(0.04), (0.0, 1.0), INFO)
+    assert wav_b64 is not None
+    assert wav_frame_count(wav_b64) == RATE_HZ
+    assert "audio covers 0.00 to 0.04 s" in notes
+
+
+def test_a_failed_seek_is_not_read_as_silence() -> None:
+    job = FinishedJob(b"", "[in#0/mpeg @ 0000012b2e5e7d80] could not seek to position 5.528\n")
+    with pytest.raises(SeekFailedError, match=r"could not seek to position 5\.528"):
+        collect_pcm(job)
+
+
+@pytest.mark.media
+def test_audio_of_an_mpeg_ps_file_whose_video_starts_late_is_on_time(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str
+) -> None:
+    path = media["late_video.vob"]
+    start_s = probe(path, ffprobe).start_s
+    result = read_file(
+        path,
+        request(start_s + 0.2, start_s + 4.0, has_frames=False, has_audio=True),
+        ffmpeg,
+        ffprobe=ffprobe,
+    )
+    assert onset_times(result.notes) == pytest.approx([start_s + 1.0, start_s + 2.5], abs=0.005)
+
+
+@pytest.mark.media
+@pytest.mark.parametrize("offset_s", [7.0, 7.9])
+def test_audio_of_an_mpeg_ps_file_whose_audio_starts_late_is_read(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, offset_s: float
+) -> None:
+    path = media["late_audio.vob"]
+    info = probe(path, ffprobe)
+    result = read_file(
+        path,
+        request(info.start_s + offset_s, info.end_s, has_frames=False, has_audio=True),
+        ffmpeg,
+        ffprobe=ffprobe,
+    )
+    assert onset_times(result.notes) == pytest.approx([info.start_s + 8.0], abs=0.005)
+
+
+@pytest.mark.media
+def test_audio_offset_is_visible_in_timestamps(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str
+) -> None:
+    result = read_file(
+        media["av_offset.mp4"],
+        request(2.0, 4.0, has_frames=False, has_audio=True),
+        ffmpeg,
+        ffprobe=ffprobe,
+    )
+    assert result.frames == ()
+    assert onset_times(result.notes) == pytest.approx([3.3], abs=0.02)
+
+
+@pytest.mark.media
+def test_onsets_match_planted_sounds(media: dict[str, Path], ffmpeg: str, ffprobe: str) -> None:
+    result = read_file(
+        media["av_offset.mp4"],
+        request(0.0, 7.0, fps=1.0, has_audio=True),
+        ffmpeg,
+        ffprobe=ffprobe,
+    )
+    assert onset_times(result.notes) == pytest.approx([1.3, 3.3, 5.3], abs=0.02)
+    assert len(result.frames) == 7
+
+
+@pytest.mark.media
+def test_wav_is_16_khz_mono_and_matches_the_range(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str
+) -> None:
+    result = read_file(
+        media["count.mp4"],
+        request(1.0, 3.5, has_frames=False, has_audio=True),
+        ffmpeg,
+        ffprobe=ffprobe,
+    )
+    assert result.wav_b64 is not None
+    with wave.open(io.BytesIO(base64.b64decode(result.wav_b64))) as wav:
+        assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, RATE_HZ)
+        assert wav.getnframes() / RATE_HZ == pytest.approx(2.5, abs=0.05)
+    assert not any(note.startswith("audio onsets") for note in result.notes)
+    assert "no audio onsets found" in result.notes
+
+
+@pytest.mark.media
+def test_silent_file_gets_a_no_audio_note(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str
+) -> None:
+    result = read_file(
+        media["silent.mp4"], request(0.0, 2.0, has_audio=True), ffmpeg, ffprobe=ffprobe
+    )
+    assert "no audio in this file" in result.notes
+    assert result.wav_b64 is None
+    assert len(result.frames) > 0
+
+
+@pytest.mark.media
+@pytest.mark.parametrize(
+    ("span_s", "beeps_s"),
+    [
+        ((0.0, 7.0), [1.3, 3.3, 5.3]),
+        ((0.02, 4.0), [1.3, 3.3]),
+        ((0.5, 4.0), [1.3, 3.3]),
+        ((2.9, 3.6), [3.3]),
+    ],
+)
+def test_onsets_of_a_late_audio_stream_are_in_file_time(
+    media: dict[str, Path],
+    ffmpeg: str,
+    ffprobe: str,
+    span_s: tuple[float, float],
+    beeps_s: list[float],
+) -> None:
+    result = read_file(
+        media["late_audio.mp4"],
+        request(*span_s, has_frames=False, has_audio=True),
+        ffmpeg,
+        ffprobe=ffprobe,
+    )
+    assert onset_times(result.notes) == pytest.approx(beeps_s, abs=FRAME_30_S)
+    assert wav_frame_count(result.wav_b64) == round((span_s[1] - span_s[0]) * RATE_HZ)
+
+
+@pytest.mark.media
+def test_audio_that_starts_late_is_noted(media: dict[str, Path], ffmpeg: str, ffprobe: str) -> None:
+    result = read_file(
+        media["late_audio.mp4"],
+        request(0.0, 7.0, has_frames=False, has_audio=True),
+        ffmpeg,
+        ffprobe=ffprobe,
+    )
+    note = next(n for n in result.notes if n.startswith("audio covers"))
+    assert re.fullmatch(r"audio covers 0\.(2[89]|30) to 6\.(49|50|51) s", note)
+
+
+@pytest.mark.media
+def test_audio_that_starts_past_the_probe_window_is_noted(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str
+) -> None:
+    path = media["audio_after_probe.mkv"]
+    assert probe(path, ffprobe).audio_start_s == 0.0
+    result = read_file(path, request(0.0, 8.0, has_audio=True), ffmpeg, ffprobe=ffprobe)
+    note = next(n for n in result.notes if n.startswith("audio covers"))
+    covered = re.fullmatch(r"audio covers (\d+\.\d+) to (\d+\.\d+) s", note)
+    assert covered, note
+    assert float(covered[1]) == pytest.approx(5.5, abs=0.04), note
+    assert float(covered[2]) == pytest.approx(7.5, abs=0.04), note
+
+
+@pytest.mark.media
+def test_audio_that_ends_early_is_padded_and_noted(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str
+) -> None:
+    result = read_file(
+        media["late_audio.mp4"],
+        request(5.0, 7.0, has_frames=False, has_audio=True),
+        ffmpeg,
+        ffprobe=ffprobe,
+    )
+    note = next(n for n in result.notes if n.startswith("audio covers"))
+    assert re.fullmatch(r"audio covers 5\.00 to 6\.(49|50|51) s", note)
+    assert wav_frame_count(result.wav_b64) == 2 * RATE_HZ
+
+
+@pytest.mark.media
+def test_range_without_audio_gets_a_note_and_no_clip(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str
+) -> None:
+    result = read_file(
+        media["loop60.avi"],
+        request(2.005, 2.0167, has_frames=False, has_audio=True),
+        ffmpeg,
+        ffprobe=ffprobe,
+    )
+    assert result.wav_b64 is None
+    assert any(note.startswith("no audio between 2.00") for note in result.notes)
+
+
+@pytest.mark.media
+@pytest.mark.parametrize("name", ["late_audio.ts", "late_audio.mkv"])
+@pytest.mark.parametrize(
+    "case",
+    [((0.0, 7.0), [1.3, 3.3, 5.3]), ((0.02, 4.0), [1.3, 3.3]), ((2.9, 3.6), [3.3])],
+    ids=["whole", "near the start", "one beep"],
+)
+def test_onsets_of_late_audio_are_in_file_time_in_every_container(
+    media: dict[str, Path],
+    ffmpeg: str,
+    ffprobe: str,
+    name: str,
+    case: tuple[tuple[float, float], list[float]],
+) -> None:
+    span_s, beeps_s = case
+    path = media[name]
+    info = probe(path, ffprobe)
+    start_s, end_s = (info.start_s + t for t in span_s)
+    read = request(start_s, end_s, has_frames=False, has_audio=True)
+    result = read_video_file(path, read, ffmpeg, ffprobe=ffprobe, info=info)
+    expected_s = [info.start_s + beep_s for beep_s in beeps_s]
+    assert onset_times(result.notes) == pytest.approx(expected_s, abs=FRAME_30_S)

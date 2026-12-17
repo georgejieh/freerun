@@ -147,3 +147,9 @@ def test_size_is_never_above_the_source(args: dict[str, object], expected: int) 
     request, notes = parse(args, frame_size=(640, 360))
     assert request.size == expected
     assert notes == (f"size lowered from 1000 to the source's {expected} px",)
+
+
+def test_a_default_read_of_a_short_recording_that_starts_late_is_not_clamped() -> None:
+    request, notes = parse({}, recording_span_s=(12000.0, 12002.0))
+    assert (request.start_s, request.end_s) == (12000.0, 12002.0)
+    assert notes == ()

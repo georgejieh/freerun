@@ -1,0 +1,110 @@
+"""The ffmpeg process that writes the audio of a range as PCM, and the WAV clip made from it."""
+
+import base64
+import io
+import math
+import wave
+from pathlib import Path
+
+from .onsets import audio_onsets
+from .packets import SEEK_MARGIN_CONTAINERS, SEEK_MARGIN_S
+from .probe import VideoInfo
+from .process import ChildProcess, check_seek
+
+PROCESS_TIMEOUT_S = 30.0
+SAMPLE_RATE_HZ = 16_000
+BYTES_PER_SAMPLE = 2
+AUDIO_SEEK_MIN_S = 0.05
+AUDIO_MARGIN_BYTES = SAMPLE_RATE_HZ * BYTES_PER_SAMPLE
+# A gap shorter than this between the range and the audio stream's edges goes unmentioned.
+AUDIO_COVERAGE_TOLERANCE_S = 0.05
+
+
+def start_audio(
+    path: Path,
+    ffmpeg: str,
+    info: VideoInfo,
+    span_s: tuple[float, float],
+    *,
+    should_seek: bool = True,
+) -> ChildProcess:
+    """Start the ffmpeg process that writes a range as 16 kHz mono PCM to stdout.
+
+    `-copyts` keeps the file's own timestamps, so the trim to the range and the shift that makes
+    the range's start sample 0 work in file time. When the audio stream starts later than the
+    range, the gap is filled with silence. The output ends where the range or the audio stream
+    ends. Without `should_seek` the process decodes from the start of the file. In MPEG-TS and
+    MPEG-PS the seek lies `SEEK_MARGIN_S` before the range: with the seek at the range's start,
+    AC-3 audio in an MPEG-PS file came out one audio frame (32 ms) late, or ffmpeg failed. A
+    seek under 50 ms into the file is left out: an input seek that close to the start drops the
+    leading samples of an AAC stream.
+    """
+    start_s, end_s = span_s
+    seek_s = start_s
+    if info.container in SEEK_MARGIN_CONTAINERS:
+        seek_s = max(info.start_s, start_s - SEEK_MARGIN_S)
+    offset_s = seek_s - info.start_s
+    is_seeking = should_seek and offset_s >= AUDIO_SEEK_MIN_S
+    input_seek = ["-ss", f"{offset_s:.6f}"] if is_seeking else []
+    chain = (
+        f"atrim=start={start_s:.6f}:end={end_s:.6f},asetpts=PTS-{start_s:.6f}/TB,"
+        "aresample=async=1:first_pts=0"
+    )
+    command = [
+        ffmpeg, "-hide_banner", "-nostats", "-nostdin", "-copyts", *input_seek,
+        "-i", str(path),
+        "-map", f"0:{info.audio_stream}",
+        "-af", chain,
+        "-ac", "1",
+        "-ar", str(SAMPLE_RATE_HZ),
+        "-f", "s16le", "-",
+    ]  # fmt: skip
+    limit_bytes = math.ceil((end_s - start_s) * SAMPLE_RATE_HZ * BYTES_PER_SAMPLE)
+    return ChildProcess(
+        command,
+        limit_bytes=limit_bytes + AUDIO_MARGIN_BYTES,
+        timeout_s=PROCESS_TIMEOUT_S,
+        label=str(path),
+    )
+
+
+def collect_pcm(job: ChildProcess) -> bytes:
+    """The PCM the process wrote; raises SeekFailedError when ffmpeg could not seek."""
+    pcm, stderr = job.finish()
+    check_seek(stderr)
+    return pcm
+
+
+def clip(pcm: bytes, span_s: tuple[float, float], info: VideoInfo) -> tuple[str | None, list[str]]:
+    """The base64 WAV of the range and its notes, from PCM whose sample 0 is the range's start.
+
+    The PCM ends where the audio stream ends; the clip is padded with silence to the range's end.
+    """
+    start_s, end_s = span_s
+    audio_from_s = max(start_s, info.audio_start_s)
+    audio_to_s = min(end_s, start_s + len(pcm) // BYTES_PER_SAMPLE / SAMPLE_RATE_HZ)
+    if audio_to_s <= audio_from_s:
+        return None, [f"no audio between {start_s:.2f} and {end_s:.2f} s"]
+    notes = []
+    gaps_s = (audio_from_s - start_s, end_s - audio_to_s)
+    if max(gaps_s) > AUDIO_COVERAGE_TOLERANCE_S:
+        notes.append(f"audio covers {audio_from_s:.2f} to {audio_to_s:.2f} s")
+    span_bytes = round((end_s - start_s) * SAMPLE_RATE_HZ) * BYTES_PER_SAMPLE
+    pcm = pcm[:span_bytes] + bytes(max(0, span_bytes - len(pcm)))
+    onsets = audio_onsets(pcm, SAMPLE_RATE_HZ)
+    if onsets:
+        notes.append(f"audio onsets: {', '.join(f'{start_s + t:.2f}' for t in onsets)} s")
+    else:
+        notes.append("no audio onsets found")
+    return base64.b64encode(wav_bytes(pcm)).decode("ascii"), notes
+
+
+def wav_bytes(pcm: bytes) -> bytes:
+    """A WAV file holding 16 kHz mono 16-bit little-endian `pcm`."""
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(BYTES_PER_SAMPLE)
+        wav.setframerate(SAMPLE_RATE_HZ)
+        wav.writeframes(pcm)
+    return buffer.getvalue()
