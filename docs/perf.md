@@ -6,10 +6,21 @@ The paths a user waits on, the time or space each may take, and what was last me
 | --- | --- | --- | --- |
 | Read, 10 s of the hot tier at 10 fps, 768 px, with audio: from tool call to the result handed to Hermes | 40 ms | not yet | |
 | Read, 10 s of the cold tier, same request | 400 ms | not yet | |
-| Read, 10 s of a 1080p video file, same request | 600 ms | median 406 ms for MPEG-4 at 30 fps, 549 ms for MJPEG at 60 fps; 60 frames delivered, the per-read cap (Windows 10, Core i7-6700K) | `scripts/bench_read.py` |
+| Read, 10 s of a 1080p video file, same request | 600 ms | median 426 ms for MPEG-4 at 30 fps, 472 ms for MJPEG at 60 fps; 50 frames delivered, the per-read cap (Windows 10, Core i7-6700K, measured while another process was encoding video, so the times carry noise) | `scripts/bench_read.py` |
 | Plugin to daemon round trip for a control message | 1 ms | not yet | |
 | Capture of a 1440p monitor at 30 fps into the hot tier at 1280 px | 10% of one CPU core | not yet | |
 | Change score for one frame | 0.2 ms | not yet | |
 | Hot tier memory at 60 s, 30 fps, 1280 px, with stereo audio | 220 MB | not yet | |
 | Daemon start to first frame | 300 ms | not yet | |
 | Overlay item drawn after the tool call | 16 ms (one frame at 60 Hz) | not yet | |
+
+## Size of a read
+
+`scripts/bench_read.py` also prints what a read adds to a request. Bytes are counted as Hermes counts them: the length of each image's data URL, plus the base64 clip. Image tokens are estimated two ways: OpenAI's patch formula for its current models, which counts the 32 px patches that cover an image and multiplies by 1.2 (the "Images and vision" guide), and the flat 1,500 tokens per image that Hermes assumes before it learns a provider's price (`DEFAULT_IMAGE_TOKEN_COST` in Hermes's `agent/image_token_cost.py`).
+
+| Read of the 1080p file, Codex route | Frames | Bytes | Image tokens, OpenAI patches | Image tokens, Hermes flat |
+| --- | --- | --- | --- | --- |
+| Default read: only `source`, so the last 10 s at 2 fps, 768 px, with audio | 20 | 0.96 MB | 8,080 | 30,000 |
+| 10 s at 10 fps, 768 px, with audio | 50 | 1.78 MB | 20,200 | 75,000 |
+
+One read may return at most 50 frames and 12,000,000 bytes, half of what Hermes keeps in one request when no image is above 2000 px on a side (100 images and 24,000,000 bytes), so two reads fit in one request.

@@ -5,9 +5,17 @@ Usage: python scripts/bench_read.py [--runs N]
 The request matches the file-read row of docs/perf.md: 10 s at 10 fps, 768 px, with audio, on
 the Codex route. Two 30 s sources are built once into .cache/bench/: MPEG-4 at 30 fps, and MJPEG
 at 60 fps with PCM audio, the format Godot's Movie Maker writes.
+
+For that read and for a default read (only `source`), it also prints the media size as Hermes
+counts it (each image's data URL plus the base64 clip) and two estimates of the image tokens:
+OpenAI's patch formula for its current models (32 px patches, times 1.2, from the "Images and
+vision" guide), and Hermes's flat 1,500 tokens per image before it learns a provider's price
+(`DEFAULT_IMAGE_TOKEN_COST` in Hermes's `agent/image_token_cost.py`).
 """
 
 import argparse
+import base64
+import math
 import platform
 import shutil
 import statistics
@@ -20,6 +28,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BENCH_DIR = ROOT / ".cache" / "bench"
 SESSION_ID = "bench"
+PATCH_PX = 32
+PATCH_TOKEN_MULTIPLIER = 1.2
+HERMES_IMAGE_TOKENS = 1500
+JPEG_SOF_MARKERS = frozenset({0xC0, 0xC1, 0xC2})
 
 package = types.ModuleType("freerun")
 package.__path__ = [str(ROOT)]
@@ -58,8 +70,16 @@ def source_file(ffmpeg: str, name: str) -> Path:
     return path
 
 
-def time_reads(tools: FileTools, path: Path, runs: int) -> tuple[list[float], int, bool]:
-    """Seconds of each read after one untimed warm-up, with the frames and audio delivered.
+def read(tools: FileTools, args: dict[str, object]) -> list[dict[str, object]]:
+    """The content parts of one read; raises when the read fails."""
+    result = tools.read(args, session_id=SESSION_ID)
+    if not isinstance(result, dict):
+        raise RuntimeError(f"read failed: {result}")
+    return result["content"]
+
+
+def time_reads(tools: FileTools, path: Path, runs: int) -> tuple[list[float], str]:
+    """Seconds of each read after one untimed warm-up, and what the last read delivered.
 
     The frame count is the last read's; the per-read frame cap can make it smaller than asked.
     """
@@ -68,16 +88,41 @@ def time_reads(tools: FileTools, path: Path, runs: int) -> tuple[list[float], in
     content: list[dict[str, object]] = []
     for index in range(runs + 1):
         started = time.perf_counter()
-        result = tools.read(args, session_id=SESSION_ID)
+        content = read(tools, args)
         elapsed = time.perf_counter() - started
-        if not isinstance(result, dict):
-            raise RuntimeError(f"read failed: {result}")
-        content = result["content"]
         if index:
             times_s.append(elapsed)
-    frames = sum(part["type"] == "image_url" for part in content)
-    has_audio = any(part["type"] == "input_audio" for part in content)
-    return times_s, frames, has_audio
+    return times_s, describe(content)
+
+
+def describe(content: list[dict[str, object]]) -> str:
+    """Frames, audio, media bytes and estimated image tokens of a read's content."""
+    urls = [part["image_url"]["url"] for part in content if part["type"] == "image_url"]
+    clips = [part["input_audio"]["data"] for part in content if part["type"] == "input_audio"]
+    media_bytes = sum(map(len, urls)) + sum(map(len, clips))
+    patch_tokens = sum(patch_formula_tokens(url) for url in urls)
+    audio = "with audio" if clips else "no audio"
+    return (
+        f"{len(urls)} frames, {audio}, {media_bytes:,} bytes, image tokens "
+        f"{patch_tokens:,} (OpenAI patches) or {len(urls) * HERMES_IMAGE_TOKENS:,} (Hermes flat)"
+    )
+
+
+def patch_formula_tokens(data_url: str) -> int:
+    """OpenAI's token estimate for one image: 32 px patches covering it, times 1.2, rounded up."""
+    width, height = jpeg_size(base64.b64decode(data_url.partition(",")[2]))
+    patches = math.ceil(width / PATCH_PX) * math.ceil(height / PATCH_PX)
+    return math.ceil(patches * PATCH_TOKEN_MULTIPLIER)
+
+
+def jpeg_size(data: bytes) -> tuple[int, int]:
+    """Width and height from a JPEG's start-of-frame marker."""
+    position = 2
+    while data[position + 1] not in JPEG_SOF_MARKERS:
+        position += 2 + int.from_bytes(data[position + 2 : position + 4], "big")
+    height = int.from_bytes(data[position + 5 : position + 7], "big")
+    width = int.from_bytes(data[position + 7 : position + 9], "big")
+    return width, height
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -94,14 +139,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     tools = FileTools(Settings(), routes, Limits())
     print(f"{platform.system()} {platform.release()}, {platform.processor() or platform.machine()}")
     for name in SOURCES:
-        times_s, frames, has_audio = time_reads(tools, source_file(ffmpeg, name), args.runs)
+        path = source_file(ffmpeg, name)
+        times_s, delivered = time_reads(tools, path, args.runs)
         times_s.sort()
         p95 = times_s[min(len(times_s) - 1, round(0.95 * (len(times_s) - 1)))]
         median_ms = statistics.median(times_s) * 1000
-        audio = "with audio" if has_audio else "no audio"
-        print(f"{name}: {frames} frames, {audio}, runs {len(times_s)}, ", end="")
+        print(f"{name}: {delivered}; runs {len(times_s)}, ", end="")
         print(f"median {median_ms:.0f} ms, ", end="")
         print(f"p95 {p95 * 1000:.0f} ms, min {times_s[0] * 1000:.0f} ms")
+        print(f"{name}, default read: {describe(read(tools, {'source': str(path)}))}")
     return 0
 
 

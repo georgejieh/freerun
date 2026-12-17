@@ -4,7 +4,7 @@ How to set up, check and contribute to freerun. The rules for the code are in [C
 
 ## Setup
 
-You need Python 3.14 (the version Hermes Agent runs), Git, and ffmpeg on your path or bundled with Hermes. Work on the native daemon also needs Rust through `rustup`.
+You need Python 3.14 (the version Hermes Agent runs), Git, and ffmpeg on your path or bundled with Hermes. Work on the native daemon also needs Rust through `rustup`. Reads of MJPEG and other intra-only video are faster with ffmpeg 7.0 or later, which can drop unpicked frames before decoding them; older versions decode every frame. One test fixture is H.264, so the ffmpeg build needs libx264.
 
 ```bash
 python -m venv .venv
