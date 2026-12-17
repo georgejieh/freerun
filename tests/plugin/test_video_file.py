@@ -326,13 +326,14 @@ def record_commands(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
 
 
 def record_processes(monkeypatch: pytest.MonkeyPatch) -> list[subprocess.Popen[bytes]]:
-    """Every child process started from now on."""
+    """Every ffmpeg and ffprobe process started from now on."""
     processes: list[subprocess.Popen[bytes]] = []
     real_popen = subprocess.Popen
 
     def recording_popen(command: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
         process = real_popen(command, **kwargs)
-        processes.append(process)
+        if Path(command[0]).stem.lower() in {"ffmpeg", "ffprobe"}:
+            processes.append(process)
         return process
 
     monkeypatch.setattr(subprocess, "Popen", recording_popen)

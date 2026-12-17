@@ -5,7 +5,6 @@ import time
 from pathlib import Path
 
 import pytest
-
 from freerun.plugin import process
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="launchers are a Windows case")

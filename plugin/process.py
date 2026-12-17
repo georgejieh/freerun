@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 PIPE_CHUNK_BYTES = 64 * 1024
 STDERR_CEILING_BYTES = 8 * 1024 * 1024
 CLEANUP_WAIT_S = 5.0
+TASKKILL = str(Path(os.environ.get("SYSTEMROOT", r"C:\Windows"), "System32", "taskkill.exe"))
 
 
 class ProcessTimeoutError(ValueError):
@@ -63,7 +64,7 @@ class ChildProcess:
                     self._is_over_limit = True
                     self._kill()
                     return
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return
 
     def _read_stderr(self) -> None:
@@ -73,7 +74,7 @@ class ChildProcess:
             while chunk := pipe.read1(PIPE_CHUNK_BYTES):
                 if len(self._stderr) < STDERR_CEILING_BYTES:
                     self._stderr += chunk
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return
 
     def finish(self) -> tuple[bytes, str]:
@@ -124,7 +125,7 @@ class ChildProcess:
         """
         if sys.platform == "win32":
             subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(self._process.pid)],
+                [TASKKILL, "/T", "/F", "/PID", str(self._process.pid)],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=CLEANUP_WAIT_S,
