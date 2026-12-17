@@ -25,5 +25,6 @@ Each name used in more than one file means one thing in Python, Rust, the wire p
 | companion | The loop that watches alongside the user between turns and writes notes or overlay items |
 | route | How media reaches the model for the current provider: `codex` or `frames_only` |
 | budget | The most one read may return (frames, long edge, audio seconds and base64 bytes), so the read fits in one provider request. Held as `Limits` |
+| replay script | A JSON file of timed inputs, a seed and a quit time that the Godot addon plays so a run repeats |
 | `*_us` | A time in microseconds on the recording's monotonic clock |
 | `*_s` | A duration or time in seconds, as the model sees it |
