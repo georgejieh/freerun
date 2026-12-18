@@ -6,16 +6,19 @@ import time
 from pathlib import Path
 
 import pytest
-from freerun.plugin import process
+from freerun.plugin import process, video_file
 from freerun.plugin.frames import (
+    FrameDecode,
     FramePlan,
     collect_frames,
     has_read_packets,
     start_packet_count,
 )
-from freerun.plugin.probe import probe
+from freerun.plugin.probe import VideoInfo, probe
 from freerun.plugin.process import ChildProcess, ProcessTimeoutError
 from freerun.plugin.seek_failure import SeekFailedError
+from freerun.plugin.video_file import read_video_file
+from media_reads import FailedJob, request
 
 PATH = Path("clip.mp4")
 TIME_BASE_LINE = "[Parsed_showinfo_3 @ 0x1] config in time_base: 1/1000, frame_rate: 30/1\n"
@@ -137,4 +140,38 @@ def test_a_packet_count_says_whether_a_seek_reads_a_packet(
     info = probe(truncated_mjpeg_mov, ffprobe)
     plan = FramePlan(seek_s=seek_s, can_drop_packets=True, timeout_advice="")
     job = start_packet_count(truncated_mjpeg_mov, ffmpeg, info, plan)
+    assert has_read_packets(job, deadline_s=time.monotonic() + 30.0) == has_packets
+
+
+class ClosedJob:
+    """A frame process whose output the test supplies through `collect_frames`."""
+
+    def close(self) -> None:
+        pass
+
+
+def test_a_read_counts_no_packets_after_a_decode_that_read_some(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    decodes = iter([FrameDecode((), 1 / 1000, first_s=15.0), *[FrameDecode(())] * 7])
+    counts: list[float] = []
+    monkeypatch.setattr(video_file, "ffmpeg_version", lambda *_, **__: (9, 0))
+    monkeypatch.setattr(video_file, "start_frames", lambda *_: ClosedJob())
+    monkeypatch.setattr(video_file, "collect_frames", lambda *_, **__: next(decodes))
+    monkeypatch.setattr(
+        video_file, "start_packet_count", lambda *args: counts.append(args[3].seek_s)
+    )
+    info = VideoInfo(
+        duration_s=60.0, width=160, height=90, fps=5.0, start_s=0.0, rotation=0, codec="mjpeg"
+    )
+    read = request(10.0, 11.0, fps=5.0)
+    result = read_video_file(PATH, read, "ffmpeg", ffprobe="ffprobe", info=info)
+    assert result.frames == ()
+    assert counts == []
+
+
+@pytest.mark.parametrize(("count", "has_packets"), [(3, True), (0, False)])
+def test_a_failed_packet_count_still_gives_its_count(*, count: int, has_packets: bool) -> None:
+    stderr = f"[in#0/mov @ 0x1] Input stream #0:0 (video): {count} packets read (0 bytes);\n"
+    job = FailedJob(stderr)
     assert has_read_packets(job, deadline_s=time.monotonic() + 30.0) == has_packets

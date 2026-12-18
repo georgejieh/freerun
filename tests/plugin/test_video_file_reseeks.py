@@ -152,6 +152,7 @@ def test_a_frame_read_past_the_cut_of_a_truncated_mp4_starts_two_frame_processes
     result = read_file(truncated_mp4, read, ffmpeg, ffprobe=ffprobe)
     assert result.frames == ()
     assert ["-ss" in command for command in frame_commands(commands)] == [True, True]
+    assert packet_counts(commands) == []
 
 
 @pytest.mark.media
@@ -326,6 +327,11 @@ def test_a_late_read_that_runs_out_of_time_says_to_start_the_range_elsewhere(
         read_file(screen_mp4, request(35.0, 36.0, fps=10.0), ffmpeg, ffprobe=ffprobe)
 
 
+def packet_counts(commands: list[list[str]]) -> list[list[str]]:
+    """The ffmpeg processes among `commands` that count a seek's packets by copying them."""
+    return [command for command in commands if "copy" in command]
+
+
 # About where the cut falls in the 80 s of `truncated_mjpeg_mov`, which keeps a quarter of its
 # bytes; the frames differ little in size.
 MJPEG_CUT_S = 20.0
@@ -357,3 +363,8 @@ def test_a_read_past_the_cut_of_a_truncated_intra_only_file_starts_two_frame_pro
     result = read_file(truncated_mjpeg_mov, read, ffmpeg, ffprobe=ffprobe)
     assert result.frames == ()
     assert ["-ss" in command for command in frame_commands(commands)] == [True, True]
+    counts = packet_counts(commands)
+    assert [seek_of(count) for count in counts] == [
+        seek_of(command) for command in frame_commands(commands)
+    ]
+    assert all(count[count.index("-frames:v") + 1] == "1" for count in counts)

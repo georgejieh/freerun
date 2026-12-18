@@ -178,7 +178,8 @@ def start_packet_count(path: Path, ffmpeg: str, info: VideoInfo, plan: FramePlan
 def has_read_packets(job: ChildProcess, *, deadline_s: float) -> bool:
     """Whether the `start_packet_count` process read a video packet; True when it gave no count.
 
-    The process must finish by `deadline_s`, a `time.monotonic` time; a failure gives no count.
+    The process must finish by `deadline_s`, a `time.monotonic` time. A process that fails can
+    still give a count in its final statistics.
     """
     try:
         _, stderr = job.finish(deadline_s)
