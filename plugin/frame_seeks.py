@@ -118,9 +118,10 @@ def earlier_plan(
 
 
 def can_be_late(info: VideoInfo, plan: FramePlan) -> bool:
-    """Whether a decode of `plan` can miss frames: its seek lies after the file's or video's start.
+    """Whether a decode of `plan` can miss frames.
 
-    No frame lies before the start of the file or of the video.
+    It can when its seek lies after both the start of the file and the start of the video: no
+    frame lies before either.
     """
     return plan.seek_s > max(info.start_s, info.video_start_s)
 

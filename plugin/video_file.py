@@ -190,7 +190,8 @@ def _read_frames(
         raise
 
 
-# The read, its request, the plan, its process, the read's processes and the decodes before it.
+# The read, its request, the plan, its process, the read's processes and the decodes before it;
+# a record of some of them would have this one user.
 def _collected(  # noqa: PLR0913
     source: ReadSource,
     request: ReadRequest,
