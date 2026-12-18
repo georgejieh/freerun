@@ -92,17 +92,41 @@ def test_crop_must_have_four_numbers() -> None:
 
 @pytest.mark.parametrize(
     "crop",
-    [[0, 0, 0.004, 0.5], [0, 0, 0.5, 0.0004], [0, 0, 0.5, 0.0105]],
-    ids=["width", "height", "1.9 px of the short side"],
+    [[0, 0, 0.004, 0.5], [0, 0, 0.5, 0.0004], [0, 0, 1.49 / 320, 0.5], [0, 0, 0.5, 1.49 / 180]],
+    ids=["width", "height", "1.49 px wide", "1.49 px high"],
 )
 def test_a_crop_that_keeps_less_than_2_px_on_a_side_is_rejected(crop: list[float]) -> None:
     with pytest.raises(ValueError, match="less than 2 px on a side of the 320x180 frame"):
         parse({"crop": crop}, frame_size=(320, 180))
 
 
-def test_a_crop_of_2_px_on_each_side_is_kept() -> None:
-    request, _ = parse({"crop": [0, 0, 2 / 180, 2 / 180]}, frame_size=(320, 180))
-    assert request.crop == (0, 0, 2 / 180, 2 / 180)
+@pytest.mark.parametrize(
+    ("crop", "frame_size"),
+    [
+        ([0, 0, 2 / 320, 2 / 180], (320, 180)),
+        ([0, 0, 2 / 98, 2 / 98], (98, 98)),
+        ([0, 0, 2 / 49, 2 / 49], (49, 49)),
+        ([0, 0, 1.5 / 320, 1.5 / 180], (320, 180)),
+    ],
+    ids=["320x180", "98x98", "49x49", "1.5 px, rounded to 2"],
+)
+def test_a_crop_of_2_px_on_each_side_is_kept(
+    crop: list[float], frame_size: tuple[int, int]
+) -> None:
+    request, _ = parse({"crop": crop}, frame_size=frame_size)
+    assert request.crop == tuple(crop)
+
+
+@pytest.mark.parametrize(
+    ("crop", "frame_size"),
+    [([0, 0, 0.015, 1.0], (1280, 96)), ([0.4, 0.4, 0.0016, 0.2], (1920, 1080))],
+    ids=["19 px of 1280x96", "3 px of 1920x1080"],
+)
+def test_a_narrow_crop_of_the_long_side_that_keeps_2_px_is_kept(
+    crop: list[float], frame_size: tuple[int, int]
+) -> None:
+    request, _ = parse({"crop": crop}, frame_size=frame_size)
+    assert request.crop == tuple(crop)
 
 
 def test_a_small_crop_of_a_frame_of_unknown_size_is_kept() -> None:

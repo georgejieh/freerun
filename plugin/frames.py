@@ -2,15 +2,22 @@
 
 import base64
 import math
-import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .frame_log import (
+    SHOWINFO_PATTERN,
+    SHOWINFO_TIME_BASE,
+    filter_failure,
+    frame_times,
+    has_packets,
+    showinfo_time_base,
+)
 from .probe import VideoInfo
 from .process import ChildProcess, ProcessFailedError
 from .read_request import ReadRequest
 from .results import Frame
-from .seek_failure import INPUT_LOG_PREFIX, SeekFailedError, check_seek
+from .seek_failure import SeekFailedError, check_seek
 
 FRAME_CEILING_BYTES = 2 * 1024 * 1024
 # `select` compares times that carry rounding error, so a frame 1 ms early still counts.
@@ -27,18 +34,6 @@ FILTER_TIME_BASE_MIN_VERSION = (6, 1)
 NO_FRAME_ERROR = "Could not open encoder before EOF"
 JPEG_BOUNDARY = b"\xff\xd9\xff\xd8"
 JPEG_START = b"\xff\xd8"
-# A line starts after a newline, or after the carriage return that ends a progress line.
-SHOWINFO_PREFIX = r"(?:^|\r)\[Parsed_showinfo_\d+ @ (?:0x)?[0-9a-fA-F]+\] "
-SHOWINFO_TIME_BASE = re.compile(SHOWINFO_PREFIX + r"config in time_base: (\d+)/(\d+)", re.MULTILINE)
-SHOWINFO_PATTERN = re.compile(
-    SHOWINFO_PREFIX + r"n:\s*\d+ pts:\s*(-?\d+) pts_time:(\S+)", re.MULTILINE
-)
-# What ffmpeg writes at the verbose level in its final statistics, for each input stream it used;
-# 6.1 and later write it under the input's log name.
-PACKETS_READ_PATTERN = re.compile(
-    rf"(?:^|\r)(?:{INPUT_LOG_PREFIX})? *Input stream #\d+:\d+ \(video\): (\d+) packets read",
-    re.MULTILINE,
-)
 TIMEOUT_ADVICE = "read a shorter range"
 INTRA_TIMEOUT_ADVICE = "read a shorter range or lower fps"
 
@@ -184,8 +179,8 @@ def has_read_packets(job: ChildProcess, *, deadline_s: float) -> bool:
     try:
         _, stderr = job.finish(deadline_s)
     except ProcessFailedError as error:
-        return _has_packets(error.stderr)
-    return _has_packets(stderr)
+        return has_packets(error.stderr)
+    return has_packets(stderr)
 
 
 def _seek_options(plan: FramePlan, info: VideoInfo) -> list[str]:
@@ -298,10 +293,13 @@ def collect_frames(
     """What the process reading `path` wrote, each frame with its time from the `showinfo` lines.
 
     The process must finish by `deadline_s`, a `time.monotonic` time. A process that writes no
-    frame gives none; ffmpeg 7.0 and later report that as a failure. When `range_start_s` is
-    given and the first frame shows that `can_miss_frames` holds for a range starting then, the
-    process is stopped there, and the decode has that frame's time and no frames. Raises
-    SeekFailedError when ffmpeg could not seek to the read's start.
+    frame gives none. From ffmpeg 7.0 such a process can fail, and the failure counts as no frame
+    only when `showinfo` logged its time base: a filter that fails before `showinfo` stops ffmpeg
+    before that line. When `range_start_s` is given and the first frame shows that
+    `can_miss_frames` holds for a range starting then, the process is stopped there, and the
+    decode has that frame's time and no frames. Raises SeekFailedError when ffmpeg could not seek
+    to the read's start, and ProcessFailedError with the filter's reason when a filter could not
+    be set up.
     """
     if range_start_s is not None:
         stopped = _stopped_after_first_frame(job, path, range_start_s, deadline_s)
@@ -311,8 +309,14 @@ def collect_frames(
         data, stderr = job.finish(deadline_s)
     except ProcessFailedError as error:
         check_seek(error.stderr, path)
-        if NO_FRAME_ERROR in error.stderr and not SHOWINFO_PATTERN.search(error.stderr):
-            return FrameDecode((), has_packets=_has_packets(error.stderr))
+        reason = filter_failure(error.stderr)
+        if reason is not None:
+            message = f"{path} could not be read at this crop and size: {reason}"
+            raise ProcessFailedError(message, error.stderr) from error
+        is_set_up = SHOWINFO_TIME_BASE.search(error.stderr) is not None
+        is_empty = NO_FRAME_ERROR in error.stderr and not SHOWINFO_PATTERN.search(error.stderr)
+        if is_set_up and is_empty:
+            return FrameDecode((), has_packets=has_packets(error.stderr))
         raise
     check_seek(stderr, path)
     times_s = frame_times(stderr)
@@ -323,9 +327,9 @@ def collect_frames(
         Frame(t_s=t_s, jpeg_b64=base64.b64encode(image).decode("ascii"))
         for t_s, image in zip(times_s, images, strict=True)
     )
-    time_base = _time_base(stderr)
+    time_base = showinfo_time_base(stderr)
     time_base_s = 0.0 if time_base is None else time_base[0] / time_base[1]
-    return FrameDecode(frames, time_base_s, has_packets=_has_packets(stderr))
+    return FrameDecode(frames, time_base_s, has_packets=has_packets(stderr))
 
 
 def _stopped_after_first_frame(
@@ -345,40 +349,12 @@ def _stopped_after_first_frame(
         job.close()
         raise
     first_s = frame_times(stderr)[0]
-    time_base = _time_base(stderr)
+    time_base = showinfo_time_base(stderr)
     time_base_s = 0.0 if time_base is None else time_base[0] / time_base[1]
     if not can_miss_frames(first_s, time_base_s, range_start_s):
         return None
     job.close()
     return FrameDecode((), time_base_s, first_s=first_s)
-
-
-def frame_times(stderr: str) -> list[float]:
-    """Time of each frame `showinfo` reported in ffmpeg's `stderr`, in seconds.
-
-    Times come from each frame's pts and the filter's time base, which keep full precision;
-    `pts_time` is used when the time base line is missing.
-    """
-    matches = SHOWINFO_PATTERN.findall(stderr)
-    time_base = _time_base(stderr)
-    if time_base is None:
-        return [float(pts_time) for _, pts_time in matches]
-    numerator, denominator = time_base
-    return [int(pts) * numerator / denominator for pts, _ in matches]
-
-
-def _time_base(stderr: str) -> tuple[int, int] | None:
-    """The numerator and denominator of the `showinfo` time base in `stderr`; None when absent."""
-    match = SHOWINFO_TIME_BASE.search(stderr)
-    if match is None or "0" in {match[1], match[2]}:
-        return None
-    return int(match[1]), int(match[2])
-
-
-def _has_packets(stderr: str) -> bool:
-    """Whether ffmpeg's `stderr` reports a packet read from a video stream, or reports no count."""
-    counts = PACKETS_READ_PATTERN.findall(stderr)
-    return not counts or any(int(count) > 0 for count in counts)
 
 
 def split_jpegs(data: bytes) -> list[bytes]:
