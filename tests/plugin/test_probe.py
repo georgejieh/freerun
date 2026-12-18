@@ -213,11 +213,6 @@ def test_parse_version_reads_major_and_minor(text: str, expected: tuple[int, int
     assert parse_version(text) == expected
 
 
-@pytest.mark.media
-def test_the_video_time_base_is_recorded(media: dict[str, Path], ffprobe: str) -> None:
-    assert probe(media["loop60.avi"], ffprobe).time_base_s == pytest.approx(1 / 60)
-
-
 def test_a_version_lookup_that_waits_for_another_ends_at_its_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

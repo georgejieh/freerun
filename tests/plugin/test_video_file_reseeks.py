@@ -1,9 +1,11 @@
 """Tests for frame reads that seek again because the first decode can miss frames of the range."""
 
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
+from freerun.plugin.frame_seeks import MAX_FRAME_PROCESSES
 from media_reads import frame_commands, read_file, record_commands, request
 
 # `fragmented.mp4` and `open_gop.mp4` are 30 fps with a keyframe every 2 s.
@@ -18,6 +20,16 @@ PAUSED_FRAME_BEFORE_KEYFRAME_S = 3.567
 JITTERED_FRAME_BEFORE_KEYFRAME_S = 1.026
 # The frame times of both files are set when they are built, so they only carry rounding.
 SET_TIME_S = 0.01
+H264 = ("-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p")
+# Bursts of 9 frames at 30 fps, 3.5 s apart. With a keyframe every 10 frames, the keyframe decoded
+# at 0.333 s is the last video chunk before the pause, and the frame decoded before it is the first
+# one shown after the pause, at 3.567 s.
+BURSTS = "select='lt(mod(t\\,3.5)\\,0.27)'"
+FIRST_FRAME_AFTER_PAUSE_S = 3.567
+# In these files x264 writes one IDR frame, then marks a recovery point every `keyint` frames. A
+# seek lands on a recovery point, but ffmpeg's H.264 decoder outputs no frame until the refresh has
+# crossed the picture, 18 frames later at 320x180: 0.6 s at 30 fps, and 1.8 s at 10 fps.
+REFRESH = "intra-refresh=1:min-keyint={0}:keyint={0}:scenecut=0"
 
 
 @pytest.mark.media
@@ -86,31 +98,31 @@ def test_an_intra_avi_read_that_starts_between_two_frames_starts_one_frame_proce
 
 
 @pytest.mark.media
-@pytest.mark.parametrize("start_s", [1.5, 4.0])
-def test_a_frame_read_before_a_late_matroska_video_starts_one_frame_process(
+@pytest.mark.parametrize("span_s", [(1.5, 2.5), (4.0, 5.0), (5.8, 6.4)])
+def test_a_frame_read_before_a_late_matroska_video_ends_with_a_decode_from_the_file_start(
     media: dict[str, Path],
     ffmpeg: str,
     ffprobe: str,
     monkeypatch: pytest.MonkeyPatch,
-    start_s: float,
+    span_s: tuple[float, float],
 ) -> None:
     commands = record_commands(monkeypatch)
-    read = request(start_s, start_s + 1.0, fps=10.0)
+    read = request(*span_s, fps=10.0)
     result = read_file(media["late_video.mkv"], read, ffmpeg, ffprobe=ffprobe)
-    assert result.frames == ()
-    assert len(frame_commands(commands)) == 1
+    late_times_s = [frame.t_s for frame in result.frames if frame.t_s >= LATE_MKV_VIDEO_S - 0.001]
+    assert [frame.t_s for frame in result.frames] == late_times_s
+    assert len(frame_commands(commands)) <= MAX_FRAME_PROCESSES
+    assert "-ss" not in frame_commands(commands)[-1]
 
 
 @pytest.mark.media
-def test_a_frame_read_just_before_a_late_matroska_video_starts_one_frame_process(
-    media: dict[str, Path], ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
+def test_a_frame_read_just_before_a_late_matroska_video_reads_its_first_frame(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str
 ) -> None:
-    commands = record_commands(monkeypatch)
     start_s = LATE_MKV_VIDEO_S - 0.2
     read = request(start_s, start_s + 0.6, fps=10.0)
     result = read_file(media["late_video.mkv"], read, ffmpeg, ffprobe=ffprobe)
     assert result.frames[0].t_s == pytest.approx(LATE_MKV_VIDEO_S, abs=0.001)
-    assert len(frame_commands(commands)) == 1
 
 
 @pytest.fixture
@@ -126,7 +138,7 @@ def truncated_mp4(media: dict[str, Path], ffmpeg: str, tmp_path: Path) -> Path:
 
 @pytest.mark.media
 @pytest.mark.parametrize("duration_s", [1.0, 0.5])
-def test_a_frame_read_past_the_cut_of_a_truncated_mp4_starts_one_frame_process(
+def test_a_frame_read_past_the_cut_of_a_truncated_mp4_starts_two_frame_processes(
     truncated_mp4: Path,
     ffmpeg: str,
     ffprobe: str,
@@ -137,7 +149,7 @@ def test_a_frame_read_past_the_cut_of_a_truncated_mp4_starts_one_frame_process(
     read = request(8.0, 8.0 + duration_s, fps=10.0)
     result = read_file(truncated_mp4, read, ffmpeg, ffprobe=ffprobe)
     assert result.frames == ()
-    assert len(frame_commands(commands)) == 1
+    assert len(frame_commands(commands)) == 2
 
 
 @pytest.mark.media
@@ -190,3 +202,111 @@ def test_a_first_frame_less_than_an_average_interval_into_the_range_gets_no_note
 ) -> None:
     result = read_file(media["jittered.mp4"], request(1.01, 2.01), ffmpeg, ffprobe=ffprobe)
     assert not any(note.startswith("the first frame read") for note in result.notes)
+
+
+def encoded(ffmpeg: str, out: Path, source: str, codec: Sequence[str]) -> Path:
+    """`out` written from the lavfi `source` with the encoder options `codec`."""
+    subprocess.run(
+        [ffmpeg, "-v", "error", "-f", "lavfi", "-i", source, *codec, str(out)], check=True
+    )
+    return out
+
+
+@pytest.fixture(scope="module")
+def paused_avi(ffmpeg: str, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """8 s of 160x90 H.264 with B-frames in AVI, shown in `BURSTS`."""
+    out = tmp_path_factory.mktemp("paused") / "paused.avi"
+    gop = ("-g", "10", "-keyint_min", "10", "-sc_threshold", "0", "-fps_mode", "passthrough")
+    return encoded(
+        ffmpeg, out, "testsrc2=size=160x90:rate=30:duration=8", ("-vf", BURSTS, *H264, *gop)
+    )
+
+
+@pytest.mark.media
+@pytest.mark.parametrize("start_s", [2.0, 3.0, 3.5])
+def test_the_first_avi_frame_after_a_pause_is_read_when_its_keyframe_lies_before_the_pause(
+    paused_avi: Path, ffmpeg: str, ffprobe: str, start_s: float
+) -> None:
+    result = read_file(paused_avi, request(start_s, 4.0, fps=10.0), ffmpeg, ffprobe=ffprobe)
+    assert result.frames[0].t_s == pytest.approx(FIRST_FRAME_AFTER_PAUSE_S, abs=SET_TIME_S)
+
+
+@pytest.mark.media
+def test_an_avi_read_that_ends_at_the_first_frame_after_a_pause_returns_it(
+    paused_avi: Path, ffmpeg: str, ffprobe: str
+) -> None:
+    result = read_file(paused_avi, request(1.5, 3.6, fps=10.0), ffmpeg, ffprobe=ffprobe)
+    assert [frame.t_s for frame in result.frames] == pytest.approx(
+        [FIRST_FRAME_AFTER_PAUSE_S], abs=SET_TIME_S
+    )
+
+
+@pytest.fixture(scope="module")
+def intra_refresh_mp4(ffmpeg: str, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """6 s of 320x180 H.264 at 30 fps with intra refresh, a recovery point every second."""
+    out = tmp_path_factory.mktemp("refresh") / "intra_refresh.mp4"
+    codec = (*H264, "-bf", "0", "-x264-params", REFRESH.format(30))
+    return encoded(ffmpeg, out, "testsrc2=size=320x180:rate=30:duration=6", codec)
+
+
+@pytest.mark.media
+@pytest.mark.parametrize(("start_s", "end_s"), [(1.05, 1.45), (3.02, 4.32), (2.4, 2.8)])
+def test_a_read_after_an_intra_refresh_recovery_point_returns_the_frames_before_recovery(
+    intra_refresh_mp4: Path, ffmpeg: str, ffprobe: str, start_s: float, end_s: float
+) -> None:
+    read = request(start_s, end_s, fps=10.0)
+    result = read_file(intra_refresh_mp4, read, ffmpeg, ffprobe=ffprobe)
+    assert result.frames
+    assert result.frames[0].t_s == pytest.approx(start_s, abs=1 / 30 + 0.001)
+
+
+@pytest.fixture(scope="module")
+def slow_refresh_mp4(ffmpeg: str, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """11.7 s of 320x180 H.264 at 10 fps with intra refresh, a recovery point every 5 s.
+
+    The refresh from the recovery point at 10 s does not cross the picture before the file ends.
+    """
+    out = tmp_path_factory.mktemp("slow_refresh") / "slow_refresh.mp4"
+    codec = (*H264, "-bf", "0", "-x264-params", REFRESH.format(50))
+    return encoded(ffmpeg, out, "testsrc2=size=320x180:rate=10:duration=11.7", codec)
+
+
+@pytest.mark.media
+@pytest.mark.parametrize(
+    "span_s",
+    [(6.0, 6.5), (11.1, 11.5)],
+    ids=["recovery after the range", "recovery after the file's end"],
+)
+def test_a_range_that_two_late_decodes_return_no_frame_of_is_read_from_the_file_start(
+    slow_refresh_mp4: Path,
+    ffmpeg: str,
+    ffprobe: str,
+    monkeypatch: pytest.MonkeyPatch,
+    span_s: tuple[float, float],
+) -> None:
+    commands = record_commands(monkeypatch)
+    result = read_file(slow_refresh_mp4, request(*span_s, fps=10.0), ffmpeg, ffprobe=ffprobe)
+    times_s = [frame.t_s for frame in result.frames]
+    start_s, end_s = span_s
+    expected_s = [start_s + i / 10 for i in range(round((end_s - start_s) * 10))]
+    assert times_s == pytest.approx(expected_s, abs=0.001)
+    assert len(frame_commands(commands)) == MAX_FRAME_PROCESSES
+
+
+@pytest.fixture(scope="module")
+def b_frame_asf(ffmpeg: str, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """4 s of 320x180 H.264 at 30 fps with B-frames in ASF."""
+    out = tmp_path_factory.mktemp("asf") / "b_frames.asf"
+    codec = (*H264, "-bf", "3", "-g", "30")
+    return encoded(ffmpeg, out, "testsrc2=size=320x180:rate=30:duration=4", codec)
+
+
+@pytest.mark.media
+@pytest.mark.parametrize("start_s", [0.02, 0.055, 0.1])
+def test_a_read_that_starts_just_after_the_start_of_an_asf_file_with_b_frames_returns_frames(
+    b_frame_asf: Path, ffmpeg: str, ffprobe: str, start_s: float
+) -> None:
+    read = request(start_s, start_s + 0.4, fps=10.0)
+    result = read_file(b_frame_asf, read, ffmpeg, ffprobe=ffprobe)
+    assert result.frames
+    assert result.frames[0].t_s == pytest.approx(start_s, abs=0.05)

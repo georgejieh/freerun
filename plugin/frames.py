@@ -10,7 +10,7 @@ from .probe import VideoInfo
 from .process import ChildProcess, ProcessFailedError
 from .read_request import ReadRequest
 from .results import Frame
-from .seek_failure import check_seek
+from .seek_failure import INPUT_LOG_PREFIX, check_seek
 
 FRAME_CEILING_BYTES = 2 * 1024 * 1024
 # `select` compares times that carry rounding error, so a frame 1 ms early still counts.
@@ -33,6 +33,12 @@ SHOWINFO_TIME_BASE = re.compile(SHOWINFO_PREFIX + r"config in time_base: (\d+)/(
 SHOWINFO_PATTERN = re.compile(
     SHOWINFO_PREFIX + r"n:\s*\d+ pts:\s*(-?\d+) pts_time:(\S+)", re.MULTILINE
 )
+# What ffmpeg writes at the verbose level in its final statistics, for each input stream it used;
+# 6.1 and later write it under the input's log name.
+PACKETS_READ_PATTERN = re.compile(
+    rf"(?:^|\r)(?:{INPUT_LOG_PREFIX})? *Input stream #\d+:\d+ \(video\): (\d+) packets read",
+    re.MULTILINE,
+)
 TIMEOUT_ADVICE = "read a shorter range"
 INTRA_TIMEOUT_ADVICE = "read a shorter range or lower fps"
 
@@ -51,6 +57,26 @@ class FramePlan:
     has_filter_time_base: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class FrameDecode:
+    """What one frame process returned.
+
+    `frames` are the frames it wrote, each with its time in seconds, from the first frame the
+    decoder output. Every frame time is a whole multiple of `time_base_s`, the time base ffmpeg
+    reported for them, which is 0 when it reported none. `has_packets` is False when ffmpeg
+    reported that it read no packet of the video stream.
+    """
+
+    frames: tuple[Frame, ...]
+    time_base_s: float = 0.0
+    has_packets: bool = True
+
+    @property
+    def first_s(self) -> float | None:
+        """Time of the first frame the decoder output, or None when the process wrote none."""
+        return self.frames[0].t_s if self.frames else None
+
+
 # Over 50 lines: one ffmpeg command, whose options the docstring explains together.
 def start_frames(
     path: Path, request: ReadRequest, ffmpeg: str, info: VideoInfo, plan: FramePlan
@@ -66,9 +92,10 @@ def start_frames(
     `SELECT_TOLERANCE_S` before it. The end of `trim` lies one frame interval past the range's
     end: in a container whose time base is one frame, such as AVI, it is rounded to a frame time,
     which can drop a frame that starts less than a frame before it. `select` ends the range. The
-    process also writes the first frame that reaches `select`, wherever that frame lies. When the
-    plan allows, the encoder keeps the filters' time base: its default, one frame of the stream's
-    rate, can fail a read of frames that lie closer together than that.
+    process also writes the first frame that reaches `select`, wherever that frame lies. At the
+    verbose log level, ffmpeg's final statistics say how many packets of the stream it read. When
+    the plan allows, the encoder keeps the filters' time base: its default, one frame of the
+    stream's rate, can fail a read of frames that lie closer together than that.
     """
     start_s, end_s = request.start_s, request.end_s
     frame_interval_s = 1 / info.fps if info.fps > 0 else 0.0
@@ -82,6 +109,8 @@ def start_frames(
     command = [
         ffmpeg,
         "-hide_banner",
+        "-v",
+        "verbose",
         "-nostats",
         "-nostdin",
         "-copyts",
@@ -196,8 +225,8 @@ def _range_bounds_s(request: ReadRequest) -> tuple[float, float]:
     return request.start_s - SELECT_TOLERANCE_S, request.end_s - SELECT_TOLERANCE_S
 
 
-def collect_frames(job: ChildProcess, path: Path, *, deadline_s: float) -> tuple[Frame, ...]:
-    """The frames the process reading `path` wrote, each with its time from the `showinfo` lines.
+def collect_frames(job: ChildProcess, path: Path, *, deadline_s: float) -> FrameDecode:
+    """What the process reading `path` wrote, each frame with its time from the `showinfo` lines.
 
     The process must finish by `deadline_s`, a `time.monotonic` time. A range that holds no
     frame gives none; ffmpeg 7.0 and later report that as a failure. Raises SeekFailedError when
@@ -208,17 +237,20 @@ def collect_frames(job: ChildProcess, path: Path, *, deadline_s: float) -> tuple
     except ProcessFailedError as error:
         check_seek(error.stderr, path)
         if NO_FRAME_ERROR in error.stderr and not SHOWINFO_PATTERN.search(error.stderr):
-            return ()
+            return FrameDecode((), has_packets=_has_packets(error.stderr))
         raise
     check_seek(stderr, path)
     times_s = frame_times(stderr)
     images = split_jpegs(data)
     if len(images) != len(times_s):
         raise ValueError(f"ffmpeg wrote {len(images)} frames and {len(times_s)} timestamps")
-    return tuple(
+    frames = tuple(
         Frame(t_s=t_s, jpeg_b64=base64.b64encode(image).decode("ascii"))
         for t_s, image in zip(times_s, images, strict=True)
     )
+    time_base = _time_base(stderr)
+    time_base_s = 0.0 if time_base is None else time_base[0] / time_base[1]
+    return FrameDecode(frames, time_base_s, has_packets=_has_packets(stderr))
 
 
 def frame_times(stderr: str) -> list[float]:
@@ -228,11 +260,25 @@ def frame_times(stderr: str) -> list[float]:
     `pts_time` is used when the time base line is missing.
     """
     matches = SHOWINFO_PATTERN.findall(stderr)
-    time_base = SHOWINFO_TIME_BASE.search(stderr)
-    if time_base is None or "0" in {time_base[1], time_base[2]}:
+    time_base = _time_base(stderr)
+    if time_base is None:
         return [float(pts_time) for _, pts_time in matches]
-    numerator, denominator = int(time_base[1]), int(time_base[2])
+    numerator, denominator = time_base
     return [int(pts) * numerator / denominator for pts, _ in matches]
+
+
+def _time_base(stderr: str) -> tuple[int, int] | None:
+    """The numerator and denominator of the `showinfo` time base in `stderr`; None when absent."""
+    match = SHOWINFO_TIME_BASE.search(stderr)
+    if match is None or "0" in {match[1], match[2]}:
+        return None
+    return int(match[1]), int(match[2])
+
+
+def _has_packets(stderr: str) -> bool:
+    """Whether ffmpeg's `stderr` reports a packet read from a video stream, or reports no count."""
+    counts = PACKETS_READ_PATTERN.findall(stderr)
+    return not counts or any(int(count) > 0 for count in counts)
 
 
 def split_jpegs(data: bytes) -> list[bytes]:

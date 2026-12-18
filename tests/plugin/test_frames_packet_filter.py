@@ -138,7 +138,7 @@ def test_the_packet_filter_keeps_a_frame_at_the_tolerance_after_packets_of_its_s
     plan = FramePlan(seek_s=info.start_s, can_drop_packets=True, timeout_advice="read less")
     job = start_frames(path, read, ffmpeg, info, plan)
     decoded = collect_frames(job, path, deadline_s=time.monotonic() + READ_TIMEOUT_S)
-    assert frames_in_range(decoded, read)[0].t_s == pytest.approx(0.5)
+    assert frames_in_range(decoded.frames, read)[0].t_s == pytest.approx(0.5)
 
 
 @pytest.mark.media
