@@ -34,7 +34,8 @@ class VideoInfo:
 
     `width` and `height` are display dimensions: a stream stored with 90 or 270 degree rotation
     reports them swapped. `start_s` is the first timestamp in the file, which is not always 0.
-    `fps` is the larger of the stream's nominal and average rates.
+    `fps` is the larger of the stream's nominal and average rates, and `average_fps` the average
+    rate, 0 when unknown.
     `video_stream` and `audio_stream` are the stream indexes a read decodes; `audio_stream` is
     None when the file has no audio. `video_start_s` and `audio_start_s` are where those streams
     start; each is `start_s` when ffprobe states none. `time_base_s` is the video stream's time
@@ -55,6 +56,7 @@ class VideoInfo:
     video_start_s: float = 0.0
     audio_start_s: float = 0.0
     time_base_s: float = 0.0
+    average_fps: float = 0.0
 
     @property
     def end_s(self) -> float | None:
@@ -128,6 +130,7 @@ def video_info(report: dict[str, object], path: Path) -> VideoInfo:
         video_start_s=float(video.get("start_time") or start_s),
         audio_start_s=start_s if audio is None else float(audio.get("start_time") or start_s),
         time_base_s=float(_fraction(video, "time_base") or 0),
+        average_fps=float(_fraction(video, "avg_frame_rate") or 0),
     )
 
 

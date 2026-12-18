@@ -7,6 +7,7 @@ import struct
 from pathlib import Path
 
 import pytest
+from freerun.plugin import video_file
 from freerun.plugin.frames import (
     NO_FRAME_ERROR,
     FramePlan,
@@ -286,3 +287,23 @@ def test_the_first_frame_decoded_is_kept_only_in_the_range(
     decoded = tuple(Frame(t_s=t_s, jpeg_b64="") for t_s in decoded_s)
     kept = frames_in_range(decoded, request(1.0, 2.0))
     assert [frame.t_s for frame in kept] == expected_s
+
+
+@pytest.mark.media
+@pytest.mark.parametrize(
+    "case", [((6, 0), False), ((6, 1), True), (None, False)], ids=["6.0", "6.1", "unknown"]
+)
+def test_the_encoder_keeps_the_filters_time_base_from_ffmpeg_6_1(
+    media: dict[str, Path],
+    ffmpeg: str,
+    ffprobe: str,
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[tuple[int, int] | None, bool],
+) -> None:
+    version, has_option = case
+    monkeypatch.setattr(video_file, "ffmpeg_version", lambda *_, **__: version)
+    commands = record_commands(monkeypatch)
+    result = read_file(media["count.mp4"], request(1.0, 2.0), ffmpeg, ffprobe=ffprobe)
+    command = " ".join(frame_commands(commands)[0])
+    assert len(result.frames) == 2
+    assert ("-enc_time_base filter" in command) == has_option

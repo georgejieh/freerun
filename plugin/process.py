@@ -181,6 +181,7 @@ class ReadProcesses:
         self._lock = threading.Lock()
         self._processes: list[ChildProcess] = []
         self._is_closed = False
+        self._has_timed_out = False
 
     def add(self, process: ChildProcess) -> ChildProcess:
         """`process`, kept to be closed with the others; ValueError once they are closed."""
@@ -199,10 +200,17 @@ class ReadProcesses:
         with self._lock:
             return self._is_closed
 
-    def close(self) -> None:
-        """Stop every process added."""
+    @property
+    def has_timed_out(self) -> bool:
+        """Whether `close` was called because a process ran out of time."""
+        with self._lock:
+            return self._has_timed_out
+
+    def close(self, *, has_timed_out: bool = False) -> None:
+        """Stop every process added; `has_timed_out` records that one ran out of time."""
         with self._lock:
             self._is_closed = True
+            self._has_timed_out = self._has_timed_out or has_timed_out
             processes = list(self._processes)
         for process in processes:
             process.close()

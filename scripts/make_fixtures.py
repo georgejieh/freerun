@@ -7,8 +7,8 @@ that already exists is kept.
 
 Built-in encoders only (MPEG-4 part 2, MPEG-2, MJPEG, PNG, AAC, AC-3, PCM), apart from the H.264
 fixtures (`gop2.ts`, `gop5.ts`, `gop70.ts`, `gop70.mpg`, `h264_aac.flv`, `no_duration.h264`,
-`fragmented.mp4`, `open_gop.mp4` and `onset_g60.mkv`), which need libx264, as in the ffmpeg
-builds of Hermes, Debian, Homebrew and Chocolatey.
+`fragmented.mp4`, `open_gop.mp4`, `paused.mp4`, `jittered.mp4` and `onset_g60.mkv`), which need
+libx264, as in the ffmpeg builds of Hermes, Debian, Homebrew and Chocolatey.
 """
 
 # One builder per fixture, each a few lines of ffmpeg arguments, so the file runs past 400 lines.
@@ -61,6 +61,17 @@ TRUNCATED_FRACTION = 0.4
 H264_GOP2 = (
     *("-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"),
     *("-g", "60", "-keyint_min", "60", "-sc_threshold", "0"),
+)
+# Frames at 30 fps for 1 s, then one frame every 0.5 s for 3 s, in each 4 s, as a screen recording
+# with pauses gives.
+PAUSED_CADENCE = "select='lt(mod(t\\,4)\\,1)+between(mod(t\\,4)\\,1\\,4)*not(mod(n\\,15))'"
+# Frame times at 30 fps that jitter by up to a fifth of a frame, in units of 1/90000 s.
+JITTERED_TIMES = "settb=1/90000,setpts='floor((N+0.2*sin(N*1.7))*3000)'"
+# H.264 with B-frames at the frame times it is given, in fragmented MP4.
+FRAGMENTED_H264 = (
+    *("-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"),
+    *("-bf", "3", "-sc_threshold", "0", "-fps_mode", "passthrough"),
+    *("-movflags", "frag_keyframe+empty_moov"),
 )
 # A tone whose pitch rises with time and whose level is 30% for the first 0.1 s of each second.
 RISING_TONE = "0.5*sin(2*PI*(300+40*t)*t)*(1-0.7*lt(mod(t,1),0.1))"
@@ -476,6 +487,37 @@ def make_open_gop(ffmpeg: str, out: Path) -> None:
     )
 
 
+def make_paused(ffmpeg: str, out: Path) -> None:
+    """8 s, 160x90 H.264 with B-frames at `PAUSED_CADENCE`, a keyframe every 12 frames.
+
+    ffprobe reports 30 fps, and keyframes after a pause are decoded long before they are shown.
+    """
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc2=size=160x90:rate=30:duration=8"),
+        *("-vf", PAUSED_CADENCE),
+        *FRAGMENTED_H264,
+        *("-g", "12", "-keyint_min", "12"),
+        str(out),
+    )
+
+
+def make_jittered(ffmpeg: str, out: Path) -> None:
+    """4 s, 160x90 H.264 with B-frames at `JITTERED_TIMES`, a keyframe every 30 frames.
+
+    The fragmented MP4 counts time in units of 1/90000 s, and ffprobe reports that as the rate.
+    """
+    run_ffmpeg(
+        ffmpeg,
+        *lavfi("testsrc2=size=160x90:rate=30:duration=4"),
+        *("-vf", JITTERED_TIMES),
+        *FRAGMENTED_H264,
+        *("-g", "30", "-keyint_min", "30", "-enc_time_base", "1:90000"),
+        *("-video_track_timescale", "90000"),
+        str(out),
+    )
+
+
 def make_onset_g60(ffmpeg: str, out: Path) -> None:
     """12 s of `RISING_TONE` and H.264 without B-frames in Matroska, a keyframe every 2 s.
 
@@ -588,6 +630,8 @@ FIXTURES: dict[str, Callable[[str, Path], None]] = {
     "bframes.ts": make_bframes_ts,
     "fragmented.mp4": make_fragmented,
     "open_gop.mp4": make_open_gop,
+    "paused.mp4": make_paused,
+    "jittered.mp4": make_jittered,
     "onset_g60.mkv": make_onset_g60,
     "multi_stream.mp4": make_multi_stream,
 }
