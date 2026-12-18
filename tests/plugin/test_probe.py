@@ -2,6 +2,8 @@
 
 import os
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -9,6 +11,7 @@ from freerun.plugin import probe as probe_module
 from freerun.plugin.probe import (
     VideoInfo,
     duration,
+    ffmpeg_version,
     find_tool,
     frame_rate,
     is_main_video,
@@ -16,6 +19,11 @@ from freerun.plugin.probe import (
     probe,
     stream_rotation,
 )
+from freerun.plugin.process import ProcessTimeoutError
+
+# How long a version lookup that waits for another may take, and how long the test waits for it.
+LOOKUP_DEADLINE_S = 0.05
+LOOKUP_WAIT_S = 5.0
 
 
 @pytest.mark.media
@@ -201,3 +209,32 @@ def test_probe_output_is_bounded(
 )
 def test_parse_version_reads_major_and_minor(text: str, expected: tuple[int, int] | None) -> None:
     assert parse_version(text) == expected
+
+
+@pytest.mark.media
+def test_the_video_time_base_is_recorded(media: dict[str, Path], ffprobe: str) -> None:
+    assert probe(media["loop60.avi"], ffprobe).time_base_s == pytest.approx(1 / 60)
+
+
+def test_a_version_lookup_that_waits_for_another_ends_at_its_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = threading.Lock()
+    monkeypatch.setattr(probe_module, "_version_lock", lock)
+    monkeypatch.setattr(probe_module, "_versions", {"ffmpeg": (9, 0)})
+    errors: list[ProcessTimeoutError] = []
+
+    def look_up() -> None:
+        try:
+            ffmpeg_version("ffmpeg", deadline_s=time.monotonic() + LOOKUP_DEADLINE_S)
+        except ProcessTimeoutError as error:
+            errors.append(error)
+
+    lookup = threading.Thread(target=look_up)
+    with lock:
+        lookup.start()
+        lookup.join(LOOKUP_WAIT_S)
+        is_waiting = lookup.is_alive()
+    lookup.join()
+    assert not is_waiting
+    assert errors

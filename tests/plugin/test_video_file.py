@@ -1,7 +1,7 @@
 """Tests for reading video files: ranges, notes, the ffmpeg version, processes and the deadline.
 
-The seeks of a read are tested in `test_video_file_seeks.py` and its audio in
-`test_video_file_audio.py`.
+The seeks of a read are tested in `test_video_file_seeks.py`, the seeks that follow a late
+decode in `test_video_file_reseeks.py`, and its audio in `test_video_file_audio.py`.
 """
 
 import time

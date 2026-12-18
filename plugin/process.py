@@ -171,6 +171,43 @@ class ChildProcess:
         )
 
 
+class ReadProcesses:
+    """The child processes of one read; a process added after `close` is stopped at once.
+
+    The frame read and the audio read add processes from two threads.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._processes: list[ChildProcess] = []
+        self._is_closed = False
+
+    def add(self, process: ChildProcess) -> ChildProcess:
+        """`process`, kept to be closed with the others; ValueError once they are closed."""
+        with self._lock:
+            is_closed = self._is_closed
+            if not is_closed:
+                self._processes.append(process)
+        if is_closed:
+            process.close()
+            raise ValueError("the read has ended")
+        return process
+
+    @property
+    def is_closed(self) -> bool:
+        """Whether `close` has been called."""
+        with self._lock:
+            return self._is_closed
+
+    def close(self) -> None:
+        """Stop every process added."""
+        with self._lock:
+            self._is_closed = True
+            processes = list(self._processes)
+        for process in processes:
+            process.close()
+
+
 def run(
     command: list[str], *, limit_bytes: int, deadline_s: float, label: str
 ) -> tuple[bytes, str]:

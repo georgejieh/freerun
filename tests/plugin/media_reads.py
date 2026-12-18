@@ -12,7 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from freerun.plugin import video_file
+from freerun.plugin import process, video_file
 from freerun.plugin.probe import ffmpeg_version, probe
 from freerun.plugin.process import ProcessFailedError
 from freerun.plugin.read_request import ReadRequest
@@ -103,6 +103,14 @@ def record_processes(monkeypatch: pytest.MonkeyPatch) -> list[subprocess.Popen[b
 def is_frame_command(command: list[str]) -> bool:
     """Whether `command` is an ffmpeg frame read, which has a video filter."""
     return "-vf" in command
+
+
+def decode_stats(command: list[str]) -> str:
+    """The stderr of an ffmpeg `command` run again on one thread with its decode statistics."""
+    counted = [command[0], "-v", "verbose", "-threads", "1", *command[1:]]
+    return subprocess.run(
+        counted, capture_output=True, check=True, env=process.environment()
+    ).stderr.decode("utf-8", errors="replace")
 
 
 def seek_of(command: list[str]) -> float:

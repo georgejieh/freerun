@@ -47,6 +47,7 @@ class FramePlan:
     timeout_advice: str
 
 
+# Over 50 lines: one ffmpeg command, whose options the docstring explains together.
 def start_frames(
     path: Path, request: ReadRequest, ffmpeg: str, info: VideoInfo, plan: FramePlan
 ) -> ChildProcess:
@@ -127,10 +128,11 @@ def frame_filter(request: ReadRequest, *, stop_s: float) -> str:
     """
     lower_s, upper_s = _range_bounds_s(request)
     is_in_range = f"gte(t,{lower_s:.6f})*lt(t,{upper_s:.6f})"
+    is_first_in_range = f"isnan(prev_selected_t)+lt(prev_selected_t,{lower_s:.6f})"
     is_new_step = f"gt({_step(request, 't')},{_step(request, 'prev_selected_t')})"
     chain = [
         f"trim=end={stop_s:.6f}",
-        f"select='max(eq(n,0),{is_in_range}*(isnan(prev_selected_t)+{is_new_step}))'",
+        f"select='max(eq(n,0),{is_in_range}*({is_first_in_range}+{is_new_step}))'",
     ]
     if request.crop:
         x, y, w, h = request.crop
@@ -146,16 +148,22 @@ def frame_filter(request: ReadRequest, *, stop_s: float) -> str:
 def packet_filter_for(request: ReadRequest, *, stop_s: float) -> str:
     """An input bitstream filter that drops, before decoding, the packets `select` would not pick.
 
-    `select` picks a frame when its step is later than the previous picked frame's. In decode
-    order that is the first packet of each step, so a packet is kept when its step is later
-    than the previous packet's, wherever that packet lies; gaps between packets do not matter.
-    Variable 0 holds the previous packet's step. The first packet, a packet without a time, and
-    every packet from `stop_s` on are kept: `trim` ends the decode only when a frame past its end
+    `select` picks a frame when its step is later than the previous picked frame's, or when it
+    is the first frame in the range. In decode order that is the first packet of each step, so a
+    packet is kept when its step is later than the previous packet's, wherever that packet lies;
+    gaps between packets do not matter. Variables 0 and 3 hold the previous packet's step and
+    time. The first packet, the first packet in the range, a packet without a time, and every
+    packet from `stop_s` on are kept: `trim` ends the decode only when a frame past its end
     reaches it, so at a low fps the read would otherwise go on to the next step's packet.
     """
+    lower_s, _ = _range_bounds_s(request)
     step = _step(request, "pts*tb")
-    is_dropped = f"gt(n,0)*lte(ld(1),ld(0))*not(eq(pts,nopts))*lt(pts*tb,{stop_s:.6f})"
-    expression = f"st(1,{step});st(2,{is_dropped});st(0,ld(1));ld(2)"
+    is_first_in_range = f"gte(pts*tb,{lower_s:.6f})*lt(ld(3),{lower_s:.6f})"
+    is_dropped = (
+        f"gt(n,0)*lte(ld(1),ld(0))*not({is_first_in_range})*not(eq(pts,nopts))"
+        f"*lt(pts*tb,{stop_s:.6f})"
+    )
+    expression = f"st(1,{step});st(2,{is_dropped});st(0,ld(1));st(3,pts*tb);ld(2)"
     return "noise=drop=" + expression.replace(",", "\\,")
 
 

@@ -4,6 +4,7 @@ import base64
 import json
 import math
 import struct
+import threading
 import time
 from pathlib import Path
 
@@ -22,6 +23,7 @@ INFO = VideoInfo(duration_s=10.0, width=320, height=180, fps=30.0, start_s=0.0, 
 # How long each stand-in process of a slow read runs, in seconds.
 PROBE_RUN_S = 1.0
 VERSION_RUN_S = 9.0
+SLOW_VERSION_RUN_S = 35.0
 DECODE_RUN_S = 29.0
 
 
@@ -239,3 +241,44 @@ def test_a_read_with_a_cold_version_cache_ends_at_its_deadline(
     result = tools.read(args)
     assert "took longer than 30 s to read" in error_of(result)
     assert clock.now_s == video_file.READ_TIMEOUT_S
+
+
+def test_a_version_check_that_outlasts_the_read_ends_at_the_deadline(
+    tools: FileTools, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"")
+    clock = FakeClock()
+    monkeypatch.setattr(time, "monotonic", clock.monotonic)
+
+    def probe(*_: object, **__: object) -> VideoInfo:
+        clock.now_s += PROBE_RUN_S
+        return INFO
+
+    def slow_version_lookup(*_: object, **options: object) -> tuple[bytes, str]:
+        clock.run(SLOW_VERSION_RUN_S, options["deadline_s"])
+        return b"ffmpeg version 9.0.1", ""
+
+    monkeypatch.setattr(handlers, "probe", probe)
+    monkeypatch.setattr(probe_module, "_versions", {})
+    monkeypatch.setattr(probe_module, "run", slow_version_lookup)
+    args = {"source": str(clip), "start_s": 0, "end_s": 1, "fps": 1, "modalities": ["frames"]}
+    assert error_of(tools.read(args))
+    assert clock.now_s == video_file.READ_TIMEOUT_S
+
+
+@pytest.mark.media
+def test_a_read_whose_audio_thread_cannot_start_returns_an_error(
+    tools: FileTools, media: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_start = threading.Thread.start
+
+    def start(thread: threading.Thread) -> None:
+        if thread.name.startswith("ThreadPoolExecutor"):
+            raise RuntimeError("can't start new thread")
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    args = {"source": str(media["count.mp4"]), "start_s": 4, "end_s": 5}
+    result = tools.read(args, session_id=CODEX_SESSION)
+    assert "no thread could read its audio: can't start new thread" in error_of(result)

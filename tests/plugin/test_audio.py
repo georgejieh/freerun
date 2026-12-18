@@ -4,6 +4,7 @@ import array
 import base64
 import io
 import re
+import subprocess
 import wave
 from dataclasses import replace
 from pathlib import Path
@@ -34,6 +35,8 @@ SEEK_FAILED_LINE = "[in#0/mpeg @ 0000012b2e5e7d80] could not seek to position 5.
 DEADLINE_S = 0.0
 LATE_VIDEO_INFO = replace(INFO, duration_s=20.0, video_start_s=5.0)
 SAMPLES_2_MS = RATE_HZ // 500
+# Where the copy of `av_offset.mp4` that starts late starts, in seconds.
+LATE_FILE_START_S = 100.0
 
 
 def wav_samples(wav_b64: str) -> array.array:
@@ -324,3 +327,21 @@ def test_the_onset_after_an_audio_seek_is_the_file_s_own(
     read = request(6.0, 7.0, has_frames=False, has_audio=True)
     result = read_file(media["onset_g60.mkv"], read, ffmpeg, ffprobe=ffprobe)
     assert onset_times(result.notes) == pytest.approx([6.1], abs=0.04)
+
+
+def test_an_audio_seek_under_50_ms_into_the_file_is_left_out() -> None:
+    assert audio_seek_s(INFO, SEEK_MARGIN_S + 0.04) is None
+    assert audio_seek_s(INFO, SEEK_MARGIN_S + 0.06) == pytest.approx(0.06)
+
+
+@pytest.mark.media
+def test_an_audio_seek_in_a_file_that_starts_late_counts_from_its_start(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, tmp_path: Path
+) -> None:
+    path = tmp_path / "late_start.mkv"
+    copy = [ffmpeg, "-v", "error", "-i", str(media["av_offset.mp4"]), "-c", "copy"]
+    subprocess.run([*copy, "-output_ts_offset", f"{LATE_FILE_START_S}", str(path)], check=True)
+    start_s = LATE_FILE_START_S + 5.0
+    read = request(start_s, start_s + 1.0, has_frames=False, has_audio=True)
+    result = read_file(path, read, ffmpeg, ffprobe=ffprobe)
+    assert onset_times(result.notes) == pytest.approx([start_s + 0.3], abs=0.04)

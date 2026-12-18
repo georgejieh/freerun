@@ -355,3 +355,22 @@ def test_a_refused_group_kill_on_macos_counts_as_done_once_the_process_exited(
         job.close()
     is_logged = any("operation not permitted" in r.getMessage() for r in caplog.records)
     assert is_logged != has_exited
+
+
+class StubProcess:
+    """A child process that records whether it was closed."""
+
+    def __init__(self) -> None:
+        self.is_closed = False
+
+    def close(self) -> None:
+        self.is_closed = True
+
+
+def test_a_process_added_after_the_read_ends_is_stopped() -> None:
+    processes = process.ReadProcesses()
+    processes.close()
+    late = StubProcess()
+    with pytest.raises(ValueError, match="the read has ended"):
+        processes.add(late)
+    assert late.is_closed
