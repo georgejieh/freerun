@@ -10,6 +10,7 @@ import pytest
 from freerun.plugin import video_file
 from freerun.plugin.frames import (
     NO_FRAME_ERROR,
+    FrameDecode,
     FramePlan,
     collect_frames,
     frame_times,
@@ -117,7 +118,36 @@ def test_frame_times_read_a_line_that_follows_a_progress_line() -> None:
 
 def test_a_range_without_a_frame_gives_no_frames() -> None:
     job = FailedJob(f"{NO_FRAME_ERROR}\n")
-    assert collect_frames(job, PATH, deadline_s=DEADLINE_S) == ()
+    assert collect_frames(job, PATH, deadline_s=DEADLINE_S) == FrameDecode(())
+
+
+NONE_READ = "[in#0/avi @ 0x1]   Input stream #0:0 (video): 0 packets read (0 bytes); \n"
+THREE_READ = "[in#0/avi @ 0x1]   Input stream #0:1 (video): 3 packets read (9 bytes); \n"
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [NONE_READ, "  Input stream #0:0 (video): 0 packets read (0 bytes); 0 frames decoded; \n"],
+    ids=["ffmpeg 6.1 and later", "ffmpeg 6.0"],
+)
+def test_a_process_that_read_no_packet_says_so(summary: str) -> None:
+    job = FailedJob(f"{NO_FRAME_ERROR}\n{summary}")
+    assert not collect_frames(job, PATH, deadline_s=DEADLINE_S).has_packets
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        THREE_READ,
+        NONE_READ + THREE_READ,
+        "    title           : Input stream #0:0 (video): 0 packets read\n",
+        "",
+    ],
+    ids=["read", "one stream read", "title", "no count"],
+)
+def test_a_process_that_read_a_packet_or_gave_no_count_has_packets(summary: str) -> None:
+    job = FailedJob(f"{NO_FRAME_ERROR}\n{summary}")
+    assert collect_frames(job, PATH, deadline_s=DEADLINE_S).has_packets
 
 
 @pytest.mark.parametrize(

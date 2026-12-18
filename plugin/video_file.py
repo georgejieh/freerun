@@ -8,6 +8,7 @@ from pathlib import Path
 from .audio import audio_seek_s, clip, collect_pcm, start_audio
 from .frame_seeks import (
     FROM_FILE_START_ADVICE,
+    MAX_FRAME_PROCESSES,
     SEEK_FAILED_REASON,
     checked_plan,
     earlier_plan,
@@ -17,6 +18,7 @@ from .frame_seeks import (
 from .frames import (
     SELECT_TOLERANCE_S,
     TIMEOUT_ADVICE,
+    FrameDecode,
     collect_frames,
     frames_in_range,
     start_frames,
@@ -142,31 +144,40 @@ def _read_frames(
 
     A frame process whose seek fails runs again from the start of the file. One that can have
     missed frames at the range's start runs again from an earlier seek, as `earlier_plan` says.
-    A frame read that fails once its deadline has passed, such as one stopped by an audio read
-    that ran out of time, raises the timeout error with the plan's advice.
+    The read starts at most `MAX_FRAME_PROCESSES` frame processes. A frame read that fails once
+    its deadline has passed, such as one stopped by an audio read that ran out of time, raises
+    the timeout error with the plan's advice.
     """
     path, info, ffmpeg = source.path, source.info, source.ffmpeg
     plan = first_plan(source, request.start_s)
+    decodes: list[FrameDecode] = []
     try:
         job = processes.add(start_frames(path, request, ffmpeg, info, plan))
+        started = 1
         checked = checked_plan(source, request.start_s, plan, processes)
         if checked != plan:
             job.close()
             plan = checked
             job = processes.add(start_frames(path, request, ffmpeg, info, plan))
+            started += 1
         while True:
             try:
-                decoded = collect_frames(job, path, deadline_s=source.deadline_s)
+                decode = collect_frames(job, path, deadline_s=source.deadline_s)
             except SeekFailedError:
                 if plan.seek_s <= info.start_s:
                     raise
                 plan = from_file_start(plan, info, SEEK_FAILED_REASON)
             else:
-                earlier = earlier_plan(source, request, plan, decoded, processes)
+                decodes.append(decode)
+                processes_left = MAX_FRAME_PROCESSES - started
+                earlier = earlier_plan(
+                    source, request.start_s, plan, tuple(decodes), processes_left=processes_left
+                )
                 if earlier is None:
-                    return frames_in_range(decoded, request)
+                    return frames_in_range(decode.frames, request)
                 plan = earlier
             job = processes.add(start_frames(path, request, ffmpeg, info, plan))
+            started += 1
     except ValueError as error:
         has_timed_out = isinstance(error, ProcessTimeoutError) or processes.has_timed_out
         if has_timed_out or time.monotonic() >= source.deadline_s:

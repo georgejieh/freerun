@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 from freerun.plugin import packets, video_file
-from freerun.plugin.frames import INTRA_TIMEOUT_ADVICE
+from freerun.plugin.frames import INTRA_TIMEOUT_ADVICE, TIMEOUT_ADVICE
 from freerun.plugin.probe import VideoInfo, probe
 from freerun.plugin.process import ChildProcess, ProcessFailedError, ProcessTimeoutError
 from freerun.plugin.read_request import ReadSource
@@ -266,18 +266,35 @@ def test_a_failed_frame_read_stops_the_audio_read(
 
 
 class AudioFailingAfter:
-    """An audio process that exits with an error once `event` is set."""
+    """An audio process that exits with `error`, or an error of its own, once `event` is set."""
 
-    def __init__(self, event: threading.Event) -> None:
+    def __init__(self, event: threading.Event, error: ValueError | None = None) -> None:
         self.event = event
+        self.error = error or ProcessFailedError("clip.ts could not be read: audio broke", "")
 
     def finish(self, deadline_s: float) -> tuple[bytes, str]:
         if not self.event.wait(max(0.0, deadline_s - time.monotonic())):
             raise ProcessTimeoutError("the audio process waited for its event")
-        raise ProcessFailedError("clip.ts could not be read: audio broke", "audio broke\n")
+        raise self.error
 
     def close(self) -> None:
         """Nothing to stop."""
+
+
+def listing_until_stopped(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
+    """Make every packet listing run until it is stopped; the event is set when one starts."""
+    listing_has_started = threading.Event()
+
+    def start_listing(*_: object) -> ChildProcess:
+        listing = ChildProcess(SLEEPER, limit_bytes=1024, label="clip.ts")
+        listing_has_started.set()
+        return listing
+
+    monkeypatch.setattr(packets, "start_listing", start_listing)
+    monkeypatch.setattr(video_file, "start_frames", lambda *_: UntilStoppedJob())
+    monkeypatch.setattr(video_file, "ffmpeg_version", lambda *_, **__: (9, 0))
+    monkeypatch.setattr(video_file, "READ_TIMEOUT_S", LONG_READ_S)
+    return listing_has_started
 
 
 @pytest.mark.parametrize("container", ["mpegts", "mpeg"])
@@ -291,20 +308,9 @@ def test_a_failed_audio_read_stops_the_keyframe_listing(
         started.append(real_popen(command, **options))
         return started[-1]
 
-    listing_has_started = threading.Event()
-
-    def start_listing(*_: object) -> ChildProcess:
-        listing = ChildProcess(SLEEPER, limit_bytes=1024, label="clip.ts")
-        listing_has_started.set()
-        return listing
-
     monkeypatch.setattr(subprocess, "Popen", recording_popen)
-    monkeypatch.setattr(packets, "start_listing", start_listing)
-    monkeypatch.setattr(video_file, "start_frames", lambda *_: UntilStoppedJob())
-    audio = AudioFailingAfter(listing_has_started)
+    audio = AudioFailingAfter(listing_until_stopped(monkeypatch))
     monkeypatch.setattr(video_file, "start_audio", lambda *_, **__: audio)
-    monkeypatch.setattr(video_file, "ffmpeg_version", lambda *_, **__: (9, 0))
-    monkeypatch.setattr(video_file, "READ_TIMEOUT_S", LONG_READ_S)
     info = replace(INFO, duration_s=60.0, container=container, audio_start_s=0.5, video_start_s=0.5)
     read = request(20.0, 21.0, fps=1.0, has_audio=True)
     started_s = time.monotonic()
@@ -313,6 +319,18 @@ def test_a_failed_audio_read_stops_the_keyframe_listing(
     assert time.monotonic() - started_s < LONG_READ_S / 2
     assert started
     assert all(process.returncode is not None for process in started)
+
+
+def test_a_keyframe_listing_stopped_by_an_audio_timeout_keeps_the_timeout_advice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timeout = ProcessTimeoutError("the audio process ran out of time")
+    audio = AudioFailingAfter(listing_until_stopped(monkeypatch), timeout)
+    monkeypatch.setattr(video_file, "start_audio", lambda *_, **__: audio)
+    info = replace(INFO, duration_s=60.0, container="mpegts", audio_start_s=0.5, video_start_s=0.5)
+    read = request(20.0, 21.0, fps=1.0, has_audio=True)
+    with pytest.raises(ProcessTimeoutError, match=f"to read; {TIMEOUT_ADVICE}$"):
+        read_video_file(Path("clip.ts"), read, "ffmpeg", ffprobe="ffprobe", info=info)
 
 
 class StoppedLateJob:

@@ -4,8 +4,8 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from .probe import VideoInfo
 from .process import ChildProcess, ReadProcesses
+from .read_request import ReadSource
 
 PACKETS_CEILING_BYTES = 16 * 1024 * 1024
 # From the start of the file up to the stream's first packet.
@@ -69,23 +69,14 @@ def listed_packets(job: ChildProcess, path: Path, *, deadline_s: float) -> tuple
     )
 
 
-# The file, ffprobe, the probe result, the time, the deadline and the read's processes are inputs.
-def keyframe_before(  # noqa: PLR0913
-    path: Path,
-    ffprobe: str,
-    info: VideoInfo,
-    time_s: float,
-    *,
-    deadline_s: float,
-    processes: ReadProcesses,
-) -> float | None:
-    """Decode time of the last keyframe of the video stream shown at or before `time_s`.
+def keyframe_before(source: ReadSource, time_s: float, processes: ReadProcesses) -> float | None:
+    """Decode time of the last keyframe of the video stream of `source` shown at or before `time_s`.
 
-    `info` is the file's probe result. The search goes back no further than the start of the
-    file and the last span of `KEYFRAME_SEARCH_S`; None when it finds no keyframe there. Every
-    listing is added to `processes`, the read's, and finishes by `deadline_s`, a
-    `time.monotonic` time.
+    The search goes back no further than the start of the file and the last span of
+    `KEYFRAME_SEARCH_S`; None when it finds no keyframe there. Every listing is added to
+    `processes`, the read's, and finishes by the read's deadline.
     """
+    path, info = source.path, source.info
     earliest_s = info.start_s
     for search_s in KEYFRAME_SEARCH_S:
         from_s = max(earliest_s, time_s - search_s)
@@ -93,8 +84,8 @@ def keyframe_before(  # noqa: PLR0913
         # the earliest time does not seek.
         start = "" if from_s <= earliest_s else f"{from_s:.6f}"
         interval = f"{start}%{time_s + TIME_TOLERANCE_S:.6f}"
-        job = processes.add(start_listing(path, ffprobe, info.video_stream, interval))
-        packets = listed_packets(job, path, deadline_s=deadline_s)
+        job = processes.add(start_listing(path, source.ffprobe, info.video_stream, interval))
+        packets = listed_packets(job, path, deadline_s=source.deadline_s)
         keyframes = [
             packet
             for packet in packets

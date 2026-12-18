@@ -18,7 +18,7 @@ VERSION_CEILING_BYTES = 64 * 1024
 PROBE_ENTRIES = (
     "format=format_name,start_time,duration"
     ":stream=index,codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,"
-    "start_time,duration,time_base"
+    "start_time,duration"
     ":stream_disposition=attached_pic"
     ":stream_side_data=rotation"
 )
@@ -38,8 +38,7 @@ class VideoInfo:
     rate, 0 when unknown.
     `video_stream` and `audio_stream` are the stream indexes a read decodes; `audio_stream` is
     None when the file has no audio. `video_start_s` and `audio_start_s` are where those streams
-    start; each is `start_s` when ffprobe states none. `time_base_s` is the video stream's time
-    base, the step between two of its timestamps, in seconds; 0 when unknown.
+    start; each is `start_s` when ffprobe states none.
     `duration_s` is None when neither the container nor the video stream states one.
     """
 
@@ -55,7 +54,6 @@ class VideoInfo:
     audio_stream: int | None = None
     video_start_s: float = 0.0
     audio_start_s: float = 0.0
-    time_base_s: float = 0.0
     average_fps: float = 0.0
 
     @property
@@ -129,7 +127,6 @@ def video_info(report: dict[str, object], path: Path) -> VideoInfo:
         audio_stream=None if audio is None else int(audio["index"]),
         video_start_s=float(video.get("start_time") or start_s),
         audio_start_s=start_s if audio is None else float(audio.get("start_time") or start_s),
-        time_base_s=float(_fraction(video, "time_base") or 0),
         average_fps=float(_fraction(video, "avg_frame_rate") or 0),
     )
 
