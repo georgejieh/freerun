@@ -10,6 +10,7 @@ from .frame_seeks import (
     FROM_FILE_START_ADVICE,
     MAX_FRAME_PROCESSES,
     SEEK_FAILED_REASON,
+    can_be_late,
     checked_plan,
     earlier_plan,
     first_plan,
@@ -19,9 +20,12 @@ from .frames import (
     SELECT_TOLERANCE_S,
     TIMEOUT_ADVICE,
     FrameDecode,
+    FramePlan,
     collect_frames,
     frames_in_range,
+    has_read_packets,
     start_frames,
+    start_packet_count,
 )
 from .packets import FIRST_PACKET_INTERVAL, first_packet_s, start_listing
 from .probe import VideoInfo, ffmpeg_version
@@ -163,7 +167,7 @@ def _read_frames(
             started += 1
         while True:
             try:
-                decode = collect_frames(job, path, deadline_s=source.deadline_s)
+                decode = _collected(source, request, plan, job, processes, decodes=tuple(decodes))
             except SeekFailedError:
                 if plan.seek_s <= info.start_s:
                     raise
@@ -184,6 +188,36 @@ def _read_frames(
         if has_timed_out or time.monotonic() >= source.deadline_s:
             raise _timeout_error(source.path, plan.timeout_advice) from error
         raise
+
+
+# The read, its request, the plan, its process, the read's processes and the decodes before it.
+def _collected(  # noqa: PLR0913
+    source: ReadSource,
+    request: ReadRequest,
+    plan: FramePlan,
+    job: ChildProcess,
+    processes: ReadProcesses,
+    *,
+    decodes: tuple[FrameDecode, ...],
+) -> FrameDecode:
+    """What the frame process `job` of `plan` returned, after the late `decodes` before it.
+
+    A process whose seek can be late is stopped at its first frame when that frame shows that
+    the decode is late. When a decode that drops packets returns no frame after decodes that read
+    no packet, a second process from the same seek counts its packets, which the frame process
+    does not log.
+    """
+    can_decode_be_late = can_be_late(source.info, plan)
+    range_start_s = request.start_s if can_decode_be_late else None
+    decode = collect_frames(
+        job, source.path, deadline_s=source.deadline_s, range_start_s=range_start_s
+    )
+    is_unknown_count = plan.can_drop_packets and decode.first_s is None and can_decode_be_late
+    if is_unknown_count and not any(earlier.has_packets for earlier in decodes):
+        count = processes.add(start_packet_count(source.path, source.ffmpeg, source.info, plan))
+        has_packets = has_read_packets(count, deadline_s=source.deadline_s)
+        decode = dataclasses.replace(decode, has_packets=has_packets)
+    return decode
 
 
 def _read_audio(

@@ -10,7 +10,7 @@ from .probe import VideoInfo
 from .process import ChildProcess, ProcessFailedError
 from .read_request import ReadRequest
 from .results import Frame
-from .seek_failure import INPUT_LOG_PREFIX, check_seek
+from .seek_failure import INPUT_LOG_PREFIX, SeekFailedError, check_seek
 
 FRAME_CEILING_BYTES = 2 * 1024 * 1024
 # `select` compares times that carry rounding error, so a frame 1 ms early still counts.
@@ -63,18 +63,21 @@ class FrameDecode:
 
     `frames` are the frames it wrote, each with its time in seconds, from the first frame the
     decoder output. Every frame time is a whole multiple of `time_base_s`, the time base ffmpeg
-    reported for them, which is 0 when it reported none. `has_packets` is False when ffmpeg
-    reported that it read no packet of the video stream, and True when it reported no count.
+    reported for them, which is 0 when it reported none. `first_s` is the time of the first frame
+    the decoder output, None when the process wrote none; it defaults to that of the first of
+    `frames`, and a process stopped after its first frame has it without `frames`. `has_packets`
+    is False when ffmpeg reported that it read no packet of the video stream, and True when it
+    reported no count.
     """
 
     frames: tuple[Frame, ...]
     time_base_s: float = 0.0
     has_packets: bool = True
+    first_s: float | None = None
 
-    @property
-    def first_s(self) -> float | None:
-        """Time of the first frame the decoder output, or None when the process wrote none."""
-        return self.frames[0].t_s if self.frames else None
+    def __post_init__(self) -> None:
+        if self.first_s is None and self.frames:
+            object.__setattr__(self, "first_s", self.frames[0].t_s)
 
 
 # Over 50 lines: one ffmpeg command, whose options the docstring explains together.
@@ -105,8 +108,6 @@ def start_frames(
     packet_filter = (
         ["-bsf:v", packet_filter_for(request, stop_s=stop_s)] if plan.can_drop_packets else []
     )
-    offset_s = round(plan.seek_s - info.start_s, 6)
-    seek = ["-noaccurate_seek", "-ss", f"{offset_s:.6f}"] if offset_s > 0 else []
     time_base = ["-enc_time_base", "filter"] if plan.has_filter_time_base else []
     log_level = [] if plan.can_drop_packets else ["-v", "verbose"]
     command = [
@@ -117,7 +118,7 @@ def start_frames(
         "-nostdin",
         "-copyts",
         *packet_filter,
-        *seek,
+        *_seek_options(plan, info),
         "-i",
         str(path),
         "-map",
@@ -141,6 +142,69 @@ def start_frames(
         command,
         limit_bytes=frame_count * FRAME_CEILING_BYTES,
         label=str(path),
+    )
+
+
+def start_packet_count(path: Path, ffmpeg: str, info: VideoInfo, plan: FramePlan) -> ChildProcess:
+    """Start an ffmpeg process that reads one video packet from the seek of `plan`, decoding none.
+
+    It logs at the verbose level, whose final statistics say whether it read a packet of the
+    stream; `has_read_packets` collects the answer.
+    """
+    command = [
+        ffmpeg,
+        "-hide_banner",
+        "-v",
+        "verbose",
+        "-nostats",
+        "-nostdin",
+        "-copyts",
+        *_seek_options(plan, info),
+        "-i",
+        str(path),
+        "-map",
+        f"0:{info.video_stream}",
+        "-c",
+        "copy",
+        "-frames:v",
+        "1",
+        "-f",
+        "null",
+        "-",
+    ]
+    return ChildProcess(command, limit_bytes=0, label=str(path))
+
+
+def has_read_packets(job: ChildProcess, *, deadline_s: float) -> bool:
+    """Whether the `start_packet_count` process read a video packet; True when it gave no count.
+
+    The process must finish by `deadline_s`, a `time.monotonic` time; a failure gives no count.
+    """
+    try:
+        _, stderr = job.finish(deadline_s)
+    except ProcessFailedError as error:
+        return _has_packets(error.stderr)
+    return _has_packets(stderr)
+
+
+def _seek_options(plan: FramePlan, info: VideoInfo) -> list[str]:
+    """The input options of the seek of `plan`; none when it lies at the file's start."""
+    offset_s = round(plan.seek_s - info.start_s, 6)
+    return ["-noaccurate_seek", "-ss", f"{offset_s:.6f}"] if offset_s > 0 else []
+
+
+def can_miss_frames(first_s: float, time_base_s: float, start_s: float) -> bool:
+    """Whether frames shown before a decode's first frame, at `first_s`, can lie in the range.
+
+    They cannot when that frame is shown by the range's start, `start_s`, within
+    `SELECT_TOLERANCE_S`, or when one unit of the decode's time base, `time_base_s`, before it
+    lies more than twice that tolerance before the range's start, so that no frame shown before
+    it lies in the range, even after rounding. Both assume that the decoder outputs frames in the
+    order they are shown.
+    """
+    return (
+        first_s > start_s + SELECT_TOLERANCE_S
+        and first_s - time_base_s >= start_s - 2 * SELECT_TOLERANCE_S
     )
 
 
@@ -227,13 +291,21 @@ def _range_bounds_s(request: ReadRequest) -> tuple[float, float]:
     return request.start_s - SELECT_TOLERANCE_S, request.end_s - SELECT_TOLERANCE_S
 
 
-def collect_frames(job: ChildProcess, path: Path, *, deadline_s: float) -> FrameDecode:
+def collect_frames(
+    job: ChildProcess, path: Path, *, deadline_s: float, range_start_s: float | None = None
+) -> FrameDecode:
     """What the process reading `path` wrote, each frame with its time from the `showinfo` lines.
 
     The process must finish by `deadline_s`, a `time.monotonic` time. A range that holds no
-    frame gives none; ffmpeg 7.0 and later report that as a failure. Raises SeekFailedError when
-    ffmpeg could not seek to the read's start.
+    frame gives none; ffmpeg 7.0 and later report that as a failure. When `range_start_s` is
+    given and the first frame shows that `can_miss_frames` holds for a range starting then, the
+    process is stopped there, and the decode has that frame's time and no frames. Raises
+    SeekFailedError when ffmpeg could not seek to the read's start.
     """
+    if range_start_s is not None:
+        stopped = _stopped_after_first_frame(job, path, range_start_s, deadline_s)
+        if stopped is not None:
+            return stopped
     try:
         data, stderr = job.finish(deadline_s)
     except ProcessFailedError as error:
@@ -253,6 +325,31 @@ def collect_frames(job: ChildProcess, path: Path, *, deadline_s: float) -> Frame
     time_base = _time_base(stderr)
     time_base_s = 0.0 if time_base is None else time_base[0] / time_base[1]
     return FrameDecode(frames, time_base_s, has_packets=_has_packets(stderr))
+
+
+def _stopped_after_first_frame(
+    job: ChildProcess, path: Path, range_start_s: float, deadline_s: float
+) -> FrameDecode | None:
+    """The decode of `job`, stopped at its first frame when `can_miss_frames` holds for it.
+
+    Returns None, with the process left running, when it writes no frame or its first frame is
+    kept. A process whose seek failed is stopped and raises SeekFailedError.
+    """
+    stderr = job.wait_for_stderr(SHOWINFO_PATTERN, deadline_s)
+    if stderr is None:
+        return None
+    try:
+        check_seek(stderr, path)
+    except SeekFailedError:
+        job.close()
+        raise
+    first_s = frame_times(stderr)[0]
+    time_base = _time_base(stderr)
+    time_base_s = 0.0 if time_base is None else time_base[0] / time_base[1]
+    if not can_miss_frames(first_s, time_base_s, range_start_s):
+        return None
+    job.close()
+    return FrameDecode((), time_base_s, first_s=first_s)
 
 
 def frame_times(stderr: str) -> list[float]:

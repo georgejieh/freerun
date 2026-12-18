@@ -8,6 +8,7 @@ import re
 import subprocess
 import time
 import wave
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from freerun.plugin.results import ReadResult
 from freerun.plugin.video_file import read_video_file
 
 RATE_HZ = 16_000
+H264 = ("-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p")
 SEEK_FAILED_LINE = "[in#0/mpeg @ 0000012b2e5e7d80] could not seek to position 5.528\n"
 # One frame at 30 fps: the most a time may be off.
 FRAME_30_S = 0.034
@@ -35,6 +37,14 @@ BASE_REQUEST = ReadRequest(
     has_frames=True,
     has_audio=False,
 )
+
+
+def encoded(ffmpeg: str, out: Path, source: str, codec: Sequence[str]) -> Path:
+    """`out` written from the lavfi `source` with the encoder options `codec`."""
+    subprocess.run(
+        [ffmpeg, "-v", "error", "-f", "lavfi", "-i", source, *codec, str(out)], check=True
+    )
+    return out
 
 
 def read_file(path: Path, request: ReadRequest, ffmpeg: str, *, ffprobe: str) -> ReadResult:
@@ -126,6 +136,9 @@ class FailedJob:
 
     def finish(self, _: float) -> tuple[bytes, str]:
         raise ProcessFailedError("clip.mp4 could not be read", self.stderr)
+
+    def wait_for_stderr(self, *_: object) -> None:
+        """Nothing: stderr is read only when the process finishes."""
 
     def close(self) -> None:
         """Nothing to stop."""
