@@ -1,9 +1,8 @@
 """Reads frames and audio from a video file with ffmpeg."""
 
 import dataclasses
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 from .audio import audio_seek_s, clip, collect_pcm, start_audio
@@ -27,7 +26,7 @@ from .packets import (
     start_listing,
 )
 from .probe import VideoInfo, ffmpeg_version
-from .process import ChildProcess, ProcessFailedError, ProcessTimeoutError
+from .process import ChildProcess, ProcessFailedError, ProcessTimeoutError, ReadProcesses
 from .read_request import ReadRequest
 from .results import Frame, ReadResult
 from .seek_failure import SeekFailedError
@@ -36,9 +35,12 @@ from .seek_failure import SeekFailedError
 MIN_FFMPEG_VERSION = (5, 1)
 # How long one read may take, from the tool call to its result.
 READ_TIMEOUT_S = 30.0
-# A frame read whose decode started after the range's start runs again from a seek at least this
-# far before the range, then from twice as far each time, until it decodes from the file's start.
+# A frame read that can miss frames at the range's start runs again from a seek at least this far
+# before the range, then from twice as far each time, as `_earlier_plan` says.
 RESEEK_MARGIN_S = 1.0
+# The most frame intervals a keyframe is taken to be shown after its decode time: the most frames
+# H.264 can reorder. A frame rate that varies can stretch the interval, so this is a rule of thumb.
+MAX_REORDER_FRAMES = 16
 FROM_FILE_START_ADVICE = (
     "the read decodes from the start of the file, because {reason}; read a range nearer the start"
 )
@@ -62,37 +64,6 @@ class _Source:
     ffprobe: str
     version: tuple[int, int] | None
     deadline_s: float
-
-
-class _Processes:
-    """The child processes of one read; a process added after `close` is stopped at once.
-
-    The frame read and the audio read add processes from two threads.
-    """
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._processes: list[ChildProcess] = []
-        self._is_closed = False
-
-    def add(self, process: ChildProcess) -> ChildProcess:
-        """`process`, kept to be closed with the others; ValueError once they are closed."""
-        with self._lock:
-            is_closed = self._is_closed
-            if not is_closed:
-                self._processes.append(process)
-        if is_closed:
-            process.close()
-            raise ValueError("the read has ended")
-        return process
-
-    def close(self) -> None:
-        """Stop every process added."""
-        with self._lock:
-            self._is_closed = True
-            processes = list(self._processes)
-        for process in processes:
-            process.close()
 
 
 def file_span(path: Path, info: VideoInfo) -> tuple[float, float]:
@@ -151,25 +122,56 @@ def _read_streams(
     """The frames, and the PCM with where the audio stream starts, for the request's range.
 
     The audio is None when no audio is read. It is read on a second thread while this one reads
-    the frames. Every process started is closed before this returns.
+    the frames; when it fails, the frame read stops and the audio's error is raised. Every
+    process started is closed before this returns.
     """
-    processes = _Processes()
+    processes = ReadProcesses()
     with ThreadPoolExecutor(max_workers=1) as pool:
         try:
-            audio = None
-            if request.has_audio and source.info.has_audio:
-                audio = pool.submit(_read_audio, source, request, processes)
-            frames = _read_frames(source, request, processes) if request.has_frames else ()
+            audio = _start_audio_read(pool, source, request, processes)
+            try:
+                frames = _read_frames(source, request, processes) if request.has_frames else ()
+            except Exception:
+                # Only a failed audio read closes the processes before the frame read ends.
+                if audio is not None and processes.is_closed:
+                    raise audio.exception() from None
+                raise
             return frames, None if audio is None else audio.result()
         finally:
             processes.close()
 
 
-def _read_frames(source: _Source, request: ReadRequest, processes: _Processes) -> tuple[Frame, ...]:
+def _start_audio_read(
+    pool: ThreadPoolExecutor, source: _Source, request: ReadRequest, processes: ReadProcesses
+) -> Future[tuple[bytes, float]] | None:
+    """Start `_read_audio` on `pool`, or return None when the read has no audio.
+
+    An audio read that fails closes `processes`, which stops the frame read.
+    """
+    if not (request.has_audio and source.info.has_audio):
+        return None
+    try:
+        audio = pool.submit(_read_audio, source, request, processes)
+    except RuntimeError as error:
+        raise ValueError(
+            f"{source.path} could not be read: no thread could read its audio: {error}"
+        ) from error
+
+    def stop_after_failure(done: Future[tuple[bytes, float]]) -> None:
+        if done.exception() is not None:
+            processes.close()
+
+    audio.add_done_callback(stop_after_failure)
+    return audio
+
+
+def _read_frames(
+    source: _Source, request: ReadRequest, processes: ReadProcesses
+) -> tuple[Frame, ...]:
     """The frames of the request's range; every process started is added to `processes`.
 
-    A frame process whose seek fails runs again from the start of the file. One whose decode
-    started after the range's start runs again from an earlier seek, as `_earlier_plan` says.
+    A frame process whose seek fails runs again from the start of the file. One that can have
+    missed frames at the range's start runs again from an earlier seek, as `_earlier_plan` says.
     """
     path, info, ffmpeg = source.path, source.info, source.ffmpeg
     plan = _first_plan(source, request.start_s)
@@ -188,7 +190,7 @@ def _read_frames(source: _Source, request: ReadRequest, processes: _Processes) -
                     raise
                 plan = _from_file_start(plan, info, SEEK_FAILED_REASON)
             else:
-                earlier = _earlier_plan(info, request.start_s, plan, decoded)
+                earlier = _earlier_plan(info, request, plan, decoded)
                 if earlier is None:
                     return frames_in_range(decoded, request)
                 plan = earlier
@@ -198,7 +200,7 @@ def _read_frames(source: _Source, request: ReadRequest, processes: _Processes) -
 
 
 def _read_audio(
-    source: _Source, request: ReadRequest, processes: _Processes
+    source: _Source, request: ReadRequest, processes: ReadProcesses
 ) -> tuple[bytes, float]:
     """The PCM of the request's range and where the audio stream starts, in seconds.
 
@@ -244,7 +246,7 @@ def _timeout_error(source: _Source, advice: str) -> ProcessTimeoutError:
 
 
 def _first_packet_listing(
-    source: _Source, processes: _Processes, stream: int, probed_s: float
+    source: _Source, processes: ReadProcesses, stream: int, probed_s: float
 ) -> ChildProcess | None:
     """Start listing the first packet of `stream` when its probed start, `probed_s`, needs a check.
 
@@ -302,11 +304,12 @@ def _first_plan(source: _Source, start_s: float) -> FramePlan:
     """The frame read's plan from the probe alone, before any packet is looked at.
 
     The seek lies at the range's start, or in MPEG-TS and MPEG-PS `SEEK_MARGIN_S` before it. A
-    range that starts when a keyframe is shown decodes from that keyframe in MP4, MOV and FLV
-    files. In Matroska and AVI files with B-frames, ffmpeg asks for a seek about 130 ms earlier,
-    and the read decodes from the keyframe before; ASF seeks can land a keyframe or more early.
-    In MP4 files without an edit list, MP4 files with open GOPs and NUT files, a seek shortly
-    before a keyframe is shown can land on that keyframe, and `_earlier_plan` seeks again.
+    range that starts when a keyframe is shown can decode from that keyframe in MP4 and MOV
+    files. In Matroska, AVI and FLV files with B-frames, ffmpeg seeks 3/23 s (about 130 ms)
+    earlier, as for every format whose demuxer does not seek by presentation time, so the read
+    can decode from the keyframe before; ASF seeks can land a keyframe or more early. In MP4
+    files without an edit list, MP4 files with open GOPs and NUT files, a seek shortly before a
+    keyframe is shown can land on that keyframe, and `_earlier_plan` seeks again.
     """
     info = source.info
     seek_s = max(info.start_s, start_s)
@@ -341,21 +344,41 @@ def _checked_plan(source: _Source, start_s: float, plan: FramePlan) -> FramePlan
 
 
 def _earlier_plan(
-    info: VideoInfo, start_s: float, plan: FramePlan, decoded: tuple[Frame, ...]
+    info: VideoInfo, request: ReadRequest, plan: FramePlan, decoded: tuple[Frame, ...]
 ) -> FramePlan | None:
-    """A plan that seeks further before the range, when the decode of `plan` started too late.
+    """A plan that seeks further before the range, when the decode of `plan` can miss frames.
 
     `decoded` are the frames the process wrote, the first frame it decoded among them. A seek
     can land on a keyframe shown after the range's start, such as a keyframe of an MP4 file with
     B-frames and no edit list, which is decoded before the time it is shown. The frames shown
     before that keyframe are then not decoded. The next seek lies `RESEEK_MARGIN_S` before the
-    range, or twice as far before it as `plan`'s. Returns None when the decode started by the
-    range's start, or when no frame of the video lies before the seek.
+    range, or twice as far before it as `plan`'s.
+
+    Returns None when no frame can be missing: the decode started by the range's start; or the
+    first frame decoded lies less than one unit of the time base after it, so the frame before
+    lies before the range; or no frame of the video lies before the seek. Outside MPEG-TS and
+    MPEG-PS a seek is taken to land on a keyframe decoded by its target and shown at most
+    `MAX_REORDER_FRAMES` frame intervals later. None is taken to be missing either when the
+    seek lies that far before the range, or, outside AVI, when the first frame decoded, or the
+    range's end when none was, lies further than that after the seek: the decode then started
+    on a keyframe shown before that frame. With ffmpeg 9.0.1 an AVI seek onto the first frame
+    after a run of empty video chunks was seen to label the frames it decodes late.
     """
+    start_s = request.start_s
     if plan.seek_s <= max(info.start_s, info.video_start_s):
         return None
-    if decoded and decoded[0].t_s <= start_s + SELECT_TOLERANCE_S:
+    if decoded and (
+        decoded[0].t_s <= start_s + SELECT_TOLERANCE_S
+        or decoded[0].t_s - info.time_base_s < start_s - 2 * SELECT_TOLERANCE_S
+    ):
         return None
+    if info.fps > 0 and info.container not in SEEK_MARGIN_CONTAINERS:
+        reorder_s = MAX_REORDER_FRAMES / info.fps
+        if plan.seek_s < start_s - SELECT_TOLERANCE_S - reorder_s:
+            return None
+        first_s = decoded[0].t_s if decoded else request.end_s
+        if info.container != "avi" and first_s > plan.seek_s + reorder_s:
+            return None
     seek_s = start_s - max(RESEEK_MARGIN_S, 2 * (start_s - plan.seek_s))
     if seek_s <= info.start_s:
         return _from_file_start(plan, info, LATE_DECODE_REASON)

@@ -17,7 +17,9 @@ from media_reads import (
     onset_times,
     read_file,
     record_commands,
+    record_processes,
     request,
+    seek_of,
     tone,
 )
 
@@ -171,3 +173,83 @@ def test_a_stream_starts_at_the_later_of_the_probe_and_the_first_packet(
     info = replace(INFO, start_s=1.0, audio_start_s=1.0)
     source = video_file._Source(Path("clip.mp4"), info, "ffmpeg", "ffprobe", None, 0.0)
     assert video_file._stream_start_s(source, FailedJob(""), info.audio_start_s) == expected_s
+
+
+@pytest.mark.media
+def test_an_audio_read_that_seeks_starts_one_audio_process(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands = record_commands(monkeypatch)
+    read = request(5.0, 6.0, has_frames=False, has_audio=True)
+    read_file(media["count.mp4"], read, ffmpeg, ffprobe=ffprobe)
+    audio_commands = [command for command in commands if "-af" in command]
+    assert len(audio_commands) == 1
+    assert seek_of(audio_commands[0]) == pytest.approx(2.0)
+
+
+@pytest.mark.media
+def test_a_superseded_audio_process_is_stopped_before_the_next_starts(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    processes = record_processes(monkeypatch)
+    real_start = video_file.start_audio
+    were_stopped: list[bool] = []
+
+    def recording_start(*args: object, **options: object) -> object:
+        audio_processes = [p for p in processes if "-af" in p.args]
+        were_stopped.append(all(p.returncode is not None for p in audio_processes))
+        return real_start(*args, **options)
+
+    monkeypatch.setattr(video_file, "start_audio", recording_start)
+    read = request(4.0, 5.0, has_frames=False, has_audio=True)
+    read_file(media["late_video.mkv"], read, ffmpeg, ffprobe=ffprobe)
+    assert were_stopped == [True, True]
+
+
+class UntilStoppedJob:
+    """A process that writes nothing until it is closed, then fails; it records a timeout."""
+
+    def __init__(self) -> None:
+        self.is_stopped = threading.Event()
+        self.has_timed_out = False
+
+    def finish(self, deadline_s: float) -> tuple[bytes, str]:
+        if not self.is_stopped.wait(max(0.0, deadline_s - time.monotonic())):
+            self.has_timed_out = True
+            raise ProcessTimeoutError("the process was never stopped")
+        raise ValueError("the process was stopped")
+
+    def close(self) -> None:
+        self.is_stopped.set()
+
+
+@pytest.mark.media
+def test_a_failed_audio_read_stops_the_frame_read(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = media["count.mp4"]
+    info = probe(path, ffprobe)
+    end_reads_after(monkeypatch, ffmpeg, SHORT_READ_S)
+    failed_audio = FailedJob("audio decoder broke\n")
+    monkeypatch.setattr(video_file, "start_audio", lambda *_, **__: failed_audio)
+    monkeypatch.setattr(video_file, "start_frames", lambda *_: UntilStoppedJob())
+    read = request(4.0, 5.0, fps=1.0, has_audio=True)
+    with pytest.raises(ProcessFailedError):
+        read_video_file(path, read, ffmpeg, ffprobe=ffprobe, info=info)
+
+
+@pytest.mark.media
+def test_a_failed_frame_read_stops_the_audio_read(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = media["count.mp4"]
+    info = probe(path, ffprobe)
+    end_reads_after(monkeypatch, ffmpeg, SHORT_READ_S)
+    audio = UntilStoppedJob()
+    monkeypatch.setattr(video_file, "start_audio", lambda *_, **__: audio)
+    failed_frames = FailedJob("frame decoder broke\n")
+    monkeypatch.setattr(video_file, "start_frames", lambda *_: failed_frames)
+    read = request(4.0, 5.0, fps=1.0, has_audio=True)
+    with pytest.raises(ProcessFailedError):
+        read_video_file(path, read, ffmpeg, ffprobe=ffprobe, info=info)
+    assert not audio.has_timed_out
