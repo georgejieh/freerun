@@ -159,7 +159,11 @@ def fit_size(
     frame_size: tuple[int, int],
     notes: list[str],
 ) -> int:
-    """Long edge `value` clamped to the allowed sizes and to the cropped source; notes appended."""
+    """Long edge `value` clamped to the allowed sizes and to the cropped source; notes appended.
+
+    Each side of the cropped source is rounded to whole pixels as ffmpeg's crop rounds it before
+    the chroma rounding.
+    """
     size = int(value)
     if not MIN_SIZE <= size <= MAX_SIZE:
         clamped = min(MAX_SIZE, max(MIN_SIZE, size))
@@ -167,7 +171,7 @@ def fit_size(
         size = clamped
     width, height = frame_size
     crop_w, crop_h = (crop[2], crop[3]) if crop else (1.0, 1.0)
-    source_long_side = math.floor(max(width * crop_w, height * crop_h))
+    source_long_side = max(round(width * crop_w), round(height * crop_h))
     if 0 < source_long_side < size:
         notes.append(f"size lowered from {size} to the source's {source_long_side} px")
         size = source_long_side

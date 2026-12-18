@@ -170,8 +170,64 @@ def test_a_filter_failure_before_the_first_frame_is_an_error_with_its_reason() -
         "Conversion failed!\n"
     )
     message = "clip.vob could not be read at this crop and size: Rescaled dimensions 128x0"
-    with pytest.raises(ProcessFailedError, match=message):
+    with pytest.raises(ProcessFailedError, match=message) as failure:
         collect_frames(FailedJob(stderr), PATH, deadline_s=DEADLINE_S)
+    assert failure.value.stderr == stderr
+
+
+# What ffmpeg 9.0 logs when a crop that fits the frames of a rotated video fails on the stream's
+# stored size, which it uses when no frame reached the filters.
+FAILED_AT_END = (
+    "[Parsed_crop_2 @ 0x1] Invalid too big or non positive size for width '640' or height '0'\n"
+    "[Parsed_crop_2 @ 0x1] Failed to configure input pad on Parsed_crop_2\n"
+    "[vf#0:0 @ 0x2] Error initializing filters!\n"
+    f"[vost#0:0/mjpeg @ 0x3] [enc:mjpeg @ 0x4] {NO_FRAME_ERROR}\n"
+)
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [FAILED_AT_END, FAILED_AT_END.replace("[vf#0:0 @ 0x2] ", "")],
+    ids=["ffmpeg 8.0 and later", "ffmpeg 6.1 to 7.1"],
+)
+def test_filters_that_fail_with_no_frame_to_set_them_up_give_no_frames(stderr: str) -> None:
+    decode = collect_frames(FailedJob(f"{stderr}{NONE_READ}"), PATH, deadline_s=DEADLINE_S)
+    assert decode == FrameDecode((), has_packets=False)
+
+
+def test_a_filter_failure_on_a_frame_is_an_error_whatever_a_title_says() -> None:
+    title = "    title           : Error initializing filters!\n"
+    stderr = f"{title}{FAILED_AT_END.replace('initializing', 'reinitializing')}"
+    with pytest.raises(ProcessFailedError, match="at this crop and size: Invalid too big"):
+        collect_frames(FailedJob(stderr), PATH, deadline_s=DEADLINE_S)
+
+
+def test_a_video_of_unknown_format_with_no_frame_is_an_error_that_says_so() -> None:
+    stderr = (
+        "[vist#0:0/h264 @ 0x1] [dec:h264 @ 0x2] Decoding error: Invalid data found when "
+        "processing input\n"
+        "[vf#0:0 @ 0x3] Cannot determine format of input 0:0 after EOF\n"
+        f"[vost#0:0/mjpeg @ 0x4] [enc:mjpeg @ 0x5] {NO_FRAME_ERROR}\n"
+        "Conversion failed!\n"
+    )
+    message = (
+        "clip.vob could not be read: no video frame reached the filters, and ffmpeg could not "
+        "determine the video's pixel format: Cannot determine format of input 0:0 after EOF$"
+    )
+    with pytest.raises(ProcessFailedError, match=message) as failure:
+        collect_frames(FailedJob(stderr), PATH, deadline_s=DEADLINE_S)
+    assert failure.value.stderr == stderr
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [FAILED_AT_END.replace("initializing", "reinitializing"), FAILED_AT_END],
+    ids=["on a frame", "with no frame"],
+)
+def test_a_failed_seek_is_found_before_a_filter_failure(failure: str) -> None:
+    job = FailedJob(f"{SEEK_FAILED_LINE}{failure}")
+    with pytest.raises(SeekFailedError, match=r"could not seek to position 5\.528"):
+        collect_frames(job, PATH, deadline_s=DEADLINE_S)
 
 
 def test_a_failed_seek_is_not_read_as_a_range_without_frames() -> None:

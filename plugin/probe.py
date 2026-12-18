@@ -20,9 +20,12 @@ PROBE_ENTRIES = (
     ":stream=index,codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,"
     "start_time,duration"
     ":stream_disposition=attached_pic"
-    ":stream_side_data=rotation"
+    ":stream_side_data=rotation,displaymatrix"
 )
 VERSION_PATTERN = re.compile(r"ffmpeg version n?(\d+)\.(\d+)")
+DISPLAY_MATRIX_SIZE = 9
+# The display matrix holds 16.16 fixed-point numbers in its first two columns.
+FIXED_POINT_ONE = 1 << 16
 
 _version_lock = threading.Lock()
 _versions: dict[str, tuple[int, int] | None] = {}
@@ -163,11 +166,41 @@ def _seconds(value: object) -> float | None:
 
 
 def stream_rotation(video: dict[str, object]) -> int:
-    """Display rotation of a video stream in degrees, 0, 90, 180 or 270."""
+    """Counterclockwise display rotation of a video stream in whole degrees from 0 to 359.
+
+    ffmpeg rounds the angle of the stream's display matrix half away from zero, and turns the
+    frames when that gives 90 or 270, either way. ffprobe's `rotation` field truncates the
+    angle, so the angle comes from the matrix, and from that field only when ffprobe gives no
+    matrix.
+    """
     for side_data in video.get("side_data_list") or []:
-        if isinstance(side_data, dict) and "rotation" in side_data:
-            return round(float(side_data["rotation"])) % 360
+        if not isinstance(side_data, dict):
+            continue
+        if "displaymatrix" in side_data:
+            angle = _matrix_angle(str(side_data["displaymatrix"]))
+        elif "rotation" in side_data:
+            angle = float(side_data["rotation"])
+        else:
+            continue
+        return int(math.copysign(math.floor(abs(angle) + 0.5), angle)) % 360
     return 0
+
+
+def _matrix_angle(text: str) -> float:
+    """The counterclockwise angle in degrees of ffprobe's `displaymatrix` text.
+
+    The text holds nine numbers after line offsets, three to a line. The angle is computed as
+    `av_display_rotation_get` computes it. It is 0 for a text without nine numbers and for a matrix
+    with a column of zeros, which `av_display_rotation_get` gives no angle and ffmpeg does not turn.
+    """
+    values = [int(number) for line in text.splitlines() for number in line.split(":")[-1].split()]
+    if len(values) != DISPLAY_MATRIX_SIZE:
+        return 0.0
+    a, b, _, c, d = (value / FIXED_POINT_ONE for value in values[:5])
+    scale_x, scale_y = math.hypot(a, c), math.hypot(b, d)
+    if scale_x == 0 or scale_y == 0:
+        return 0.0
+    return -(math.atan2(b / scale_y, a / scale_x) * 180 / math.pi)
 
 
 def frame_rate(video: dict[str, object]) -> float:

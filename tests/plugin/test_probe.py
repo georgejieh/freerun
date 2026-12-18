@@ -129,6 +129,47 @@ def test_stream_rotation_normalises_negative_angles() -> None:
     assert stream_rotation({}) == 0
 
 
+# The display matrix ffprobe gives a stream stored with a rotation of 89.6 degrees, whose
+# `rotation` field it truncates to 89.
+MATRIX_89_6 = (
+    "\n00000000:          457      -65534           0"
+    "\n00000001:        65534         457           0"
+    "\n00000002:            0           0  1073741824\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("side_data", "expected"),
+    [
+        ({"displaymatrix": MATRIX_89_6, "rotation": 89}, 90),
+        ({"displaymatrix": MATRIX_89_6.replace(" 457", "-457"), "rotation": 90}, 90),
+        ({"displaymatrix": "\n00000000: 0 0 0\n00000001: 0 0 0\n00000002: 0 0 0\n"}, 0),
+        ({"rotation": 90.5}, 91),
+        ({"rotation": -90.5}, 269),
+    ],
+    ids=["89.6", "90.4", "no scale", "90.5 rounds up", "-90.5 rounds down"],
+)
+def test_stream_rotation_rounds_the_angle_of_the_matrix_as_ffmpeg_does(
+    side_data: dict[str, object], expected: int
+) -> None:
+    assert stream_rotation({"side_data_list": [side_data]}) == expected
+
+
+@pytest.mark.media
+def test_a_stream_turned_by_almost_90_degrees_reports_display_dimensions(
+    ffmpeg: str, ffprobe: str, tmp_path: Path
+) -> None:
+    # ffmpeg turns the frames of this stream, whose rotation rounds to 90 degrees.
+    flat = tmp_path / "flat.mp4"
+    source = ["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=1"]
+    subprocess.run([ffmpeg, "-v", "error", *source, "-c:v", "mpeg4", str(flat)], check=True)
+    turned = tmp_path / "turned.mp4"
+    turn = [ffmpeg, "-v", "error", "-display_rotation", "89.6", "-i", str(flat), "-c", "copy"]
+    subprocess.run([*turn, str(turned)], check=True)
+    info = probe(turned, ffprobe)
+    assert (info.rotation, info.width, info.height) == (90, 180, 320)
+
+
 def test_find_tool_returns_none_for_a_missing_program() -> None:
     assert find_tool("freerun-no-such-program") is None
 
