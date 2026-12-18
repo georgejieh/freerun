@@ -88,6 +88,9 @@ class FramesAfterRetryJob:
         line = f"[Parsed_showinfo_3 @ 0x1] n:   0 pts:      0 pts_time:{self.t_s}\n"
         return SMALLEST_JPEG, line
 
+    def wait_for_stderr(self, *_: object) -> None:
+        """Nothing: stderr is read only when the process finishes."""
+
     def close(self) -> None:
         """Nothing to stop."""
 
@@ -229,6 +232,9 @@ class UntilStoppedJob:
             raise ProcessTimeoutError("the process was never stopped")
         raise ValueError("the process was stopped")
 
+    def wait_for_stderr(self, *_: object) -> None:
+        """Nothing: stderr is read only when the process finishes."""
+
     def close(self) -> None:
         self.is_stopped.set()
 
@@ -342,6 +348,9 @@ class StoppedLateJob:
     def finish(self, _: float) -> tuple[bytes, str]:
         self.is_stopped.wait(LONG_READ_S)
         raise ProcessFailedError("clip.avi could not be read: the process was stopped", "")
+
+    def wait_for_stderr(self, *_: object) -> None:
+        """Nothing: stderr is read only when the process finishes."""
 
     def close(self) -> None:
         self.is_stopped.set()

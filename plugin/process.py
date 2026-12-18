@@ -66,6 +66,8 @@ class ChildProcess:
         self._is_over_limit = False
         self._is_closed = False
         self._close_lock = threading.Lock()
+        self._stderr_changed = threading.Condition()
+        self._has_stderr_ended = False
         self._process, self._job = _start(command)
         self._started_s = time.monotonic()
         self._threads: list[threading.Thread] = []
@@ -94,14 +96,49 @@ class ChildProcess:
             return
 
     def _read_stderr(self) -> None:
-        """Collect stderr up to its ceiling and discard the rest."""
+        """Collect stderr up to its ceiling and discard the rest; wake `wait_for_stderr`."""
         pipe = self._process.stderr
         try:
             while chunk := pipe.read1(PIPE_CHUNK_BYTES):
                 if len(self._stderr) < STDERR_CEILING_BYTES:
-                    self._stderr += chunk
+                    with self._stderr_changed:
+                        self._stderr += chunk
+                        self._stderr_changed.notify_all()
         except OSError, ValueError:
-            return
+            pass
+        finally:
+            with self._stderr_changed:
+                self._has_stderr_ended = True
+                self._stderr_changed.notify_all()
+
+    def wait_for_stderr(self, pattern: re.Pattern[str], deadline_s: float) -> str | None:
+        """Wait until stderr holds a match of `pattern` followed by more text; return stderr then.
+
+        `pattern` matches from the start of a line. Returns None when stderr ends without such a
+        match. The text after the match shows that the match is not cut off by the end of a
+        chunk. Stops the process and raises ProcessTimeoutError past `deadline_s`, a
+        `time.monotonic` time.
+        """
+        searched = 0
+        with self._stderr_changed:
+            while True:
+                # Lines that ended before the last search need no second search.
+                line_start = 1 + max(
+                    self._stderr.rfind(b"\n", 0, searched), self._stderr.rfind(b"\r", 0, searched)
+                )
+                text = bytes(self._stderr[line_start:]).decode("utf-8", errors="replace")
+                match = pattern.search(text)
+                if match is not None and match.end() < len(text):
+                    return bytes(self._stderr).decode("utf-8", errors="replace")
+                if self._has_stderr_ended:
+                    return None
+                searched = len(self._stderr)
+                remaining_s = deadline_s - time.monotonic()
+                if remaining_s <= 0:
+                    break
+                self._stderr_changed.wait(remaining_s)
+        self.close()
+        raise self._timeout_error()
 
     def finish(self, deadline_s: float) -> tuple[bytes, str]:
         """Wait for the process until `deadline_s`, a `time.monotonic` time; return its output.

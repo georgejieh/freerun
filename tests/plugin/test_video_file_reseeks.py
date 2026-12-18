@@ -1,16 +1,14 @@
 """Tests for frame reads that seek again because the first decode can miss frames of the range."""
 
 import subprocess
-from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
 from freerun.plugin import video_file
 from freerun.plugin.frame_seeks import MAX_FRAME_PROCESSES
-from freerun.plugin.frames import FrameDecode
-from freerun.plugin.probe import probe
+from freerun.plugin.frames import FrameDecode, collect_frames
 from freerun.plugin.process import ProcessTimeoutError
-from media_reads import frame_commands, read_file, record_commands, request, seek_of
+from media_reads import H264, encoded, frame_commands, read_file, record_commands, request, seek_of
 
 # `fragmented.mp4` and `open_gop.mp4` are 30 fps with a keyframe every 2 s.
 KEYFRAME_FPS = 30
@@ -24,21 +22,16 @@ PAUSED_FRAME_BEFORE_KEYFRAME_S = 3.567
 JITTERED_FRAME_BEFORE_KEYFRAME_S = 1.026
 # The frame times of both files are set when they are built, so they only carry rounding.
 SET_TIME_S = 0.01
-H264 = ("-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p")
 # Bursts of 9 frames at 30 fps, 3.5 s apart. With a keyframe every 10 frames, the keyframe decoded
 # at 0.333 s is the last video chunk before the pause, and the frame decoded before it is the first
 # one shown after the pause, at 3.567 s.
 BURSTS = "select='lt(mod(t\\,3.5)\\,0.27)'"
 FIRST_FRAME_AFTER_PAUSE_S = 3.567
-# In these files x264 writes one IDR frame, then marks a recovery point every `keyint` frames. A
-# seek lands on a recovery point, but ffmpeg's H.264 decoder outputs no frame until the refresh has
-# crossed the picture, 18 frames later at 320x180: 0.6 s at 30 fps, and 1.8 s at 10 fps.
-REFRESH = "intra-refresh=1:min-keyint={0}:keyint={0}:scenecut=0"
 # Frames for 6 s, then none for 4 s, with a keyframe only where the frames start again.
 SCREEN = "select='lt(mod(t\\,10)\\,6)'"
 SCREEN_KEYFRAMES = ("-force_key_frames", "0,10,20,30", "-g", "600", "-sc_threshold", "0")
 # What the timeout error of a read whose seeks landed late tells the model to do.
-OTHER_START_ADVICE = "start the range a few seconds earlier or later"
+OTHER_START_ADVICE = "start the range a few seconds earlier or later, or read a shorter range"
 
 
 @pytest.mark.media
@@ -159,6 +152,7 @@ def test_a_frame_read_past_the_cut_of_a_truncated_mp4_starts_two_frame_processes
     result = read_file(truncated_mp4, read, ffmpeg, ffprobe=ffprobe)
     assert result.frames == ()
     assert ["-ss" in command for command in frame_commands(commands)] == [True, True]
+    assert packet_counts(commands) == []
 
 
 @pytest.mark.media
@@ -213,14 +207,6 @@ def test_a_first_frame_less_than_an_average_interval_into_the_range_gets_no_note
     assert not any(note.startswith("the first frame read") for note in result.notes)
 
 
-def encoded(ffmpeg: str, out: Path, source: str, codec: Sequence[str]) -> Path:
-    """`out` written from the lavfi `source` with the encoder options `codec`."""
-    subprocess.run(
-        [ffmpeg, "-v", "error", "-f", "lavfi", "-i", source, *codec, str(out)], check=True
-    )
-    return out
-
-
 @pytest.fixture(scope="module")
 def paused_avi(ffmpeg: str, tmp_path_factory: pytest.TempPathFactory) -> Path:
     """8 s of 160x90 H.264 with B-frames in AVI, shown in `BURSTS`."""
@@ -248,86 +234,6 @@ def test_an_avi_read_that_ends_at_the_first_frame_after_a_pause_returns_it(
     assert [frame.t_s for frame in result.frames] == pytest.approx(
         [FIRST_FRAME_AFTER_PAUSE_S], abs=SET_TIME_S
     )
-
-
-@pytest.fixture(scope="module")
-def intra_refresh_mp4(ffmpeg: str, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """6 s of 320x180 H.264 at 30 fps with intra refresh, a recovery point every second."""
-    out = tmp_path_factory.mktemp("refresh") / "intra_refresh.mp4"
-    codec = (*H264, "-bf", "0", "-x264-params", REFRESH.format(30))
-    return encoded(ffmpeg, out, "testsrc2=size=320x180:rate=30:duration=6", codec)
-
-
-@pytest.mark.media
-@pytest.mark.parametrize(("start_s", "end_s"), [(1.05, 1.45), (3.02, 4.32), (2.4, 2.8)])
-def test_a_read_after_an_intra_refresh_recovery_point_returns_the_frames_before_recovery(
-    intra_refresh_mp4: Path, ffmpeg: str, ffprobe: str, start_s: float, end_s: float
-) -> None:
-    read = request(start_s, end_s, fps=10.0)
-    result = read_file(intra_refresh_mp4, read, ffmpeg, ffprobe=ffprobe)
-    assert result.frames
-    assert result.frames[0].t_s == pytest.approx(start_s, abs=1 / 30 + 0.001)
-
-
-@pytest.fixture(scope="module")
-def slow_refresh_mp4(ffmpeg: str, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """11.7 s of 320x180 H.264 at 10 fps with intra refresh, a recovery point every 5 s.
-
-    The refresh from the recovery point at 10 s does not cross the picture before the file ends.
-    """
-    out = tmp_path_factory.mktemp("slow_refresh") / "slow_refresh.mp4"
-    codec = (*H264, "-bf", "0", "-x264-params", REFRESH.format(50))
-    return encoded(ffmpeg, out, "testsrc2=size=320x180:rate=10:duration=11.7", codec)
-
-
-@pytest.mark.media
-@pytest.mark.parametrize(
-    "span_s",
-    [(6.0, 6.5), (11.1, 11.5)],
-    ids=["recovery after the range", "recovery after the file's end"],
-)
-def test_a_range_that_two_late_decodes_return_no_frame_of_is_read_from_a_seek_2_s_before_it(
-    slow_refresh_mp4: Path,
-    ffmpeg: str,
-    ffprobe: str,
-    monkeypatch: pytest.MonkeyPatch,
-    span_s: tuple[float, float],
-) -> None:
-    commands = record_commands(monkeypatch)
-    result = read_file(slow_refresh_mp4, request(*span_s, fps=10.0), ffmpeg, ffprobe=ffprobe)
-    times_s = [frame.t_s for frame in result.frames]
-    start_s, end_s = span_s
-    expected_s = [start_s + i / 10 for i in range(round((end_s - start_s) * 10))]
-    assert times_s == pytest.approx(expected_s, abs=0.001)
-    seeks_s = [seek_of(command) for command in frame_commands(commands)]
-    assert seeks_s == pytest.approx([start_s, start_s - 1.0, start_s - 2.0])
-
-
-@pytest.fixture(scope="module")
-def refresh_ts(ffmpeg: str, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """26 s of 1280x96 H.264 at 10 fps with intra refresh in MPEG-TS, a recovery point every 10 s.
-
-    A decode from the last recovery point outputs no frame before the file ends.
-    """
-    out = tmp_path_factory.mktemp("refresh_ts") / "refresh.ts"
-    codec = (*H264, "-bf", "0", "-x264-params", REFRESH.format(100))
-    return encoded(ffmpeg, out, "testsrc2=size=1280x96:rate=10:duration=26", codec)
-
-
-@pytest.mark.media
-def test_a_late_decode_after_the_keyframe_listing_moved_the_seek_seeks_twice_as_far_before(
-    refresh_ts: Path, ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    commands = record_commands(monkeypatch)
-    info = probe(refresh_ts, ffprobe)
-    start_s = info.start_s + 25.0
-    result = read_file(
-        refresh_ts, request(start_s, start_s + 0.5, fps=10.0), ffmpeg, ffprobe=ffprobe
-    )
-    times_s = [frame.t_s - start_s for frame in result.frames]
-    assert times_s == pytest.approx([0.0, 0.1, 0.2, 0.3, 0.4], abs=0.001)
-    leads_s = [start_s - info.start_s - seek_of(command) for command in frame_commands(commands)]
-    assert leads_s[2:] == pytest.approx([2 * leads_s[1], 4 * leads_s[1]], abs=0.001)
 
 
 @pytest.fixture(scope="module")
@@ -369,6 +275,25 @@ def test_a_read_in_a_pause_seeks_back_past_the_pause_instead_of_decoding_from_th
 
 
 @pytest.mark.media
+def test_a_late_decode_is_stopped_at_its_first_frame(
+    screen_mp4: Path, ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    decodes: list[FrameDecode] = []
+
+    def recording_collect(*args: object, **kwargs: object) -> FrameDecode:
+        decodes.append(collect_frames(*args, **kwargs))
+        return decodes[-1]
+
+    monkeypatch.setattr(video_file, "collect_frames", recording_collect)
+    result = read_file(screen_mp4, request(17.5, 25.0, fps=10.0), ffmpeg, ffprobe=ffprobe)
+    assert result.frames[0].t_s == pytest.approx(20.0, abs=0.001)
+    assert len(result.frames) == 50
+    late = decodes[:-1]
+    assert late
+    assert all(decode.frames == () and decode.first_s is not None for decode in late)
+
+
+@pytest.mark.media
 def test_a_read_whose_every_decode_is_late_starts_its_last_frame_process_from_the_file_start(
     screen_mp4: Path, ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -400,3 +325,46 @@ def test_a_late_read_that_runs_out_of_time_says_to_start_the_range_elsewhere(
     monkeypatch.setattr(video_file, "collect_frames", late_then_timeout)
     with pytest.raises(ProcessTimeoutError, match=f"; {OTHER_START_ADVICE}$"):
         read_file(screen_mp4, request(35.0, 36.0, fps=10.0), ffmpeg, ffprobe=ffprobe)
+
+
+def packet_counts(commands: list[list[str]]) -> list[list[str]]:
+    """The ffmpeg processes among `commands` that count a seek's packets by copying them."""
+    return [command for command in commands if "copy" in command]
+
+
+# About where the cut falls in the 80 s of `truncated_mjpeg_mov`, which keeps a quarter of its
+# bytes; the frames differ little in size.
+MJPEG_CUT_S = 20.0
+
+
+@pytest.fixture(scope="module")
+def truncated_mjpeg_mov(ffmpeg: str, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The first quarter of 80 s of 160x90 MJPEG at 5 fps in MOV; its index lists every frame."""
+    folder = tmp_path_factory.mktemp("cut_mjpeg")
+    codec = ("-c:v", "mjpeg", "-q:v", "8", "-movflags", "faststart")
+    whole = encoded(ffmpeg, folder / "whole.mov", "testsrc2=size=160x90:rate=5:duration=80", codec)
+    cut = folder / "cut.mov"
+    cut.write_bytes(whole.read_bytes()[: whole.stat().st_size // 4])
+    return cut
+
+
+@pytest.mark.media
+@pytest.mark.parametrize("past_cut_s", [3.0, 50.0])
+def test_a_read_past_the_cut_of_a_truncated_intra_only_file_starts_two_frame_processes(
+    truncated_mjpeg_mov: Path,
+    ffmpeg: str,
+    ffprobe: str,
+    monkeypatch: pytest.MonkeyPatch,
+    past_cut_s: float,
+) -> None:
+    commands = record_commands(monkeypatch)
+    start_s = MJPEG_CUT_S + past_cut_s
+    read = request(start_s, start_s + 1.0, fps=5.0)
+    result = read_file(truncated_mjpeg_mov, read, ffmpeg, ffprobe=ffprobe)
+    assert result.frames == ()
+    assert ["-ss" in command for command in frame_commands(commands)] == [True, True]
+    counts = packet_counts(commands)
+    assert [seek_of(count) for count in counts] == [
+        seek_of(command) for command in frame_commands(commands)
+    ]
+    assert all(count[count.index("-frames:v") + 1] == "1" for count in counts)

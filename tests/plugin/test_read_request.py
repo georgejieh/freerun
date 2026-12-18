@@ -1,6 +1,7 @@
 """Tests for checking and clamping read arguments."""
 
 import math
+from dataclasses import replace
 
 import pytest
 from freerun.plugin.read_request import ReadRequest, parse_read_args
@@ -87,6 +88,32 @@ def test_crop_outside_the_unit_square_is_rejected(crop: list[float]) -> None:
 def test_crop_must_have_four_numbers() -> None:
     with pytest.raises(ValueError, match=r"\[x, y, w, h\]"):
         parse({"crop": [0, 0, 1]})
+
+
+@pytest.mark.parametrize(
+    "crop",
+    [[0, 0, 0.004, 0.5], [0, 0, 0.5, 0.0004], [0, 0, 0.5, 0.0105]],
+    ids=["width", "height", "1.9 px of the short side"],
+)
+def test_a_crop_that_keeps_less_than_2_px_on_a_side_is_rejected(crop: list[float]) -> None:
+    with pytest.raises(ValueError, match="less than 2 px on a side of the 320x180 frame"):
+        parse({"crop": crop}, frame_size=(320, 180))
+
+
+def test_a_crop_of_2_px_on_each_side_is_kept() -> None:
+    request, _ = parse({"crop": [0, 0, 2 / 180, 2 / 180]}, frame_size=(320, 180))
+    assert request.crop == (0, 0, 2 / 180, 2 / 180)
+
+
+def test_a_small_crop_of_a_frame_of_unknown_size_is_kept() -> None:
+    request, _ = parse({"crop": [0, 0, 0.001, 0.001]}, frame_size=(0, 0))
+    assert request.crop == (0, 0, 0.001, 0.001)
+
+
+def test_a_request_with_a_crop_outside_the_frame_is_refused() -> None:
+    request, _ = parse({})
+    with pytest.raises(ValueError, match="must lie inside the frame"):
+        replace(request, crop=(0.0, 0.0, 3.0, 3.0))
 
 
 def test_valid_crop_is_kept() -> None:
