@@ -45,11 +45,29 @@ def writer(*parts: str, stdout: bytes = b"", sleep_s: float = CHILD_SLEEP_S) -> 
     return ChildProcess([sys.executable, "-c", script], limit_bytes=1000, label="test")
 
 
-def test_a_decode_whose_first_frame_is_late_is_stopped_at_that_frame() -> None:
+@pytest.fixture
+def started(monkeypatch: pytest.MonkeyPatch) -> list[subprocess.Popen[bytes]]:
+    """Each process `process` starts from now on."""
+    processes: list[subprocess.Popen[bytes]] = []
+    real_start = process._start
+
+    def recording_start(command: list[str]) -> tuple[subprocess.Popen[bytes], object]:
+        child = real_start(command)
+        processes.append(child[0])
+        return child
+
+    monkeypatch.setattr(process, "_start", recording_start)
+    return processes
+
+
+def test_a_decode_whose_first_frame_is_late_is_stopped_at_that_frame(
+    started: list[subprocess.Popen[bytes]],
+) -> None:
     job = writer(TIME_BASE_LINE + frame_line(1.5))
     started_s = time.monotonic()
     decode = collect_frames(job, PATH, deadline_s=started_s + 30.0, range_start_s=1.0)
     assert time.monotonic() - started_s < PROMPT_S
+    assert started[0].poll() is not None
     assert decode.frames == ()
     assert decode.first_s == 1.5
     assert decode.time_base_s == 1 / 1000
@@ -69,17 +87,8 @@ def test_a_decode_is_read_to_its_end_when_no_range_start_is_given() -> None:
 
 
 def test_a_decode_that_writes_no_frame_by_its_deadline_is_stopped(
-    monkeypatch: pytest.MonkeyPatch,
+    started: list[subprocess.Popen[bytes]],
 ) -> None:
-    started: list[subprocess.Popen[bytes]] = []
-    real_start = process._start
-
-    def recording_start(command: list[str]) -> tuple[subprocess.Popen[bytes], object]:
-        child = real_start(command)
-        started.append(child[0])
-        return child
-
-    monkeypatch.setattr(process, "_start", recording_start)
     started_s = time.monotonic()
     with pytest.raises(ProcessTimeoutError):
         collect_frames(writer(TIME_BASE_LINE), PATH, deadline_s=started_s + 1.0, range_start_s=1.0)
@@ -95,12 +104,15 @@ def test_a_frame_line_split_across_two_writes_is_read_whole() -> None:
     assert decode.first_s == 1.5
 
 
-def test_a_failed_seek_before_the_first_frame_stops_the_process() -> None:
+def test_a_failed_seek_before_the_first_frame_stops_the_process(
+    started: list[subprocess.Popen[bytes]],
+) -> None:
     job = writer(SEEK_FAILED_LINE + TIME_BASE_LINE + frame_line(1.5))
     started_s = time.monotonic()
     with pytest.raises(SeekFailedError):
         collect_frames(job, PATH, deadline_s=started_s + 30.0, range_start_s=1.0)
     assert time.monotonic() - started_s < PROMPT_S
+    assert started[0].poll() is not None
 
 
 @pytest.fixture
