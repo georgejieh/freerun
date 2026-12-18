@@ -84,12 +84,14 @@ def test_a_decode_from_a_seek_at_or_before_the_video_start_is_kept(video_start_s
     ("first_s", "expected_s"),
     [
         (5.0 + 1 / 60 - 0.003, None),
+        (5.0 + 1 / 60 - 0.002, 4.0),
         (5.0 + 1 / 60 - 0.0015, 4.0),
         (5.0 + 1 / 60 - 0.0005, 4.0),
         (5.0 + 1 / 60, 4.0),
     ],
     ids=[
         "frame before lies before the range",
+        "frame before can lie at the edge of the tolerance once times are rounded",
         "frame before can lie within the tolerance once times are rounded",
         "frame before can lie within the tolerance",
         "frame before can lie in the range",

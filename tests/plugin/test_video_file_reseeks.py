@@ -149,7 +149,7 @@ def test_a_frame_read_past_the_cut_of_a_truncated_mp4_starts_two_frame_processes
     read = request(8.0, 8.0 + duration_s, fps=10.0)
     result = read_file(truncated_mp4, read, ffmpeg, ffprobe=ffprobe)
     assert result.frames == ()
-    assert len(frame_commands(commands)) == 2
+    assert ["-ss" in command for command in frame_commands(commands)] == [True, True]
 
 
 @pytest.mark.media
@@ -290,7 +290,29 @@ def test_a_range_that_two_late_decodes_return_no_frame_of_is_read_from_the_file_
     start_s, end_s = span_s
     expected_s = [start_s + i / 10 for i in range(round((end_s - start_s) * 10))]
     assert times_s == pytest.approx(expected_s, abs=0.001)
-    assert len(frame_commands(commands)) == MAX_FRAME_PROCESSES
+    assert ["-ss" in command for command in frame_commands(commands)] == [True, True, False]
+
+
+@pytest.fixture(scope="module")
+def refresh_ts(ffmpeg: str, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """26 s of 1280x96 H.264 at 10 fps with intra refresh in MPEG-TS, a recovery point every 10 s.
+
+    A decode from the last recovery point outputs no frame before the file ends.
+    """
+    out = tmp_path_factory.mktemp("refresh_ts") / "refresh.ts"
+    codec = (*H264, "-bf", "0", "-x264-params", REFRESH.format(100))
+    return encoded(ffmpeg, out, "testsrc2=size=1280x96:rate=10:duration=26", codec)
+
+
+@pytest.mark.media
+def test_a_late_decode_after_the_keyframe_listing_moved_the_seek_decodes_from_the_file_start(
+    refresh_ts: Path, ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands = record_commands(monkeypatch)
+    result = read_file(refresh_ts, request(25.0, 25.5, fps=10.0), ffmpeg, ffprobe=ffprobe)
+    times_s = [frame.t_s for frame in result.frames]
+    assert times_s == pytest.approx([25.0, 25.1, 25.2, 25.3, 25.4], abs=0.001)
+    assert ["-ss" in command for command in frame_commands(commands)] == [True, True, False]
 
 
 @pytest.fixture(scope="module")
