@@ -100,8 +100,9 @@ def test_a_decode_that_writes_no_frame_by_its_deadline_is_stopped(
 
 
 def test_a_frame_line_split_across_two_writes_is_read_whole() -> None:
-    line = TIME_BASE_LINE + frame_line(1.5)
-    cut = line.index("pts: 1") + len("pts: 1")
+    # Without a time base line, the frame's time comes from its `pts_time`.
+    line = frame_line(1.5)
+    cut = line.index("pts_time:1") + len("pts_time:1")
     job = writer(line[:cut], line[cut:])
     decode = collect_frames(job, PATH, deadline_s=time.monotonic() + 30.0, range_start_s=1.0)
     assert decode.first_s == 1.5
