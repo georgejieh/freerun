@@ -42,6 +42,11 @@ FILTERS_FAILED_AT_END = re.compile(
 UNKNOWN_FORMAT_PATTERN = re.compile(
     LINE_START + LOG_PREFIX + r"(Cannot determine format of input [^\r\n]*)", re.MULTILINE
 )
+# What ffmpeg logs when it stops because too large a share of a stream's packets failed to decode;
+# the line starts with the log names of the input stream and the decoder, or with none.
+DECODE_ERROR_RATE_PATTERN = re.compile(
+    LINE_START + r"(?:\[[^\]\r\n]+\] )*(Decode error rate \S+ exceeds maximum \S+)", re.MULTILINE
+)
 
 
 def frame_times(stderr: str) -> list[float]:

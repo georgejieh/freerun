@@ -1,11 +1,13 @@
 """Tests for the logs of frame processes that fail or write no frame."""
 
+import subprocess
 from pathlib import Path
 
 import pytest
 from freerun.plugin.frames import NO_FRAME_ERROR, FrameDecode, collect_frames
 from freerun.plugin.process import ProcessFailedError
 from freerun.plugin.seek_failure import SeekFailedError
+from media_reads import encoded, read_file, request
 
 SHOWINFO_LINE = "[Parsed_showinfo_3 @ 0x1] n:   0 pts:      0 pts_time:0\n"
 TIME_BASE_LINE = "[Parsed_showinfo_3 @ 0x1] config in time_base: 1/90000, frame_rate: 30/1\n"
@@ -219,3 +221,74 @@ def test_a_failed_seek_is_not_read_as_a_range_without_frames() -> None:
 def test_a_failed_seek_is_found_when_ffmpeg_exits_without_an_error() -> None:
     with pytest.raises(SeekFailedError, match=r"could not seek to position 5\.528"):
         collect_frames(FinishedJob(SEEK_FAILED_LINE), PATH, deadline_s=DEADLINE_S)
+
+
+RATE_LINE = "Decode error rate 0.909091 exceeds maximum 0.666667"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"[vist#0:0/mjpeg @ 0x1] [dec:mjpeg @ 0x2] {RATE_LINE}",
+        f"[vist#0:0/mjpeg @ 0x1] {RATE_LINE}",
+        RATE_LINE,
+    ],
+    ids=["ffmpeg 7.0 and later", "ffmpeg 6.1", "ffmpeg before 6.1"],
+)
+def test_too_many_undecodable_frames_are_an_error_that_gives_the_rate(line: str) -> None:
+    stderr = (
+        "[mjpeg @ 0x3] No JPEG data found in image\n"
+        "[vist#0:0/mjpeg @ 0x1] [dec:mjpeg @ 0x2] Error submitting packet to decoder\n"
+        f"{TIME_BASE_LINE}{line}\nConversion failed!\n"
+    )
+    message = (
+        r"^clip\.vob could not be read: too many frames could not be decoded: "
+        r"Decode error rate 0\.909091 exceeds maximum 0\.666667$"
+    )
+    with pytest.raises(ProcessFailedError, match=message) as failure:
+        collect_frames(FailedJob(stderr), PATH, deadline_s=DEADLINE_S)
+    assert failure.value.stderr == stderr
+
+
+def test_a_title_that_holds_the_decode_error_rate_line_is_not_a_failure_to_name() -> None:
+    stderr = "    title           : Decode error rate 0.9 exceeds maximum 0.666667\n"
+    with pytest.raises(ProcessFailedError, match=r"^clip\.vob could not be read$"):
+        collect_frames(FailedJob(stderr), PATH, deadline_s=DEADLINE_S)
+
+
+def test_a_decode_error_rate_that_stays_in_range_is_not_a_failure_to_name() -> None:
+    stderr = "[vist#0:0/mjpeg @ 0x1] [dec:mjpeg @ 0x2] Decode error rate 0.5\n"
+    with pytest.raises(ProcessFailedError, match=r"^clip\.vob could not be read$"):
+        collect_frames(FailedJob(stderr), PATH, deadline_s=DEADLINE_S)
+
+
+MJPEG = ("-c:v", "mjpeg")
+ENTRIES = ("-show_entries", "packet=pts_time,pos,size")
+
+
+def zeroed_packets(path: Path, before_s: float, ffprobe: str) -> None:
+    """Zeroes the data of the video packets of `path` that start before `before_s`."""
+    listing = subprocess.run(
+        [ffprobe, "-v", "error", "-select_streams", "v:0", "-of", "csv=p=0", *ENTRIES, str(path)],
+        capture_output=True,
+        check=True,
+        text=True,
+    ).stdout
+    data = bytearray(path.read_bytes())
+    for row in listing.split():
+        pts_s, position, size = row.split(",")[:3]
+        if float(pts_s) < before_s:
+            data[int(position) : int(position) + int(size)] = bytes(int(size))
+    path.write_bytes(data)
+
+
+@pytest.mark.media
+def test_a_range_of_undecodable_frames_is_an_error_that_gives_the_rate(
+    ffmpeg: str, ffprobe: str, tmp_path: Path
+) -> None:
+    clip = encoded(
+        ffmpeg, tmp_path / "zeroed.mov", "testsrc2=size=160x120:rate=10:duration=6", MJPEG
+    )
+    zeroed_packets(clip, 4.0, ffprobe)
+    with pytest.raises(ProcessFailedError, match="too many frames could not be decoded: Decode"):
+        read_file(clip, request(2.0, 2.5, fps=10.0), ffmpeg, ffprobe=ffprobe)
