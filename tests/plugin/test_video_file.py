@@ -50,6 +50,17 @@ def test_unreadable_file_raises_naming_the_path(
 
 
 @pytest.mark.media
+def test_a_frame_process_that_cannot_open_the_file_reports_ffmpegs_error(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, tmp_path: Path
+) -> None:
+    info = probe(media["count.mp4"], ffprobe)
+    broken = tmp_path / "broken.mp4"
+    broken.write_bytes(b"not a video file\n" * 64)
+    with pytest.raises(ValueError, match=r"Invalid data found when processing input$"):
+        read_video_file(broken, request(0.0, 1.0), ffmpeg, ffprobe=ffprobe, info=info)
+
+
+@pytest.mark.media
 def test_range_outside_the_file_raises(media: dict[str, Path], ffmpeg: str, ffprobe: str) -> None:
     with pytest.raises(ValueError, match=r"count\.mp4"):
         read_file(media["count.mp4"], request(20.0, 30.0), ffmpeg, ffprobe=ffprobe)
