@@ -293,9 +293,10 @@ def collect_frames(
     """What the process reading `path` wrote, each frame with its time from the `showinfo` lines.
 
     The process must finish by `deadline_s`, a `time.monotonic` time. A process that writes no
-    frame gives none; ffmpeg 7.0 and later report that as a failure, which counts as no frame
-    only when the filters were set up. When `range_start_s` is given and the first frame shows
-    that `can_miss_frames` holds for a range starting then, the process is stopped there, and the
+    frame gives none. From ffmpeg 7.0 such a process can fail, and the failure counts as no frame
+    only when `showinfo` logged its time base: a filter that fails before `showinfo` stops ffmpeg
+    before that line. When `range_start_s` is given and the first frame shows that
+    `can_miss_frames` holds for a range starting then, the process is stopped there, and the
     decode has that frame's time and no frames. Raises SeekFailedError when ffmpeg could not seek
     to the read's start, and ProcessFailedError with the filter's reason when a filter could not
     be set up.

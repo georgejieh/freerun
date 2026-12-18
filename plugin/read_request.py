@@ -12,10 +12,11 @@ MIN_SIZE = 128
 # With an image above 2000 px on a side in a request, Hermes keeps 20 images instead of 100.
 MAX_SIZE = 2000
 MAX_FPS = 60.0
-# ffmpeg's crop rounds each side to whole pixels, ties to even, then down to a multiple of the
-# chroma subsampling on that axis: 2 on both axes of 4:2:0 video, 4 on both axes of 4:1:0. A read
-# asks for at least 2 px a side, which ffmpeg keeps on axes subsampled by at most 2; on an axis
-# subsampled by 4 it refuses a side that rounds to under 4 px, and the read returns its reason.
+# ffmpeg's crop, by default, rounds each side to whole pixels with `lrint`, ties to even, then down
+# to a multiple of the chroma subsampling on that axis: 2 on both axes of 4:2:0 video, 4 on both
+# axes of 4:1:0. A read asks for at least 2 px a side, which ffmpeg keeps on axes subsampled by at
+# most 2; on an axis subsampled by 4 it refuses a side that rounds to under 4 px, and the read
+# returns its reason.
 MIN_CROP_PX = 2
 DEFAULT_SPAN_S = 10.0
 MODALITIES = frozenset({"frames", "audio"})
@@ -191,8 +192,8 @@ def parse_crop(
     """A crop `[x, y, w, h]` as fractions of the frame, checked to lie inside it.
 
     On a frame of `frame_size`, its display width and height, the crop keeps at least
-    `MIN_CROP_PX` on each side once ffmpeg rounds it to whole pixels; a side of 0 px is not
-    checked.
+    `MIN_CROP_PX` on each side once ffmpeg rounds it to whole pixels, before it rounds down to the
+    chroma subsampling; a side of 0 px is not checked.
     """
     if value is None:
         return None

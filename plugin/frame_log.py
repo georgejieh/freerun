@@ -8,7 +8,7 @@ from .seek_failure import INPUT_LOG_PREFIX
 LINE_START = r"(?:^|\r)"
 ADDRESS = r" @ (?:0x)?[0-9a-fA-F]+\] "
 SHOWINFO_PREFIX = LINE_START + r"\[Parsed_showinfo_\d+" + ADDRESS
-# `showinfo` writes this line when the filters are set up, before any frame reaches them.
+# `showinfo` writes this line when its input is set up, before any frame reaches it.
 SHOWINFO_TIME_BASE = re.compile(SHOWINFO_PREFIX + r"config in time_base: (\d+)/(\d+)", re.MULTILINE)
 SHOWINFO_PATTERN = re.compile(
     SHOWINFO_PREFIX + r"n:\s*\d+ pts:\s*(-?\d+) pts_time:(\S+)", re.MULTILINE
@@ -19,7 +19,8 @@ PACKETS_READ_PATTERN = re.compile(
     rf"{LINE_START}(?:{INPUT_LOG_PREFIX})? *Input stream #\d+:\d+ \(video\): (\d+) packets read",
     re.MULTILINE,
 )
-# What a filter that cannot be set up logs after the line that says why.
+# What ffmpeg logs under a filter's name when the filter cannot be set up; the filter may log why
+# on a line before it.
 FILTER_FAILURE_PATTERN = re.compile(
     LINE_START
     + r"\[([^\]\r\n]+)"
@@ -58,11 +59,11 @@ def has_packets(stderr: str) -> bool:
 
 
 def filter_failure(stderr: str) -> str | None:
-    """Why ffmpeg could not set up the filters, from its `stderr`; None when it set them up.
+    """Why ffmpeg could not set up a filter before `showinfo`, from its `stderr`; None otherwise.
 
     The reason is the last line the failed filter logged before the failure, such as a crop or
-    scale whose size is 0 px. `showinfo` is the last filter, so its time base line shows that
-    every filter was set up.
+    scale whose size is 0 px. `showinfo` is the last filter of the chain and logs its time base
+    once its input is set up, so a failure before that line is one of the filters before it.
     """
     failure = FILTER_FAILURE_PATTERN.search(stderr)
     if failure is None or SHOWINFO_TIME_BASE.search(stderr):

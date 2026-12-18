@@ -31,7 +31,7 @@ def read_as_the_tool_does(
 def test_a_crop_2_px_high_read_at_a_small_size_gives_frames_or_ffmpegs_reason(
     ffmpeg: str, ffprobe: str, tmp_path: Path
 ) -> None:
-    # ffmpeg 9.0 refuses the 128x0 px frame `scale` computes; earlier versions scale to 128x2.
+    # ffmpeg 9.0 refuses the 128x0 px size `scale` computes for this crop; 8.1 returns frames.
     clip = encoded(ffmpeg, tmp_path / "clip.mp4", "testsrc2=size=320x180:rate=10:duration=1", H264)
     args = {"start_s": 0.0, "end_s": 0.5, "fps": 10, "size": 128, "crop": [0, 0, 1.0, 2 / 180]}
     try:

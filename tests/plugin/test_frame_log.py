@@ -6,7 +6,7 @@ from freerun.plugin.frame_log import filter_failure, frame_times
 TIME_BASE_LINE = (
     "[Parsed_showinfo_4 @ 000001c713004cc0] config in time_base: 1/10240, frame_rate: 10/1\n"
 )
-# What ffmpeg 9.0.1 writes when `scale` rounds the height of a 320x2 crop at size 128 to 0 px.
+# Lines ffmpeg 9.0.1 writes when `scale` rounds the height of a 320x2 crop at size 128 to 0 px.
 SCALE_FAILURE = (
     "[Parsed_scale_3 @ 0000024f247673c0] Rescaled dimensions 128x0 are invalid, output "
     "dimensions must be positive.\n"
@@ -16,7 +16,8 @@ SCALE_FAILURE = (
     "before EOF\n"
     "Conversion failed!\n"
 )
-# What ffmpeg 8.1.2 writes at the verbose level when `crop` keeps 0 px of 4:1:0 video.
+# Lines ffmpeg 8.1.2 writes at the verbose level when `crop` keeps 0 px of 4:1:0 video, with a line
+# of another thread between the reason and the failure.
 CROP_FAILURE = (
     "[Parsed_scale_1 @ 000001b670b08980] w:160 h:160 flags:'' interl:0\n"
     "[Parsed_crop_0 @ 000001b670b07540] w:320 h:240 sar:1/1 -> w:160 h:0 sar:1/1\n"
