@@ -200,6 +200,29 @@ def test_size_is_never_above_the_source(args: dict[str, object], expected: int) 
     assert notes == (f"size lowered from 1000 to the source's {expected} px",)
 
 
+@pytest.mark.parametrize(
+    ("crop", "frame_size", "expected"),
+    [
+        ([0, 0, 2 / 98, 2 / 98], (98, 98), 2),
+        ([0, 0, 1.5 / 320, 1.5 / 180], (320, 180), 2),
+        ([0, 0, 4 / 98, 4 / 98], (98, 98), 4),
+        ([0, 0, 2.5 / 320, 2.5 / 180], (320, 180), 2),
+    ],
+    ids=[
+        "2 px of 98, a product under 2",
+        "1.5 px, rounded to 2",
+        "4 px of 98, a product under 4",
+        "2.5 px, rounded to even",
+    ],
+)
+def test_the_size_of_a_small_crop_is_its_long_side_as_ffmpeg_rounds_it(
+    crop: list[float], frame_size: tuple[int, int], expected: int
+) -> None:
+    # A size of 1 px scales a 2 px crop to 0 px, which ffmpeg 9.0 refuses.
+    request, _ = parse({"crop": crop}, frame_size=frame_size)
+    assert request.size == expected
+
+
 def test_a_default_read_of_a_short_recording_that_starts_late_is_not_clamped() -> None:
     request, notes = parse({}, recording_span_s=(12000.0, 12002.0))
     assert (request.start_s, request.end_s) == (12000.0, 12002.0)

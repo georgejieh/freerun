@@ -53,3 +53,15 @@ def test_a_crop_that_keeps_0_px_of_4_1_0_video_gives_ffmpegs_reason(
     reason = "at this crop and size: Invalid too big or non positive size for width '160'"
     with pytest.raises(ProcessFailedError, match=reason):
         read_as_the_tool_does(clip, args, ffmpeg, ffprobe)
+
+
+@pytest.mark.media
+def test_a_crop_of_2_px_whose_size_is_a_product_under_2_gives_frames(
+    ffmpeg: str, ffprobe: str, tmp_path: Path
+) -> None:
+    # (2 / 98) * 98 is just under 2; ffmpeg's crop keeps 2 px, and a size of 1 px would scale it to
+    # 0 px, which ffmpeg 9.0 refuses.
+    clip = encoded(ffmpeg, tmp_path / "clip.mp4", "testsrc2=size=98x98:rate=10:duration=1", H264)
+    args = {"start_s": 0.0, "end_s": 0.5, "fps": 10, "crop": [0, 0, 2 / 98, 2 / 98]}
+    result = read_as_the_tool_does(clip, args, ffmpeg, ffprobe)
+    assert len(result.frames) == 5, result.notes
