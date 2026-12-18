@@ -83,8 +83,12 @@ def test_a_filter_failure_without_a_reason_gives_the_failure() -> None:
 
 @pytest.mark.parametrize(
     "stderr",
-    [TIME_BASE_LINE + SCALE_FAILURE, "[vf#0:0 @ 0x1] Error while filtering: Invalid argument\n"],
-    ids=["filters set up", "no filter failure"],
+    [
+        TIME_BASE_LINE + SCALE_FAILURE,
+        "[vf#0:0 @ 0x1] Error while filtering: Invalid argument\n",
+        "    title           : [Parsed_crop_0 @ 0x1] Failed to configure input pad on crop\n",
+    ],
+    ids=["filters set up", "no filter failure", "not at a line start"],
 )
 def test_a_log_without_a_filter_that_could_not_be_set_up_gives_no_failure(stderr: str) -> None:
     assert filter_failure(stderr) is None

@@ -41,6 +41,19 @@ def error_of(result: object) -> str:
     return json.loads(result)["error"]
 
 
+@pytest.mark.media
+def test_a_thin_crop_follows_the_display_axes_of_a_rotated_video(
+    tools: FileTools, media: dict[str, Path]
+) -> None:
+    # `rotated.mp4` is stored 640x360 and shown 360x640: 2/640 is 2 px of its height and 1.1 px
+    # of its width.
+    read = {"source": str(media["rotated.mp4"]), "modalities": ["frames"], "end_s": 0.5}
+    high = tools.read({**read, "crop": [0, 0, 1.0, 2 / 640]})
+    assert not isinstance(high, str), high
+    wide = tools.read({**read, "crop": [0, 0, 2 / 640, 1.0]})
+    assert "less than 2 px on a side of the 360x640 frame" in error_of(wide)
+
+
 def test_live_source_without_a_recording_says_what_to_pass(tools: FileTools) -> None:
     assert error_of(tools.read({"source": "live"})) == NO_LIVE_RECORDING
     assert error_of(tools.metadata({})) == NO_LIVE_RECORDING
