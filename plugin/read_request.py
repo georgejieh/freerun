@@ -12,8 +12,10 @@ MIN_SIZE = 128
 # With an image above 2000 px on a side in a request, Hermes keeps 20 images instead of 100.
 MAX_SIZE = 2000
 MAX_FPS = 60.0
-# ffmpeg rounds a crop of 4:2:0 video to whole pixels, then down to even sizes, so a crop under
-# 1.5 px keeps nothing; a read asks for at least 2 px.
+# ffmpeg's crop rounds each side to whole pixels, ties to even, then down to a multiple of the
+# chroma subsampling on that axis: 2 on both axes of 4:2:0 video, 4 on both axes of 4:1:0. A read
+# asks for at least 2 px a side, which ffmpeg keeps on axes subsampled by at most 2; on an axis
+# subsampled by 4 it refuses a side that rounds to under 4 px, and the read returns its reason.
 MIN_CROP_PX = 2
 DEFAULT_SPAN_S = 10.0
 MODALITIES = frozenset({"frames", "audio"})
@@ -188,8 +190,9 @@ def parse_crop(
 ) -> tuple[float, float, float, float] | None:
     """A crop `[x, y, w, h]` as fractions of the frame, checked to lie inside it.
 
-    On a frame of `frame_size`, width and height, the crop keeps at least `MIN_CROP_PX` on each
-    side, whichever way the frame is turned; a size of 0 is not checked.
+    On a frame of `frame_size`, its display width and height, the crop keeps at least
+    `MIN_CROP_PX` on each side once ffmpeg rounds it to whole pixels; a side of 0 px is not
+    checked.
     """
     if value is None:
         return None
@@ -205,12 +208,13 @@ def parse_crop(
         raise ValueError("crop must be [x, y, w, h] with each value a finite number from 0 to 1")
     crop = tuple(float(v) for v in value)
     check_crop_inside(crop)
-    short_side = min(frame_size)
-    if short_side > 0 and min(crop[2:]) * short_side < MIN_CROP_PX:
-        raise ValueError(
-            f"crop {list(crop)} keeps less than {MIN_CROP_PX} px on a side of the "
-            f"{frame_size[0]}x{frame_size[1]} frame; widen it"
-        )
+    for side_px, fraction in zip(frame_size, crop[2:], strict=True):
+        # ffmpeg multiplies in double precision and rounds ties to even, as `round` does.
+        if side_px > 0 and round(side_px * fraction) < MIN_CROP_PX:
+            raise ValueError(
+                f"crop {list(crop)} keeps less than {MIN_CROP_PX} px on a side of the "
+                f"{frame_size[0]}x{frame_size[1]} frame; widen it"
+            )
     return crop
 
 
