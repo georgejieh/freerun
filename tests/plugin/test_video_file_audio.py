@@ -329,6 +329,35 @@ class StoppedLateJob:
         self.is_stopped.set()
 
 
+class EarlyTimeoutJob:
+    """An audio process that reports a timeout before the read's deadline."""
+
+    def finish(self, _: float) -> tuple[bytes, str]:
+        raise ProcessTimeoutError("the process ran out of time")
+
+    def close(self) -> None:
+        pass
+
+
+def test_a_frame_read_stopped_by_an_audio_timeout_keeps_its_timeout_advice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(video_file, "start_frames", lambda *_: StoppedLateJob())
+    monkeypatch.setattr(video_file, "start_audio", lambda *_, **__: EarlyTimeoutJob())
+    monkeypatch.setattr(video_file, "ffmpeg_version", lambda *_, **__: (9, 0))
+    info = replace(INFO, codec="mjpeg", container="avi", audio_start_s=0.5, video_start_s=0.5)
+    read = request(0.2, 0.8, fps=1.0, has_audio=True)
+    with pytest.raises(ProcessTimeoutError, match=f"to read; {INTRA_TIMEOUT_ADVICE}$"):
+        read_video_file(
+            Path("clip.avi"),
+            read,
+            "ffmpeg",
+            ffprobe="ffprobe",
+            info=info,
+            deadline_s=time.monotonic() + LONG_READ_S,
+        )
+
+
 def test_a_frame_read_stopped_after_its_deadline_keeps_its_timeout_advice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

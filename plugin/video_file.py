@@ -127,8 +127,9 @@ def _start_audio_read(
         ) from error
 
     def stop_after_failure(done: Future[tuple[bytes, float]]) -> None:
-        if done.exception() is not None:
-            processes.close()
+        error = done.exception()
+        if error is not None:
+            processes.close(has_timed_out=isinstance(error, ProcessTimeoutError))
 
     audio.add_done_callback(stop_after_failure)
     return audio
@@ -167,7 +168,8 @@ def _read_frames(
                 plan = earlier
             job = processes.add(start_frames(path, request, ffmpeg, info, plan))
     except ValueError as error:
-        if isinstance(error, ProcessTimeoutError) or time.monotonic() >= source.deadline_s:
+        has_timed_out = isinstance(error, ProcessTimeoutError) or processes.has_timed_out
+        if has_timed_out or time.monotonic() >= source.deadline_s:
             raise _timeout_error(source.path, plan.timeout_advice) from error
         raise
 
