@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 import pytest
+from freerun.plugin import process
 from freerun.plugin.frames import (
     FramePlan,
     collect_frames,
@@ -67,16 +68,28 @@ def test_a_decode_is_read_to_its_end_when_no_range_start_is_given() -> None:
     assert [frame.t_s for frame in decode.frames] == [1.5]
 
 
-def test_a_decode_that_writes_no_frame_by_its_deadline_is_stopped() -> None:
+def test_a_decode_that_writes_no_frame_by_its_deadline_is_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started: list[subprocess.Popen[bytes]] = []
+    real_start = process._start
+
+    def recording_start(command: list[str]) -> tuple[subprocess.Popen[bytes], object]:
+        child = real_start(command)
+        started.append(child[0])
+        return child
+
+    monkeypatch.setattr(process, "_start", recording_start)
     started_s = time.monotonic()
     with pytest.raises(ProcessTimeoutError):
         collect_frames(writer(TIME_BASE_LINE), PATH, deadline_s=started_s + 1.0, range_start_s=1.0)
     assert time.monotonic() - started_s < PROMPT_S
+    assert started[0].poll() is not None
 
 
 def test_a_frame_line_split_across_two_writes_is_read_whole() -> None:
     line = TIME_BASE_LINE + frame_line(1.5)
-    cut = line.index("pts_time:1") + len("pts_time:1")
+    cut = line.index("pts: 1") + len("pts: 1")
     job = writer(line[:cut], line[cut:])
     decode = collect_frames(job, PATH, deadline_s=time.monotonic() + 30.0, range_start_s=1.0)
     assert decode.first_s == 1.5
