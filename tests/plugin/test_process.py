@@ -151,6 +151,25 @@ def test_timeout_stops_a_program_behind_a_launcher(tmp_path: Path, ffmpeg: str) 
     assert time.monotonic() - started < 10.0
 
 
+@pytest.mark.parametrize(
+    "exit_log",
+    [
+        "",
+        "[AVIOContext @ 000001a7461e4f40] Statistics: 32768 bytes read, 0 seeks\n",
+        "[in#0/mov @ 0x1] Input file #0 (clip.mp4):\n"
+        "[in#0/mov @ 0x1]   Input stream #0:0 (video): 9 packets read (99 bytes); \n"
+        "[in#0/mov @ 0x1]   Total: 9 packets (99 bytes) demuxed\n",
+    ],
+    ids=["exit code", "I/O statistics", "input statistics"],
+)
+def test_a_failure_gives_the_error_that_precedes_ffmpegs_exit_log(exit_log: str) -> None:
+    error = "Error opening input files: Invalid data found when processing input"
+    stderr = f"{error}\n{exit_log}\nExiting with exit code -1094995529\n"
+    command = [sys.executable, "-c", f"import sys; sys.stderr.write({stderr!r}); sys.exit(1)"]
+    with pytest.raises(process.ProcessFailedError, match=f"could not be read: {error}$"):
+        process.run(command, limit_bytes=1000, deadline_s=time.monotonic() + 30.0, label="test")
+
+
 def test_a_timeout_reports_how_long_the_process_ran() -> None:
     command = [sys.executable, "-c", f"import time; time.sleep({CHILD_SLEEP_S})"]
     timeout_s = 1.0

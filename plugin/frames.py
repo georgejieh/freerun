@@ -64,7 +64,7 @@ class FrameDecode:
     `frames` are the frames it wrote, each with its time in seconds, from the first frame the
     decoder output. Every frame time is a whole multiple of `time_base_s`, the time base ffmpeg
     reported for them, which is 0 when it reported none. `has_packets` is False when ffmpeg
-    reported that it read no packet of the video stream.
+    reported that it read no packet of the video stream, and True when it reported no count.
     """
 
     frames: tuple[Frame, ...]
@@ -92,10 +92,12 @@ def start_frames(
     `SELECT_TOLERANCE_S` before it. The end of `trim` lies one frame interval past the range's
     end: in a container whose time base is one frame, such as AVI, it is rounded to a frame time,
     which can drop a frame that starts less than a frame before it. `select` ends the range. The
-    process also writes the first frame that reaches `select`, wherever that frame lies. At the
-    verbose log level, ffmpeg's final statistics say how many packets of the stream it read. When
-    the plan allows, the encoder keeps the filters' time base: its default, one frame of the
-    stream's rate, can fail a read of frames that lie closer together than that.
+    process also writes the first frame that reaches `select`, wherever that frame lies. A plan
+    that keeps every packet logs at the verbose level, whose final statistics say how many
+    packets of the stream ffmpeg read; one that drops packets does not, because the packet filter
+    logs a line for each packet at that level. When the plan allows, the encoder keeps the
+    filters' time base: its default, one frame of the stream's rate, can fail a read of frames
+    that lie closer together than that.
     """
     start_s, end_s = request.start_s, request.end_s
     frame_interval_s = 1 / info.fps if info.fps > 0 else 0.0
@@ -106,11 +108,11 @@ def start_frames(
     offset_s = round(plan.seek_s - info.start_s, 6)
     seek = ["-noaccurate_seek", "-ss", f"{offset_s:.6f}"] if offset_s > 0 else []
     time_base = ["-enc_time_base", "filter"] if plan.has_filter_time_base else []
+    log_level = [] if plan.can_drop_packets else ["-v", "verbose"]
     command = [
         ffmpeg,
         "-hide_banner",
-        "-v",
-        "verbose",
+        *log_level,
         "-nostats",
         "-nostdin",
         "-copyts",

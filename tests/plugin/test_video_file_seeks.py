@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from freerun.plugin import frame_seeks, video_file
+from freerun.plugin.frames import FrameDecode
 from freerun.plugin.probe import probe
 from freerun.plugin.process import ProcessFailedError, ProcessTimeoutError
 from freerun.plugin.read_request import ReadRequest
@@ -89,6 +90,30 @@ def test_the_keyframe_search_looks_back_60_s(
         path, request(start_s, start_s + 1.0, fps=10.0), ffmpeg, ffprobe=ffprobe, info=info
     )
     assert seek_of(frame_commands(commands)[-1]) == pytest.approx(70.0, abs=0.01)
+
+
+@pytest.mark.media
+@pytest.mark.parametrize(
+    "case", [("fragmented.mp4", 4.0), ("gop70.ts", 90.0)], ids=["seek", "listing"]
+)
+def test_every_frame_process_of_a_read_counts_toward_its_cap(
+    media: dict[str, Path],
+    ffmpeg: str,
+    ffprobe: str,
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[str, float],
+) -> None:
+    name, offset_s = case
+    path = media[name]
+    info = probe(path, ffprobe)
+    commands = record_commands(monkeypatch)
+    monkeypatch.setattr(video_file, "collect_frames", lambda *_, **__: FrameDecode(()))
+    monkeypatch.setattr(video_file, "MAX_FRAME_PROCESSES", 3)
+    start_s = info.start_s + offset_s
+    read_video_file(
+        path, request(start_s, start_s + 1.0, fps=10.0), ffmpeg, ffprobe=ffprobe, info=info
+    )
+    assert ["-ss" in command for command in frame_commands(commands)] == [True, True, False]
 
 
 @pytest.mark.media

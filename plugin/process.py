@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -18,6 +19,17 @@ PIPE_CHUNK_BYTES = 64 * 1024
 STDERR_CEILING_BYTES = 8 * 1024 * 1024
 CLEANUP_WAIT_S = 5.0
 IS_MACOS = sys.platform == "darwin"
+# Lines ffmpeg can write at the verbose log level as it exits, after the line that says why it
+# failed: statistics of its inputs, outputs and I/O, and its exit code. A line may start with log
+# names.
+EXIT_LOG_LINE = re.compile(
+    r"(?:\[[^\]]* @ (?:0x)?[0-9a-fA-F]+\] )*\s*(?:"
+    r"Exiting with exit code -?\d+$"
+    r"|Statistics: \d+ bytes (?:read|written)"
+    r"|(?:Input|Output) file #\d+ \("
+    r"|(?:Input|Output) stream #\d+:\d+ \(\w+\): \d+ "
+    r"|Total: \d+ packets \(\d+ bytes\) (?:de)?muxed)"
+)
 
 
 class ProcessTimeoutError(ValueError):
@@ -95,8 +107,8 @@ class ChildProcess:
         """Wait for the process until `deadline_s`, a `time.monotonic` time; return its output.
 
         Returns stdout and stderr. Raises ProcessTimeoutError past the deadline,
-        ProcessFailedError on a non-zero exit code, and ValueError when the output passes its
-        limit.
+        ProcessFailedError on a non-zero exit code, with the last line of stderr that is not an
+        `EXIT_LOG_LINE` as the reason, and ValueError when the output passes its limit.
         """
         try:
             for thread in self._threads:
@@ -115,7 +127,9 @@ class ChildProcess:
                 f"{self._program} output for {self._label} passed {self._limit_bytes} bytes"
             )
         if self._process.returncode != 0:
-            lines = [line for line in text.splitlines() if line.strip()]
+            lines = [
+                line for line in text.splitlines() if line.strip() and not EXIT_LOG_LINE.match(line)
+            ]
             reason = lines[-1] if lines else f"exit code {self._process.returncode}"
             raise ProcessFailedError(f"{self._label} could not be read: {reason}", text)
         return bytes(self._stdout), text

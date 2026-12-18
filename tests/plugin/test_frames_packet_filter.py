@@ -32,6 +32,9 @@ LOOP60_STEPS_AT_10_FPS = 21
 LOOP60_STOP_S = 2.0 + 1 / 60
 # A rate at which one step of `fps` spans far more than the file.
 SPARSE_FPS = 0.001
+# Room for ffmpeg's header, its final statistics and the `showinfo` lines of two frames, but not
+# for one line for each of the 121 packets of `loop60.avi`.
+SMALL_STDERR_BYTES = 9 * 1024
 
 
 def kept_packets(ffmpeg: str, path: Path, packet_filter: str, *input_options: str) -> int:
@@ -147,3 +150,12 @@ def test_the_packet_filter_keeps_one_packet_per_step_around_a_range_inside_the_f
 ) -> None:
     packet_filter = packet_filter_for(request(1.0, 2.0, fps=10.0), stop_s=LOOP60_STOP_S)
     assert kept_packets(ffmpeg, media["loop60.avi"], packet_filter) == LOOP60_STEPS_AT_10_FPS
+
+
+@pytest.mark.media
+def test_an_intra_read_writes_no_log_line_for_each_packet_it_drops(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(process, "STDERR_CEILING_BYTES", SMALL_STDERR_BYTES)
+    result = read_file(media["loop60.avi"], request(0.0, 2.0, fps=1.0), ffmpeg, ffprobe=ffprobe)
+    assert len(result.frames) == 2

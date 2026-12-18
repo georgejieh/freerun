@@ -66,13 +66,14 @@ class FailedJob:
 
 
 class FinishedJob:
-    """A finished frame process that exited with code 0 after writing `stderr`."""
+    """A finished frame process that exited with code 0 after writing `stdout` and `stderr`."""
 
-    def __init__(self, stderr: str) -> None:
+    def __init__(self, stderr: str, stdout: bytes = b"") -> None:
         self.stderr = stderr
+        self.stdout = stdout
 
     def finish(self, _: float) -> tuple[bytes, str]:
-        return b"", self.stderr
+        return self.stdout, self.stderr
 
 
 def test_split_jpegs_separates_concatenated_images() -> None:
@@ -133,6 +134,29 @@ THREE_READ = "[in#0/avi @ 0x1]   Input stream #0:1 (video): 3 packets read (9 by
 def test_a_process_that_read_no_packet_says_so(summary: str) -> None:
     job = FailedJob(f"{NO_FRAME_ERROR}\n{summary}")
     assert not collect_frames(job, PATH, deadline_s=DEADLINE_S).has_packets
+
+
+def test_a_process_that_exits_without_an_error_after_reading_no_packet_says_so() -> None:
+    # ffmpeg can exit with 0 after a read that writes no frame.
+    assert not collect_frames(FinishedJob(NONE_READ), PATH, deadline_s=DEADLINE_S).has_packets
+
+
+def test_packets_of_an_audio_stream_do_not_count_as_video_packets() -> None:
+    # ffmpeg 5.1 and 6.0 count the packets of every stream of the input, mapped or not.
+    audio_read = "  Input stream #0:1 (audio): 3 packets read (9 bytes); \n"
+    job = FailedJob(f"{NO_FRAME_ERROR}\n{NONE_READ}{audio_read}")
+    assert not collect_frames(job, PATH, deadline_s=DEADLINE_S).has_packets
+
+
+def test_the_frames_written_carry_the_time_base_of_their_times() -> None:
+    stderr = (
+        "[Parsed_showinfo_3 @ 0x1] config in time_base: 1/90000, frame_rate: 30/1\n"
+        "[Parsed_showinfo_3 @ 0x1] n:   0 pts:   3000 pts_time:0.0333333\n"
+    )
+    job = FinishedJob(stderr, stdout=b"\xff\xd8\x00\xff\xd9")
+    decode = collect_frames(job, PATH, deadline_s=DEADLINE_S)
+    assert decode.time_base_s == 1 / 90000
+    assert decode.first_s == 3000 / 90000
 
 
 @pytest.mark.parametrize(

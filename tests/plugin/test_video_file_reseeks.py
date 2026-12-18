@@ -5,8 +5,12 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
+from freerun.plugin import video_file
 from freerun.plugin.frame_seeks import MAX_FRAME_PROCESSES
-from media_reads import frame_commands, read_file, record_commands, request
+from freerun.plugin.frames import FrameDecode
+from freerun.plugin.probe import probe
+from freerun.plugin.process import ProcessTimeoutError
+from media_reads import frame_commands, read_file, record_commands, request, seek_of
 
 # `fragmented.mp4` and `open_gop.mp4` are 30 fps with a keyframe every 2 s.
 KEYFRAME_FPS = 30
@@ -30,6 +34,11 @@ FIRST_FRAME_AFTER_PAUSE_S = 3.567
 # seek lands on a recovery point, but ffmpeg's H.264 decoder outputs no frame until the refresh has
 # crossed the picture, 18 frames later at 320x180: 0.6 s at 30 fps, and 1.8 s at 10 fps.
 REFRESH = "intra-refresh=1:min-keyint={0}:keyint={0}:scenecut=0"
+# Frames for 6 s, then none for 4 s, with a keyframe only where the frames start again.
+SCREEN = "select='lt(mod(t\\,10)\\,6)'"
+SCREEN_KEYFRAMES = ("-force_key_frames", "0,10,20,30", "-g", "600", "-sc_threshold", "0")
+# What the timeout error of a read whose seeks landed late tells the model to do.
+OTHER_START_ADVICE = "start the range a few seconds earlier or later"
 
 
 @pytest.mark.media
@@ -277,7 +286,7 @@ def slow_refresh_mp4(ffmpeg: str, tmp_path_factory: pytest.TempPathFactory) -> P
     [(6.0, 6.5), (11.1, 11.5)],
     ids=["recovery after the range", "recovery after the file's end"],
 )
-def test_a_range_that_two_late_decodes_return_no_frame_of_is_read_from_the_file_start(
+def test_a_range_that_two_late_decodes_return_no_frame_of_is_read_from_a_seek_2_s_before_it(
     slow_refresh_mp4: Path,
     ffmpeg: str,
     ffprobe: str,
@@ -290,7 +299,8 @@ def test_a_range_that_two_late_decodes_return_no_frame_of_is_read_from_the_file_
     start_s, end_s = span_s
     expected_s = [start_s + i / 10 for i in range(round((end_s - start_s) * 10))]
     assert times_s == pytest.approx(expected_s, abs=0.001)
-    assert ["-ss" in command for command in frame_commands(commands)] == [True, True, False]
+    seeks_s = [seek_of(command) for command in frame_commands(commands)]
+    assert seeks_s == pytest.approx([start_s, start_s - 1.0, start_s - 2.0])
 
 
 @pytest.fixture(scope="module")
@@ -305,14 +315,19 @@ def refresh_ts(ffmpeg: str, tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.mark.media
-def test_a_late_decode_after_the_keyframe_listing_moved_the_seek_decodes_from_the_file_start(
+def test_a_late_decode_after_the_keyframe_listing_moved_the_seek_seeks_twice_as_far_before(
     refresh_ts: Path, ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     commands = record_commands(monkeypatch)
-    result = read_file(refresh_ts, request(25.0, 25.5, fps=10.0), ffmpeg, ffprobe=ffprobe)
-    times_s = [frame.t_s for frame in result.frames]
-    assert times_s == pytest.approx([25.0, 25.1, 25.2, 25.3, 25.4], abs=0.001)
-    assert ["-ss" in command for command in frame_commands(commands)] == [True, True, False]
+    info = probe(refresh_ts, ffprobe)
+    start_s = info.start_s + 25.0
+    result = read_file(
+        refresh_ts, request(start_s, start_s + 0.5, fps=10.0), ffmpeg, ffprobe=ffprobe
+    )
+    times_s = [frame.t_s - start_s for frame in result.frames]
+    assert times_s == pytest.approx([0.0, 0.1, 0.2, 0.3, 0.4], abs=0.001)
+    leads_s = [start_s - info.start_s - seek_of(command) for command in frame_commands(commands)]
+    assert leads_s[2:] == pytest.approx([2 * leads_s[1], 4 * leads_s[1]], abs=0.001)
 
 
 @pytest.fixture(scope="module")
@@ -332,3 +347,56 @@ def test_a_read_that_starts_just_after_the_start_of_an_asf_file_with_b_frames_re
     result = read_file(b_frame_asf, read, ffmpeg, ffprobe=ffprobe)
     assert result.frames
     assert result.frames[0].t_s == pytest.approx(start_s, abs=0.05)
+
+
+@pytest.fixture(scope="module")
+def screen_mp4(ffmpeg: str, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """40 s of 160x90 H.264 with B-frames in MP4, shown in `SCREEN`."""
+    out = tmp_path_factory.mktemp("screen") / "screen.mp4"
+    codec = ("-vf", SCREEN, *H264, *SCREEN_KEYFRAMES, "-fps_mode", "passthrough")
+    return encoded(ffmpeg, out, "testsrc2=size=160x90:rate=30:duration=40", codec)
+
+
+@pytest.mark.media
+def test_a_read_in_a_pause_seeks_back_past_the_pause_instead_of_decoding_from_the_file_start(
+    screen_mp4: Path, ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands = record_commands(monkeypatch)
+    result = read_file(screen_mp4, request(17.5, 18.5, fps=10.0), ffmpeg, ffprobe=ffprobe)
+    assert result.frames == ()
+    seeks_s = [seek_of(command) for command in frame_commands(commands)]
+    assert seeks_s == pytest.approx([17.5, 16.5, 15.5])
+
+
+@pytest.mark.media
+def test_a_read_whose_every_decode_is_late_starts_its_last_frame_process_from_the_file_start(
+    screen_mp4: Path, ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands = record_commands(monkeypatch)
+    monkeypatch.setattr(video_file, "collect_frames", lambda *_, **__: FrameDecode(()))
+    read_file(screen_mp4, request(35.0, 36.0, fps=10.0), ffmpeg, ffprobe=ffprobe)
+    seeks_s = [seek_of(command) for command in frame_commands(commands)[:-1]]
+    assert seeks_s == pytest.approx([35.0, 34.0, 33.0, 31.0, 27.0, 19.0, 3.0])
+    assert len(frame_commands(commands)) == MAX_FRAME_PROCESSES
+    assert "-ss" not in frame_commands(commands)[-1]
+
+
+@pytest.mark.media
+@pytest.mark.parametrize("late_count", [1, MAX_FRAME_PROCESSES - 1], ids=["seek", "file start"])
+def test_a_late_read_that_runs_out_of_time_says_to_start_the_range_elsewhere(
+    screen_mp4: Path,
+    ffmpeg: str,
+    ffprobe: str,
+    monkeypatch: pytest.MonkeyPatch,
+    late_count: int,
+) -> None:
+    decodes = [FrameDecode(())] * late_count
+
+    def late_then_timeout(*_: object, **__: object) -> FrameDecode:
+        if decodes:
+            return decodes.pop()
+        raise ProcessTimeoutError("ffmpeg took long")
+
+    monkeypatch.setattr(video_file, "collect_frames", late_then_timeout)
+    with pytest.raises(ProcessTimeoutError, match=f"; {OTHER_START_ADVICE}$"):
+        read_file(screen_mp4, request(35.0, 36.0, fps=10.0), ffmpeg, ffprobe=ffprobe)
