@@ -143,10 +143,11 @@ def _read_frames(
     """The frames of the request's range; every process started is added to `processes`.
 
     A frame process whose seek fails runs again from the start of the file. One that can have
-    missed frames at the range's start runs again from an earlier seek, as `earlier_plan` says.
-    The read starts at most `MAX_FRAME_PROCESSES` frame processes. A frame read that fails once
-    its deadline has passed, such as one stopped by an audio read that ran out of time, raises
-    the timeout error with the plan's advice.
+    missed frames at the range's start runs again from an earlier seek, as `earlier_plan` says,
+    until one decode is complete or one decodes from the start of the file. The read starts at
+    most `MAX_FRAME_PROCESSES` frame processes. A frame read that fails once its deadline has
+    passed, such as one stopped by an audio read that ran out of time, raises the timeout error
+    with the plan's advice.
     """
     path, info, ffmpeg = source.path, source.info, source.ffmpeg
     plan = first_plan(source, request.start_s)
@@ -171,7 +172,7 @@ def _read_frames(
                 decodes.append(decode)
                 processes_left = MAX_FRAME_PROCESSES - started
                 earlier = earlier_plan(
-                    source, request.start_s, plan, tuple(decodes), processes_left=processes_left
+                    info, request.start_s, plan, tuple(decodes), processes_left=processes_left
                 )
                 if earlier is None:
                     return frames_in_range(decode.frames, request)

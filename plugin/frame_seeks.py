@@ -16,18 +16,23 @@ from .probe import VideoInfo
 from .process import ProcessFailedError, ReadProcesses
 from .read_request import ReadSource
 
-# The most frame processes one read starts.
-MAX_FRAME_PROCESSES = 3
-# A decode that can have missed frames at the range's start is followed by one from a seek at
-# least this far before the range.
+# The most frame processes one read starts. When every decode of a range outside MPEG-TS and
+# MPEG-PS is late, seven seek 0, 1, 2, 4, 8, 16 and 32 s before it and the eighth decodes from the
+# file start.
+MAX_FRAME_PROCESSES = 8
+# The first decode that can have missed frames at the range's start is followed by one from a seek
+# at least this far before the range.
 RESEEK_MARGIN_S = 1.0
 FROM_FILE_START_ADVICE = (
     "the read decodes from the start of the file, because {reason}; read a range nearer the start"
 )
+LATE_DECODE_ADVICE = (
+    "the read decodes again from earlier, because its seeks landed after the range's start; "
+    "start the range a few seconds earlier or later"
+)
 NO_KEYFRAME_REASON = f"no keyframe lies within {max(KEYFRAME_SEARCH_S):g} s before the range"
 LISTING_FAILED_REASON = "ffprobe could not list the packets before the range"
 SEEK_FAILED_REASON = "ffmpeg could not seek in it"
-LATE_DECODE_REASON = "its seeks landed after the range's start"
 
 
 def first_plan(source: ReadSource, start_s: float) -> FramePlan:
@@ -82,7 +87,7 @@ def checked_plan(
 
 
 def earlier_plan(
-    source: ReadSource,
+    info: VideoInfo,
     start_s: float,
     plan: FramePlan,
     decodes: tuple[FrameDecode, ...],
@@ -95,32 +100,31 @@ def earlier_plan(
     `plan`, and each one before it was late. `processes_left` is how many more frame processes
     the read may start. A decode that `_is_late` finds complete is kept. Otherwise frames shown
     before its first frame can lie in the range, such as frames decoded before a keyframe the
-    seek landed on. The first late decode is followed by one from a seek `RESEEK_MARGIN_S`
-    before the range, or twice as far before it as `plan`'s, and a second by one from the
-    file's start, which gives the frames a decode without a seek gives. When ffmpeg read no
-    packet of the video stream in either of two late decodes, as when their seeks land past the
-    cut of a truncated file, the read keeps the last decode rather than decode the whole file.
+    seek landed on. The next process seeks twice as far before the range as `plan`, and at least
+    `RESEEK_MARGIN_S` before it. The last one the read may start, or one whose seek would lie at
+    or before the file's start, decodes from the file's start instead, which gives the frames a
+    decode without a seek gives. When ffmpeg read no packet of the video stream in any of two or
+    more late decodes, as when their seeks land past the cut of a truncated file, the read keeps
+    the last decode rather than decode the whole file.
     """
-    info = source.info
     if not _is_late(info, start_s, plan, decodes[-1]):
         return None
     if len(decodes) > 1 and not any(decode.has_packets for decode in decodes):
         return None
-    if len(decodes) == 1 and processes_left > 1:
-        seek_s = start_s - max(RESEEK_MARGIN_S, 2 * (start_s - plan.seek_s))
-        if seek_s > info.start_s:
-            return dataclasses.replace(plan, seek_s=seek_s)
-    return from_file_start(plan, info, LATE_DECODE_REASON)
+    seek_s = start_s - max(RESEEK_MARGIN_S, 2 * (start_s - plan.seek_s))
+    if processes_left <= 1 or seek_s <= info.start_s:
+        seek_s = info.start_s
+    return dataclasses.replace(plan, seek_s=seek_s, timeout_advice=LATE_DECODE_ADVICE)
 
 
 def _is_late(info: VideoInfo, start_s: float, plan: FramePlan, decode: FrameDecode) -> bool:
     """Whether the `decode` of `plan` can have missed frames of the range that starts at `start_s`.
 
     It cannot when its seek lies at the start of the file or of the video, before which no frame
-    lies; when its first frame is shown by the range's start, because the decoder outputs frames
-    in the order they are shown; or when that frame lies less than one
-    unit of the decode's time base after the range's start, so that no frame time lies between
-    the two.
+    lies; when its first frame is shown by the range's start, within `SELECT_TOLERANCE_S`; or
+    when one unit of the decode's time base before that frame lies more than twice that tolerance
+    before the range's start, so that no frame shown before it lies in the range, even after
+    rounding. The last two assume that the decoder outputs frames in the order they are shown.
     """
     if plan.seek_s <= max(info.start_s, info.video_start_s):
         return False

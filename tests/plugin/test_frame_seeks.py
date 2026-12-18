@@ -19,7 +19,6 @@ INFO = VideoInfo(
 PLAN = FramePlan(seek_s=5.0, can_drop_packets=False, timeout_advice="read less")
 READ = request(5.0, 6.0)
 SOURCE = ReadSource(Path("clip.mp4"), INFO, "ffmpeg", "ffprobe", None, 0.0)
-FILE_START_ADVICE = "because its seeks landed after the range's start"
 
 
 def decoded_from(
@@ -45,10 +44,9 @@ def next_plan(
 
     `late` is the decode before it, when there was one.
     """
-    source = replace(SOURCE, info=info)
     decodes = (decode,) if late is None else (late, decode)
     return frame_seeks.earlier_plan(
-        source, READ.start_s, plan, decodes, processes_left=processes_left
+        info, READ.start_s, plan, decodes, processes_left=processes_left
     )
 
 
@@ -129,7 +127,7 @@ def test_a_late_decode_seeks_again_at_least_twice_as_far_before_the_range(
 def test_a_seek_again_that_reaches_the_file_start_decodes_from_it(seek_s: float) -> None:
     following = next_plan(decoded_from(5.6), plan=replace(PLAN, seek_s=seek_s))
     assert following.seek_s == INFO.start_s
-    assert FILE_START_ADVICE in following.timeout_advice
+    assert following.timeout_advice == frame_seeks.LATE_DECODE_ADVICE
 
 
 @pytest.mark.parametrize(
@@ -151,12 +149,12 @@ def test_a_seek_again_that_reaches_the_file_start_decodes_from_it(seek_s: float)
         "no packet after no frame",
     ],
 )
-def test_a_second_late_decode_is_followed_by_one_from_the_file_start(
+def test_a_second_late_decode_seeks_again_twice_as_far_before_the_range(
     late: FrameDecode, decode: FrameDecode
 ) -> None:
     following = next_plan(decode, plan=replace(PLAN, seek_s=4.0), late=late)
-    assert following.seek_s == INFO.start_s
-    assert FILE_START_ADVICE in following.timeout_advice
+    assert following.seek_s == 3.0
+    assert following.timeout_advice == frame_seeks.LATE_DECODE_ADVICE
 
 
 def test_a_decode_that_reads_no_packet_after_another_that_read_none_is_kept() -> None:
@@ -166,6 +164,26 @@ def test_a_decode_that_reads_no_packet_after_another_that_read_none_is_kept() ->
 def test_a_late_decode_that_leaves_one_process_is_followed_by_one_from_the_file_start() -> None:
     following = next_plan(decoded_from(5.6), processes_left=1)
     assert following.seek_s == INFO.start_s
+    assert following.timeout_advice == frame_seeks.LATE_DECODE_ADVICE
+
+
+def test_a_read_whose_every_decode_is_late_seeks_up_to_32_s_before_the_range() -> None:
+    info = replace(INFO, duration_s=100.0)
+    start_s = 50.0
+    plans = [replace(PLAN, seek_s=start_s)]
+    decodes: tuple[FrameDecode, ...] = ()
+    while plans[-1].seek_s > info.start_s:
+        decodes = (*decodes, decoded_from(None))
+        processes_left = frame_seeks.MAX_FRAME_PROCESSES - len(plans)
+        plans.append(
+            frame_seeks.earlier_plan(
+                info, start_s, plans[-1], decodes, processes_left=processes_left
+            )
+        )
+    seeks_s = [start_s - plan.seek_s for plan in plans]
+    assert seeks_s == [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, start_s]
+    assert len(plans) == frame_seeks.MAX_FRAME_PROCESSES
+    assert {plan.timeout_advice for plan in plans[1:]} == {frame_seeks.LATE_DECODE_ADVICE}
 
 
 def test_a_keyframe_listing_stopped_with_the_read_raises_its_error(
