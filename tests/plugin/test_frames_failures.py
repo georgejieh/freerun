@@ -169,6 +169,37 @@ def test_a_video_of_unknown_format_with_no_frame_is_an_error_that_says_so() -> N
 
 
 @pytest.mark.parametrize(
+    "line",
+    [
+        "Cannot determine format of input 0:0 after EOF",
+        "Cannot determine format of input stream 0:0 after EOF",
+    ],
+    ids=["ffmpeg 7.0 and 7.1", "ffmpeg 5.1 to 6.1"],
+)
+def test_an_unknown_format_is_found_in_the_line_ffmpeg_before_8_0_writes(line: str) -> None:
+    stderr = f"{line}\nError marking filters as finished\nConversion failed!\n"
+    with pytest.raises(ProcessFailedError, match=f"pixel format: {line}$"):
+        collect_frames(FailedJob(stderr), PATH, deadline_s=DEADLINE_S)
+
+
+def test_a_title_that_holds_the_unknown_format_line_is_not_a_failure_to_name() -> None:
+    stderr = "    title           : Cannot determine format of input 0:0 after EOF\n"
+    with pytest.raises(ProcessFailedError, match=r"^clip\.vob could not be read$"):
+        collect_frames(FailedJob(stderr), PATH, deadline_s=DEADLINE_S)
+
+
+def test_filters_that_fail_with_no_frame_give_no_frames_without_an_encoder_line() -> None:
+    # ffmpeg 6.1 logs no encoder line after the filters fail to set up.
+    stderr = (
+        "[Parsed_crop_1 @ 0x1] Invalid too big or non positive size for width '160'\n"
+        "[Parsed_crop_1 @ 0x1] Failed to configure input pad on Parsed_crop_1\n"
+        "Error initializing filters!\n"
+        "Error marking filters as finished\n"
+    )
+    assert collect_frames(FailedJob(stderr), PATH, deadline_s=DEADLINE_S) == FrameDecode(())
+
+
+@pytest.mark.parametrize(
     "failure",
     [FAILED_AT_END.replace("initializing", "reinitializing"), FAILED_AT_END],
     ids=["on a frame", "with no frame"],
