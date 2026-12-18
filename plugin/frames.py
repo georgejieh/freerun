@@ -9,6 +9,7 @@ from .frame_log import (
     FILTERS_FAILED_AT_END,
     SHOWINFO_PATTERN,
     SHOWINFO_TIME_BASE,
+    UNKNOWN_FORMAT_PATTERN,
     filter_failure,
     frame_times,
     has_packets,
@@ -300,8 +301,8 @@ def collect_frames(
     does only when no frame reached them. When `range_start_s` is given and the first frame shows
     that `can_miss_frames` holds for a range starting then, the process is stopped there, and the
     decode has that frame's time and no frames. Raises SeekFailedError when ffmpeg could not seek
-    to the read's start, and ProcessFailedError with the filter's reason when a filter could not
-    be set up.
+    to the read's start, and ProcessFailedError with ffmpeg's reason when a filter could not be
+    set up or the video's pixel format is unknown.
     """
     if range_start_s is not None:
         stopped = _stopped_after_first_frame(job, path, range_start_s, deadline_s)
@@ -316,6 +317,13 @@ def collect_frames(
         reason = filter_failure(error.stderr)
         if reason is not None:
             message = f"{path} could not be read at this crop and size: {reason}"
+            raise ProcessFailedError(message, error.stderr) from error
+        unknown_format = UNKNOWN_FORMAT_PATTERN.search(error.stderr)
+        if unknown_format is not None:
+            message = (
+                f"{path} could not be read: no video frame reached the filters, and ffmpeg could "
+                f"not determine the video's pixel format: {unknown_format[1]}"
+            )
             raise ProcessFailedError(message, error.stderr) from error
         is_set_up = SHOWINFO_TIME_BASE.search(error.stderr) is not None
         is_empty = NO_FRAME_ERROR in error.stderr and not SHOWINFO_PATTERN.search(error.stderr)

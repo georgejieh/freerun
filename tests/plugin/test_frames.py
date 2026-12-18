@@ -202,6 +202,23 @@ def test_a_filter_failure_on_a_frame_is_an_error_whatever_a_title_says() -> None
         collect_frames(FailedJob(stderr), PATH, deadline_s=DEADLINE_S)
 
 
+def test_a_video_of_unknown_format_with_no_frame_is_an_error_that_says_so() -> None:
+    stderr = (
+        "[vist#0:0/h264 @ 0x1] [dec:h264 @ 0x2] Decoding error: Invalid data found when "
+        "processing input\n"
+        "[vf#0:0 @ 0x3] Cannot determine format of input 0:0 after EOF\n"
+        f"[vost#0:0/mjpeg @ 0x4] [enc:mjpeg @ 0x5] {NO_FRAME_ERROR}\n"
+        "Conversion failed!\n"
+    )
+    message = (
+        "clip.vob could not be read: no video frame reached the filters, and ffmpeg could not "
+        "determine the video's pixel format: Cannot determine format of input 0:0 after EOF$"
+    )
+    with pytest.raises(ProcessFailedError, match=message) as failure:
+        collect_frames(FailedJob(stderr), PATH, deadline_s=DEADLINE_S)
+    assert failure.value.stderr == stderr
+
+
 @pytest.mark.parametrize(
     "failure",
     [FAILED_AT_END.replace("initializing", "reinitializing"), FAILED_AT_END],

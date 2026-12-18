@@ -29,13 +29,18 @@ FILTER_FAILURE_PATTERN = re.compile(
     re.MULTILINE,
 )
 # The log name a line can start with, such as `[vf#0:0 @ 0x1] `; ffmpeg before 8.0 writes the next
-# line without one.
+# two lines without one.
 LOG_PREFIX = r"(?:\[[^\]\r\n]+" + ADDRESS + r")?"
 # What ffmpeg 6.1 and later log when no frame reached the filters and setting them up at the end
 # of the input failed. From 7.0 that set-up uses the stream's stored size without its display
 # rotation, so a crop of a rotated video can fail there that fits every frame.
 FILTERS_FAILED_AT_END = re.compile(
     LINE_START + LOG_PREFIX + r"Error initializing filters!", re.MULTILINE
+)
+# What ffmpeg logs when no frame reached the filters and it could not determine the pixel format
+# of the input from the stream either.
+UNKNOWN_FORMAT_PATTERN = re.compile(
+    LINE_START + LOG_PREFIX + r"(Cannot determine format of input [^\r\n]*)", re.MULTILINE
 )
 
 
