@@ -12,6 +12,8 @@ MIN_SIZE = 128
 # With an image above 2000 px on a side in a request, Hermes keeps 20 images instead of 100.
 MAX_SIZE = 2000
 MAX_FPS = 60.0
+# ffmpeg rounds a crop of 4:2:0 video down to even sizes, so a crop under 2 px keeps nothing.
+MIN_CROP_PX = 2
 DEFAULT_SPAN_S = 10.0
 MODALITIES = frozenset({"frames", "audio"})
 
@@ -28,6 +30,10 @@ class ReadRequest:
     crop: tuple[float, float, float, float] | None
     has_frames: bool
     has_audio: bool
+
+    def __post_init__(self) -> None:
+        if self.crop is not None:
+            check_crop_inside(self.crop)
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +71,7 @@ def parse_read_args(
     notes: list[str] = []
     start_s, end_s = clamped_range(args, recording_span_s, notes)
     fps = fitted_fps(args, settings, capture_fps=capture_fps, span_s=end_s - start_s, notes=notes)
-    crop = parse_crop(args.get("crop"))
+    crop = parse_crop(args.get("crop"), frame_size)
     size = fit_size(number(args, "size", settings.read_size), crop, frame_size, notes)
     modalities = parse_modalities(args.get("modalities", ["frames", "audio"]))
     request = ReadRequest(
@@ -176,8 +182,14 @@ def number(args: Mapping[str, object], key: str, default: float) -> float:
     return float(value)
 
 
-def parse_crop(value: object) -> tuple[float, float, float, float] | None:
-    """A crop `[x, y, w, h]` as fractions of the frame, checked to lie inside it."""
+def parse_crop(
+    value: object, frame_size: tuple[int, int]
+) -> tuple[float, float, float, float] | None:
+    """A crop `[x, y, w, h]` as fractions of the frame, checked to lie inside it.
+
+    On a frame of `frame_size`, width and height, the crop keeps at least `MIN_CROP_PX` on each
+    side, whichever way the frame is turned; a size of 0 is not checked.
+    """
     if value is None:
         return None
     is_four_numbers = (
@@ -190,7 +202,19 @@ def parse_crop(value: object) -> tuple[float, float, float, float] | None:
     )
     if not is_four_numbers:
         raise ValueError("crop must be [x, y, w, h] with each value a finite number from 0 to 1")
-    x, y, w, h = (float(v) for v in value)
+    crop = tuple(float(v) for v in value)
+    check_crop_inside(crop)
+    short_side = min(frame_size)
+    if short_side > 0 and min(crop[2:]) * short_side < MIN_CROP_PX:
+        raise ValueError(
+            f"crop {list(crop)} keeps less than {MIN_CROP_PX} px on a side of the "
+            f"{frame_size[0]}x{frame_size[1]} frame; widen it"
+        )
+    return crop
+
+
+def check_crop_inside(crop: tuple[float, float, float, float]) -> None:
+    """Raise ValueError unless the crop `[x, y, w, h]` lies inside the frame and is not empty."""
+    x, y, w, h = crop
     if min(x, y) < 0 or w <= 0 or h <= 0 or x + w > 1 or y + h > 1:
-        raise ValueError(f"crop {[x, y, w, h]} must lie inside the frame (0 to 1 on each axis)")
-    return (x, y, w, h)
+        raise ValueError(f"crop {list(crop)} must lie inside the frame (0 to 1 on each axis)")
