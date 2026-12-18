@@ -146,7 +146,7 @@ def start_frames(
 
 
 def start_packet_count(path: Path, ffmpeg: str, info: VideoInfo, plan: FramePlan) -> ChildProcess:
-    """Start an ffmpeg process that reads one video packet from the seek of `plan`, decoding none.
+    """Start an ffmpeg process that stream-copies at most one video packet from the seek of `plan`.
 
     It logs at the verbose level, whose final statistics say whether it read a packet of the
     stream; `has_read_packets` collects the answer.
@@ -199,8 +199,8 @@ def can_miss_frames(first_s: float, time_base_s: float, start_s: float) -> bool:
     They cannot when that frame is shown by the range's start, `start_s`, within
     `SELECT_TOLERANCE_S`, or when one unit of the decode's time base, `time_base_s`, before it
     lies more than twice that tolerance before the range's start, so that no frame shown before
-    it lies in the range, even after rounding. Both assume that the decoder outputs frames in the
-    order they are shown.
+    it lies in the range, even after rounding. Both assume that the decoder outputs frames in
+    increasing order of their times.
     """
     return (
         first_s > start_s + SELECT_TOLERANCE_S
@@ -296,7 +296,7 @@ def collect_frames(
 ) -> FrameDecode:
     """What the process reading `path` wrote, each frame with its time from the `showinfo` lines.
 
-    The process must finish by `deadline_s`, a `time.monotonic` time. A range that holds no
+    The process must finish by `deadline_s`, a `time.monotonic` time. A process that writes no
     frame gives none; ffmpeg 7.0 and later report that as a failure. When `range_start_s` is
     given and the first frame shows that `can_miss_frames` holds for a range starting then, the
     process is stopped there, and the decode has that frame's time and no frames. Raises

@@ -12,7 +12,8 @@ MIN_SIZE = 128
 # With an image above 2000 px on a side in a request, Hermes keeps 20 images instead of 100.
 MAX_SIZE = 2000
 MAX_FPS = 60.0
-# ffmpeg rounds a crop of 4:2:0 video down to even sizes, so a crop under 2 px keeps nothing.
+# ffmpeg rounds a crop of 4:2:0 video to whole pixels, then down to even sizes, so a crop under
+# 1.5 px keeps nothing; a read asks for at least 2 px.
 MIN_CROP_PX = 2
 DEFAULT_SPAN_S = 10.0
 MODALITIES = frozenset({"frames", "audio"})
