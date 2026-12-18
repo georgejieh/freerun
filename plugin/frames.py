@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .frame_log import (
+    FILTERS_FAILED_AT_END,
     SHOWINFO_PATTERN,
     SHOWINFO_TIME_BASE,
     filter_failure,
@@ -294,9 +295,10 @@ def collect_frames(
 
     The process must finish by `deadline_s`, a `time.monotonic` time. A process that writes no
     frame gives none. From ffmpeg 7.0 such a process can fail, and the failure counts as no frame
-    only when `showinfo` logged its time base: a filter that fails before `showinfo` stops ffmpeg
-    before that line. When `range_start_s` is given and the first frame shows that
-    `can_miss_frames` holds for a range starting then, the process is stopped there, and the
+    when `showinfo` logged its time base, since a filter that fails before `showinfo` stops ffmpeg
+    before that line, or when the filters failed to set up at the end of the input, which ffmpeg
+    does only when no frame reached them. When `range_start_s` is given and the first frame shows
+    that `can_miss_frames` holds for a range starting then, the process is stopped there, and the
     decode has that frame's time and no frames. Raises SeekFailedError when ffmpeg could not seek
     to the read's start, and ProcessFailedError with the filter's reason when a filter could not
     be set up.
@@ -309,6 +311,8 @@ def collect_frames(
         data, stderr = job.finish(deadline_s)
     except ProcessFailedError as error:
         check_seek(error.stderr, path)
+        if FILTERS_FAILED_AT_END.search(error.stderr):
+            return FrameDecode((), has_packets=has_packets(error.stderr))
         reason = filter_failure(error.stderr)
         if reason is not None:
             message = f"{path} could not be read at this crop and size: {reason}"

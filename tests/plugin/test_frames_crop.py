@@ -1,5 +1,6 @@
 """Tests for reads whose crop or size ffmpeg cannot make into frames."""
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -65,3 +66,22 @@ def test_a_crop_of_2_px_whose_size_is_a_product_under_2_gives_frames(
     args = {"start_s": 0.0, "end_s": 0.5, "fps": 10, "crop": [0, 0, 2 / 98, 2 / 98]}
     result = read_as_the_tool_does(clip, args, ffmpeg, ffprobe)
     assert len(result.frames) == 5, result.notes
+
+
+@pytest.mark.media
+def test_a_range_without_a_frame_in_a_rotated_video_gives_no_frames_at_a_thin_crop(
+    ffmpeg: str, ffprobe: str, tmp_path: Path
+) -> None:
+    # With no frame decoded, ffmpeg 7.0 and later set up the filters from the stream's stored
+    # size, 640x360 here, without its rotation: a crop 2 px high of the 640 px shown is 1 px there.
+    source = "testsrc2=size=640x360:rate=10:duration=8"
+    flat = encoded(ffmpeg, tmp_path / "flat.mp4", source, (*H264, "-g", "5"))
+    whole = tmp_path / "whole.mp4"
+    turn = [ffmpeg, "-v", "error", "-display_rotation", "90", "-i", str(flat), "-c", "copy"]
+    subprocess.run([*turn, "-movflags", "faststart", str(whole)], check=True)
+    cut = tmp_path / "cut.mp4"
+    cut.write_bytes(whole.read_bytes()[: whole.stat().st_size // 4])
+    args = {"start_s": 6.0, "end_s": 6.5, "crop": [0, 0, 1.0, 0.0035]}
+    result = read_as_the_tool_does(cut, args, ffmpeg, ffprobe)
+    assert result.frames == ()
+    assert "no frame could be read between 6.00 and 6.50 s" in result.notes
