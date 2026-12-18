@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
-from .process import run
+from .process import ProcessTimeoutError, run
 
 PROBE_TIMEOUT_S = 30.0
 PROBE_CEILING_BYTES = 1024 * 1024
@@ -18,7 +18,7 @@ VERSION_CEILING_BYTES = 64 * 1024
 PROBE_ENTRIES = (
     "format=format_name,start_time,duration"
     ":stream=index,codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,"
-    "start_time,duration"
+    "start_time,duration,time_base"
     ":stream_disposition=attached_pic"
     ":stream_side_data=rotation"
 )
@@ -37,7 +37,8 @@ class VideoInfo:
     `fps` is the larger of the stream's nominal and average rates.
     `video_stream` and `audio_stream` are the stream indexes a read decodes; `audio_stream` is
     None when the file has no audio. `video_start_s` and `audio_start_s` are where those streams
-    start; each is `start_s` when ffprobe states none.
+    start; each is `start_s` when ffprobe states none. `time_base_s` is the video stream's time
+    base, the step between two of its timestamps, in seconds; 0 when unknown.
     `duration_s` is None when neither the container nor the video stream states one.
     """
 
@@ -53,6 +54,7 @@ class VideoInfo:
     audio_stream: int | None = None
     video_start_s: float = 0.0
     audio_start_s: float = 0.0
+    time_base_s: float = 0.0
 
     @property
     def end_s(self) -> float | None:
@@ -95,6 +97,11 @@ def probe(path: Path, ffprobe: str, *, deadline_s: float | None = None) -> Video
         report = json.loads(stdout)
     except json.JSONDecodeError as error:
         raise ValueError(f"{path} could not be read: ffprobe gave no metadata") from error
+    return video_info(report, path)
+
+
+def video_info(report: dict[str, object], path: Path) -> VideoInfo:
+    """What the ffprobe JSON `report` on `path` says the file holds; ValueError without video."""
     streams = report.get("streams", [])
     video = next((s for s in streams if is_main_video(s)), None)
     if video is None:
@@ -120,6 +127,7 @@ def probe(path: Path, ffprobe: str, *, deadline_s: float | None = None) -> Video
         audio_stream=None if audio is None else int(audio["index"]),
         video_start_s=float(video.get("start_time") or start_s),
         audio_start_s=start_s if audio is None else float(audio.get("start_time") or start_s),
+        time_base_s=float(_fraction(video, "time_base") or 0),
     )
 
 
@@ -164,12 +172,12 @@ def stream_rotation(video: dict[str, object]) -> int:
 
 def frame_rate(video: dict[str, object]) -> float:
     """The larger of a video stream's nominal and average frames per second; 0 when unknown."""
-    rates = [rate for key in ("r_frame_rate", "avg_frame_rate") if (rate := _rate(video, key))]
+    rates = [rate for key in ("r_frame_rate", "avg_frame_rate") if (rate := _fraction(video, key))]
     return float(max(rates, default=0))
 
 
-def _rate(video: dict[str, object], key: str) -> Fraction | None:
-    """The rate `key` of a stream as a fraction, or None when it is missing or zero."""
+def _fraction(video: dict[str, object], key: str) -> Fraction | None:
+    """The fraction `key` of a stream, a rate or a time base, or None when it is missing or zero."""
     numerator, _, denominator = str(video.get(key) or "0/0").partition("/")
     if not (numerator.isdigit() and denominator.isdigit()) or "0" in {numerator, denominator}:
         return None
@@ -179,9 +187,12 @@ def _rate(video: dict[str, object], key: str) -> Fraction | None:
 def ffmpeg_version(ffmpeg: str, *, deadline_s: float) -> tuple[int, int] | None:
     """Major and minor version of the ffmpeg at `ffmpeg`, read once per path; None when unknown.
 
-    A lookup must finish by `deadline_s`, a `time.monotonic` time.
+    The lookup, and the wait for another thread's lookup, end by `deadline_s`, a `time.monotonic`
+    time, or raise ProcessTimeoutError.
     """
-    with _version_lock:
+    if not _version_lock.acquire(timeout=max(0.0, deadline_s - time.monotonic())):
+        raise ProcessTimeoutError(f"the version of {ffmpeg} could not be read in time")
+    try:
         if ffmpeg not in _versions:
             stdout, _ = run(
                 [ffmpeg, "-version"],
@@ -191,6 +202,8 @@ def ffmpeg_version(ffmpeg: str, *, deadline_s: float) -> tuple[int, int] | None:
             )
             _versions[ffmpeg] = parse_version(stdout.decode("utf-8", errors="replace"))
         return _versions[ffmpeg]
+    finally:
+        _version_lock.release()
 
 
 def parse_version(text: str) -> tuple[int, int] | None:
