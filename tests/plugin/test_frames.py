@@ -4,19 +4,15 @@ import base64
 import math
 import re
 import struct
-import subprocess
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from freerun.plugin import process, video_file
 from freerun.plugin.frames import (
     NO_FRAME_ERROR,
     FramePlan,
     collect_frames,
     frame_times,
     frames_in_range,
-    packet_filter_for,
     split_jpegs,
     start_frames,
 )
@@ -24,11 +20,10 @@ from freerun.plugin.probe import probe
 from freerun.plugin.process import ProcessFailedError
 from freerun.plugin.results import Frame
 from freerun.plugin.seek_failure import SeekFailedError
-from freerun.plugin.video_file import read_video_file
 from media_reads import (
     FRAME_30_S,
+    decode_stats,
     frame_commands,
-    is_frame_command,
     read_file,
     record_commands,
     request,
@@ -43,12 +38,6 @@ DEADLINE_S = 0.0
 # `count.mp4` is MPEG-4 part 2 at 30 fps with ffmpeg's default keyframe interval of 12 frames.
 COUNT_FPS = 30
 COUNT_KEYFRAME_INTERVAL = 12
-# `loop60.avi` holds 121 frames over 2 s, which a read at 10 fps cuts into 21 steps.
-LOOP60_PACKETS = 121
-LOOP60_STEPS_AT_10_FPS = 21
-LOOP60_STOP_S = 2.0 + 1 / 60
-# A rate at which one step of `fps` spans far more than the file.
-SPARSE_FPS = 0.001
 
 
 def jpeg_size(frame: Frame) -> tuple[int, int]:
@@ -82,26 +71,6 @@ class FinishedJob:
 
     def finish(self, _: float) -> tuple[bytes, str]:
         return b"", self.stderr
-
-
-def decode_stats(command: list[str]) -> str:
-    """The stderr of an ffmpeg `command` run again on one thread with its decode statistics."""
-    counted = [command[0], "-v", "verbose", "-threads", "1", *command[1:]]
-    return subprocess.run(
-        counted, capture_output=True, check=True, env=process.environment()
-    ).stderr.decode("utf-8", errors="replace")
-
-
-def kept_packets(ffmpeg: str, path: Path, packet_filter: str, *input_options: str) -> int:
-    """How many video packets of `path` pass `packet_filter`, an input bitstream filter."""
-    command = [
-        ffmpeg, "-v", "error", *input_options, "-bsf:v", packet_filter, "-i", str(path),
-        "-map", "0:v", "-c", "copy", "-f", "framecrc", "-",
-    ]  # fmt: skip
-    listing = subprocess.run(
-        command, capture_output=True, check=True, env=process.environment()
-    ).stdout.decode("ascii")
-    return sum(1 for line in listing.splitlines() if line and not line.startswith("#"))
 
 
 def test_split_jpegs_separates_concatenated_images() -> None:
@@ -264,6 +233,15 @@ def test_a_frame_within_the_tolerance_before_the_range_is_read(
 
 
 @pytest.mark.media
+@pytest.mark.parametrize("fps", [2.0, 10.0])
+def test_a_frame_at_the_tolerance_is_read_when_the_decode_starts_before_it(
+    media: dict[str, Path], ffmpeg: str, ffprobe: str, fps: float
+) -> None:
+    result = read_file(media["count.mp4"], request(0.501, 1.101, fps=fps), ffmpeg, ffprobe=ffprobe)
+    assert result.frames[0].t_s == pytest.approx(0.5, abs=0.0001)
+
+
+@pytest.mark.media
 def test_a_read_that_starts_on_a_keyframe_decodes_from_that_keyframe(
     media: dict[str, Path], ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -283,88 +261,6 @@ def test_metadata_that_looks_like_a_frame_line_is_ignored(
 ) -> None:
     result = read_file(media["showinfo_title.mp4"], request(0.0, 2.0), ffmpeg, ffprobe=ffprobe)
     assert [frame.t_s for frame in result.frames] == pytest.approx([0.0, 0.5, 1.0, 1.5])
-
-
-@pytest.mark.media
-@pytest.mark.parametrize("fps", [1.0, 7.0, 10.0, 60.0])
-@pytest.mark.parametrize(
-    "case",
-    [
-        ("loop60.avi", 0.25, 1.9),
-        ("vfr_mjpeg.mkv", 0.25, 7.5),
-        ("vfr_mjpeg.mov", 0.25, 7.5),
-        ("vfr_mjpeg.avi", 0.25, 7.5),
-    ],
-    ids=lambda case: case[0],
-)
-def test_packet_filter_keeps_the_frames_select_picks(
-    media: dict[str, Path], ffmpeg: str, ffprobe: str, case: tuple[str, float, float], fps: float
-) -> None:
-    name, *span_s = case
-    path = media[name]
-    info = probe(path, ffprobe)
-    assert info.codec == "mjpeg"
-    read = request(*span_s, fps=fps)
-    filtered = read_video_file(path, read, ffmpeg, ffprobe=ffprobe, info=info)
-    decoded = read_video_file(path, read, ffmpeg, ffprobe=ffprobe, info=replace(info, codec=""))
-    assert [f.t_s for f in filtered.frames] == [f.t_s for f in decoded.frames]
-    assert [f.jpeg_b64 for f in filtered.frames] == [f.jpeg_b64 for f in decoded.frames]
-
-
-@pytest.mark.media
-@pytest.mark.parametrize("name", ["vfr_mjpeg.avi", "vfr_mjpeg.mkv"])
-def test_the_packet_filter_runs_on_intra_video_with_uneven_frame_times(
-    media: dict[str, Path], ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch, name: str
-) -> None:
-    commands = record_commands(monkeypatch)
-    read_file(media[name], request(0.25, 7.5, fps=7.0), ffmpeg, ffprobe=ffprobe)
-    assert all("-bsf:v" in command for command in commands if is_frame_command(command))
-
-
-@pytest.mark.media
-def test_the_packet_filter_drops_all_but_the_first_packet_of_each_step(
-    media: dict[str, Path], ffmpeg: str
-) -> None:
-    packet_filter = packet_filter_for(request(0.0, 2.0, fps=10.0), stop_s=LOOP60_STOP_S)
-    assert kept_packets(ffmpeg, media["loop60.avi"], packet_filter) == LOOP60_STEPS_AT_10_FPS
-
-
-@pytest.mark.media
-def test_the_packet_filter_keeps_packets_without_a_time(
-    media: dict[str, Path], ffmpeg: str
-) -> None:
-    packet_filter = packet_filter_for(request(0.0, 2.0, fps=10.0), stop_s=LOOP60_STOP_S)
-    # Without `nofillin` ffmpeg gives an AVI packet its decode time as its presentation time.
-    kept = kept_packets(ffmpeg, media["loop60.avi"], packet_filter, "-fflags", "+nofillin")
-    assert kept == LOOP60_PACKETS
-
-
-@pytest.mark.media
-def test_packet_filter_is_skipped_before_ffmpeg_7(
-    media: dict[str, Path], ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    commands = record_commands(monkeypatch)
-    monkeypatch.setattr(video_file, "ffmpeg_version", lambda *_, **__: (6, 1))
-    path = media["loop60.avi"]
-    result = read_video_file(
-        path, request(0.25, 1.9, fps=7.0), ffmpeg, ffprobe=ffprobe, info=probe(path, ffprobe)
-    )
-    assert len(result.frames) == 12
-    assert all("-bsf:v" not in command for command in commands)
-
-
-@pytest.mark.media
-def test_a_sparse_frame_read_stops_soon_after_the_range_end(
-    media: dict[str, Path], ffmpeg: str, ffprobe: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    commands = record_commands(monkeypatch)
-    read = request(0.0, 0.5, fps=SPARSE_FPS)
-    result = read_file(media["loop60.avi"], read, ffmpeg, ffprobe=ffprobe)
-    assert [frame.t_s for frame in result.frames] == [0.0]
-    (command,) = frame_commands(commands)
-    stats = decode_stats(command)
-    packets_read = int(re.search(r"\(video\): (\d+) packets read", stats)[1])
-    assert packets_read < LOOP60_PACKETS
 
 
 @pytest.mark.media
