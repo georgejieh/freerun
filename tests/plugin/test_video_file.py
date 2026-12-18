@@ -4,13 +4,17 @@ The seeks of a read are tested in `test_video_file_seeks.py`, the seeks that fol
 decode in `test_video_file_reseeks.py`, and its audio in `test_video_file_audio.py`.
 """
 
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from freerun.plugin import frames, process, video_file
+from freerun.plugin import probe as probe_module
 from freerun.plugin.probe import VideoInfo, probe
+from freerun.plugin.process import ProcessTimeoutError
+from freerun.plugin.results import Frame
 from freerun.plugin.video_file import read_video_file
 from media_reads import (
     FRAME_30_S,
@@ -25,6 +29,8 @@ from media_reads import (
 INFO = VideoInfo(
     duration_s=1.0, width=320, height=180, fps=30.0, start_s=0.0, rotation=0, audio_stream=1
 )
+# Enough for a version lookup that waits on a lock to give up, well before the read's own limit.
+VERSION_WAIT_S = 0.05
 
 
 @pytest.mark.media
@@ -203,3 +209,38 @@ def test_every_process_of_a_read_shares_one_deadline(
     assert len(deadlines_s) >= 4
     assert len(set(deadlines_s)) == 1
     assert started_s <= deadlines_s[0] - video_file.READ_TIMEOUT_S <= finished_s
+
+
+@pytest.mark.parametrize(
+    ("info", "first_s", "note_count"),
+    [
+        (replace(INFO, fps=90_000.0, average_fps=30.0), 0.026, 0),
+        (replace(INFO, fps=90_000.0, average_fps=30.0), 0.04, 1),
+        (INFO, 0.026, 0),
+        (INFO, 0.04, 1),
+    ],
+    ids=["jittered, one frame", "jittered, later", "average unknown, one frame", "later"],
+)
+def test_a_first_frame_is_late_after_one_frame_interval_of_the_average_rate(
+    info: VideoInfo, first_s: float, note_count: int
+) -> None:
+    notes = video_file._frame_notes((Frame(t_s=first_s, jpeg_b64=""),), (0.0, 1.0), info)
+    assert len(notes) == note_count
+
+
+def test_a_version_lookup_that_waits_past_the_deadline_gives_the_read_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = threading.Lock()
+    monkeypatch.setattr(probe_module, "_version_lock", lock)
+    monkeypatch.setattr(probe_module, "_versions", {})
+    deadline_s = time.monotonic() + VERSION_WAIT_S
+    with lock, pytest.raises(ProcessTimeoutError, match=r"took longer than 30 s to read; read a "):
+        read_video_file(
+            Path("clip.mp4"),
+            request(),
+            "ffmpeg",
+            ffprobe="ffprobe",
+            info=INFO,
+            deadline_s=deadline_s,
+        )

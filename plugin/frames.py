@@ -21,6 +21,8 @@ INTRA_CODECS = frozenset(
 )
 # Input bitstream filters need ffmpeg 7.0 or later.
 PACKET_FILTER_MIN_VERSION = (7, 0)
+# `-enc_time_base filter` needs ffmpeg 6.1 or later.
+FILTER_TIME_BASE_MIN_VERSION = (6, 1)
 # What ffmpeg 7.0 and later write when a read has no frame to encode.
 NO_FRAME_ERROR = "Could not open encoder before EOF"
 JPEG_BOUNDARY = b"\xff\xd9\xff\xd8"
@@ -40,11 +42,13 @@ class FramePlan:
     """How the frame read runs: where it seeks to, in file time, and whether it drops packets.
 
     `timeout_advice` is what the error tells the model when the read runs out of time.
+    `has_filter_time_base` is whether the encoder takes the time base of the filters' output.
     """
 
     seek_s: float
     can_drop_packets: bool
     timeout_advice: str
+    has_filter_time_base: bool = False
 
 
 # Over 50 lines: one ffmpeg command, whose options the docstring explains together.
@@ -62,7 +66,9 @@ def start_frames(
     `SELECT_TOLERANCE_S` before it. The end of `trim` lies one frame interval past the range's
     end: in a container whose time base is one frame, such as AVI, it is rounded to a frame time,
     which can drop a frame that starts less than a frame before it. `select` ends the range. The
-    process also writes the first frame that reaches `select`, wherever that frame lies.
+    process also writes the first frame that reaches `select`, wherever that frame lies. When the
+    plan allows, the encoder keeps the filters' time base: its default, one frame of the stream's
+    rate, can fail a read of frames that lie closer together than that.
     """
     start_s, end_s = request.start_s, request.end_s
     frame_interval_s = 1 / info.fps if info.fps > 0 else 0.0
@@ -72,6 +78,7 @@ def start_frames(
     )
     offset_s = round(plan.seek_s - info.start_s, 6)
     seek = ["-noaccurate_seek", "-ss", f"{offset_s:.6f}"] if offset_s > 0 else []
+    time_base = ["-enc_time_base", "filter"] if plan.has_filter_time_base else []
     command = [
         ffmpeg,
         "-hide_banner",
@@ -88,6 +95,7 @@ def start_frames(
         frame_filter(request, stop_s=stop_s),
         "-fps_mode",
         "passthrough",
+        *time_base,
         "-f",
         "image2pipe",
         "-c:v",
@@ -103,6 +111,11 @@ def start_frames(
         limit_bytes=frame_count * FRAME_CEILING_BYTES,
         label=str(path),
     )
+
+
+def has_filter_time_base(version: tuple[int, int] | None) -> bool:
+    """Whether ffmpeg `version` can give the encoder the filters' time base: 6.1 or later."""
+    return version is not None and version >= FILTER_TIME_BASE_MIN_VERSION
 
 
 def can_drop_packets(info: VideoInfo, version: tuple[int, int] | None) -> bool:

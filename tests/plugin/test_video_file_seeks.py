@@ -5,7 +5,7 @@ import shutil
 from pathlib import Path
 
 import pytest
-from freerun.plugin import video_file
+from freerun.plugin import frame_seeks, video_file
 from freerun.plugin.probe import probe
 from freerun.plugin.process import ProcessFailedError, ProcessTimeoutError
 from freerun.plugin.read_request import ReadRequest
@@ -117,7 +117,7 @@ def test_a_read_whose_keyframe_listing_fails_decodes_from_the_file_start(
 ) -> None:
     path = media["gop5.ts"]
     info = probe(path, ffprobe)
-    monkeypatch.setattr(video_file, "keyframe_before", failing_keyframe_listing)
+    monkeypatch.setattr(frame_seeks, "keyframe_before", failing_keyframe_listing)
     commands = record_commands(monkeypatch)
     start_s = info.start_s + 7.0
     result = read_video_file(
@@ -134,7 +134,7 @@ def test_a_read_whose_keyframe_listing_fails_says_so_when_it_runs_out_of_time(
 ) -> None:
     path = media["gop5.ts"]
     info = probe(path, ffprobe)
-    monkeypatch.setattr(video_file, "keyframe_before", failing_keyframe_listing)
+    monkeypatch.setattr(frame_seeks, "keyframe_before", failing_keyframe_listing)
     timeout = ProcessTimeoutError("ffmpeg took long")
     monkeypatch.setattr(video_file, "collect_frames", failing_then(timeout, timeout))
     start_s = info.start_s + 7.0

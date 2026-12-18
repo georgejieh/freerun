@@ -1,14 +1,18 @@
 """Tests for the audio of a video file read: where its stream starts, and failed audio seeks."""
 
+import subprocess
+import sys
 import threading
 import time
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from freerun.plugin import video_file
+from freerun.plugin import packets, video_file
+from freerun.plugin.frames import INTRA_TIMEOUT_ADVICE
 from freerun.plugin.probe import VideoInfo, probe
-from freerun.plugin.process import ProcessFailedError, ProcessTimeoutError
+from freerun.plugin.process import ChildProcess, ProcessFailedError, ProcessTimeoutError
+from freerun.plugin.read_request import ReadSource
 from freerun.plugin.video_file import read_video_file
 from media_reads import (
     SEEK_FAILED_LINE,
@@ -28,6 +32,12 @@ INFO = VideoInfo(
 )
 # Long enough for a read whose processes finish at once; a read that waits out its deadline fails.
 SHORT_READ_S = 3.0
+# A deadline the tests of cancellation must end well before.
+LONG_READ_S = 10.0
+# Both reads of a test run past this deadline.
+EXPIRING_READ_S = 0.3
+# A process that runs until it is stopped.
+SLEEPER = [sys.executable, "-c", "import time; time.sleep(60)"]
 SMALLEST_JPEG = b"\xff\xd8\xff\xd9"
 
 
@@ -171,7 +181,7 @@ def test_a_stream_starts_at_the_later_of_the_probe_and_the_first_packet(
 ) -> None:
     monkeypatch.setattr(video_file, "first_packet_s", lambda *_, **__: first_packet_s)
     info = replace(INFO, start_s=1.0, audio_start_s=1.0)
-    source = video_file._Source(Path("clip.mp4"), info, "ffmpeg", "ffprobe", None, 0.0)
+    source = ReadSource(Path("clip.mp4"), info, "ffmpeg", "ffprobe", None, 0.0)
     assert video_file._stream_start_s(source, FailedJob(""), info.audio_start_s) == expected_s
 
 
@@ -253,3 +263,82 @@ def test_a_failed_frame_read_stops_the_audio_read(
     with pytest.raises(ProcessFailedError):
         read_video_file(path, read, ffmpeg, ffprobe=ffprobe, info=info)
     assert not audio.has_timed_out
+
+
+class AudioFailingAfter:
+    """An audio process that exits with an error once `event` is set."""
+
+    def __init__(self, event: threading.Event) -> None:
+        self.event = event
+
+    def finish(self, deadline_s: float) -> tuple[bytes, str]:
+        if not self.event.wait(max(0.0, deadline_s - time.monotonic())):
+            raise ProcessTimeoutError("the audio process waited for its event")
+        raise ProcessFailedError("clip.ts could not be read: audio broke", "audio broke\n")
+
+    def close(self) -> None:
+        """Nothing to stop."""
+
+
+@pytest.mark.parametrize("container", ["mpegts", "mpeg"])
+def test_a_failed_audio_read_stops_the_keyframe_listing(
+    monkeypatch: pytest.MonkeyPatch, container: str
+) -> None:
+    started: list[subprocess.Popen[bytes]] = []
+    real_popen = subprocess.Popen
+
+    def recording_popen(command: list[str], **options: object) -> subprocess.Popen[bytes]:
+        started.append(real_popen(command, **options))
+        return started[-1]
+
+    listing_has_started = threading.Event()
+
+    def start_listing(*_: object) -> ChildProcess:
+        listing = ChildProcess(SLEEPER, limit_bytes=1024, label="clip.ts")
+        listing_has_started.set()
+        return listing
+
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
+    monkeypatch.setattr(packets, "start_listing", start_listing)
+    monkeypatch.setattr(video_file, "start_frames", lambda *_: UntilStoppedJob())
+    audio = AudioFailingAfter(listing_has_started)
+    monkeypatch.setattr(video_file, "start_audio", lambda *_, **__: audio)
+    monkeypatch.setattr(video_file, "ffmpeg_version", lambda *_, **__: (9, 0))
+    monkeypatch.setattr(video_file, "READ_TIMEOUT_S", LONG_READ_S)
+    info = replace(INFO, duration_s=60.0, container=container, audio_start_s=0.5, video_start_s=0.5)
+    read = request(20.0, 21.0, fps=1.0, has_audio=True)
+    started_s = time.monotonic()
+    with pytest.raises(ProcessFailedError, match="audio broke"):
+        read_video_file(Path("clip.ts"), read, "ffmpeg", ffprobe="ffprobe", info=info)
+    assert time.monotonic() - started_s < LONG_READ_S / 2
+    assert started
+    assert all(process.returncode is not None for process in started)
+
+
+class StoppedLateJob:
+    """A frame process that ends only when it is stopped, then fails."""
+
+    def __init__(self) -> None:
+        self.is_stopped = threading.Event()
+
+    def finish(self, _: float) -> tuple[bytes, str]:
+        self.is_stopped.wait(LONG_READ_S)
+        raise ProcessFailedError("clip.avi could not be read: the process was stopped", "")
+
+    def close(self) -> None:
+        self.is_stopped.set()
+
+
+def test_a_frame_read_stopped_after_its_deadline_keeps_its_timeout_advice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(video_file, "start_frames", lambda *_: StoppedLateJob())
+    monkeypatch.setattr(video_file, "start_audio", lambda *_, **__: UntilStoppedJob())
+    monkeypatch.setattr(video_file, "ffmpeg_version", lambda *_, **__: (9, 0))
+    info = replace(INFO, codec="mjpeg", container="avi", audio_start_s=0.5, video_start_s=0.5)
+    read = request(0.2, 0.8, fps=1.0, has_audio=True)
+    deadline_s = time.monotonic() + EXPIRING_READ_S
+    with pytest.raises(ProcessTimeoutError, match=f"to read; {INTRA_TIMEOUT_ADVICE}$"):
+        read_video_file(
+            Path("clip.avi"), read, "ffmpeg", ffprobe="ffprobe", info=info, deadline_s=deadline_s
+        )

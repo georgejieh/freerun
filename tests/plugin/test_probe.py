@@ -24,6 +24,8 @@ from freerun.plugin.process import ProcessTimeoutError
 # How long a version lookup that waits for another may take, and how long the test waits for it.
 LOOKUP_DEADLINE_S = 0.05
 LOOKUP_WAIT_S = 5.0
+# The average rate ffprobe gives `paused.mp4`, whose bursts at 30 fps alternate with pauses.
+PAUSED_AVERAGE_FPS = 120 / 11
 
 
 @pytest.mark.media
@@ -238,3 +240,50 @@ def test_a_version_lookup_that_waits_for_another_ends_at_its_deadline(
     lookup.join()
     assert not is_waiting
     assert errors
+
+
+class WatchedLock:
+    """A lock that says when a thread starts to wait for it."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.is_awaited = threading.Event()
+
+    def acquire(self, *, blocking: bool = True, timeout: float = -1) -> bool:
+        if blocking and timeout > 0:
+            self.is_awaited.set()
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+
+def test_a_version_lookup_waits_for_another_that_ends_in_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = WatchedLock()
+    monkeypatch.setattr(probe_module, "_version_lock", lock)
+    monkeypatch.setattr(probe_module, "_versions", {"ffmpeg": (9, 0)})
+    versions: list[tuple[int, int] | None] = []
+
+    def look_up() -> None:
+        try:
+            versions.append(ffmpeg_version("ffmpeg", deadline_s=time.monotonic() + LOOKUP_WAIT_S))
+        except ProcessTimeoutError:
+            versions.append(None)
+
+    lookup = threading.Thread(target=look_up)
+    lock.acquire()
+    lookup.start()
+    has_waited = lock.is_awaited.wait(LOOKUP_WAIT_S)
+    lock.release()
+    lookup.join(LOOKUP_WAIT_S)
+    assert has_waited, "the lookup never waited for the lock"
+    assert versions == [(9, 0)]
+
+
+@pytest.mark.media
+def test_the_average_frame_rate_is_recorded(media: dict[str, Path], ffprobe: str) -> None:
+    info = probe(media["paused.mp4"], ffprobe)
+    assert info.fps == pytest.approx(30.0)
+    assert info.average_fps == pytest.approx(PAUSED_AVERAGE_FPS, rel=0.01)

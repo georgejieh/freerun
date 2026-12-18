@@ -1,9 +1,11 @@
-"""A read of frames and audio, checked and clamped from the model's tool arguments."""
+"""A read of frames and audio, checked and clamped from the model's tool arguments, and its file."""
 
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 
+from .probe import VideoInfo
 from .settings import Settings
 
 MIN_SIZE = 128
@@ -26,6 +28,22 @@ class ReadRequest:
     crop: tuple[float, float, float, float] | None
     has_frames: bool
     has_audio: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ReadSource:
+    """The file a read decodes, its probe result, the tools that read it and the read's deadline.
+
+    `version` is ffmpeg's major and minor version, None when unknown. `deadline_s` is the
+    `time.monotonic` time by which every process of the read must finish.
+    """
+
+    path: Path
+    info: VideoInfo
+    ffmpeg: str
+    ffprobe: str
+    version: tuple[int, int] | None
+    deadline_s: float
 
 
 def parse_read_args(
