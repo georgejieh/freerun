@@ -9,7 +9,7 @@
       "initial-version": "0.1.0",
       "pull-request-title-pattern": "chore: release ${version}",
       "extra-files": [
-        "plugin.yaml"
+        {"type": "generic", "path": "plugin.yaml"}
       ]
     }
   }
