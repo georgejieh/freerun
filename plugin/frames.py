@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .frame_log import (
+    DECODE_ERROR_RATE_PATTERN,
     FILTERS_FAILED_AT_END,
     SHOWINFO_PATTERN,
     SHOWINFO_TIME_BASE,
@@ -295,14 +296,15 @@ def collect_frames(
     """What the process reading `path` wrote, each frame with its time from the `showinfo` lines.
 
     The process must finish by `deadline_s`, a `time.monotonic` time. A process that writes no
-    frame gives none. From ffmpeg 7.0 such a process can fail, and the failure counts as no frame
-    when `showinfo` logged its time base, since a filter that fails before `showinfo` stops ffmpeg
-    before that line, or when the filters failed to set up at the end of the input, which ffmpeg
-    does only when no frame reached them. When `range_start_s` is given and the first frame shows
-    that `can_miss_frames` holds for a range starting then, the process is stopped there, and the
-    decode has that frame's time and no frames. Raises SeekFailedError when ffmpeg could not seek
-    to the read's start, and ProcessFailedError with ffmpeg's reason when a filter could not be
-    set up or the video's pixel format is unknown.
+    frame gives none, and can also fail. The failure counts as no frame in two cases: from ffmpeg
+    7.0 when `showinfo` logged its time base, since a filter that fails before `showinfo` stops
+    ffmpeg before that line, and from 6.1 when the filters failed to set up at the end of the
+    input, which ffmpeg does only when no frame reached them. When `range_start_s` is given and
+    the first frame shows that `can_miss_frames` holds for a range starting then, the process is
+    stopped there, and the decode has that frame's time and no frames. Raises SeekFailedError when
+    ffmpeg could not seek to the read's start, and ProcessFailedError with ffmpeg's reason when a
+    filter could not be set up, the video's pixel format is unknown or too many frames could not
+    be decoded.
     """
     if range_start_s is not None:
         stopped = _stopped_after_first_frame(job, path, range_start_s, deadline_s)
@@ -311,25 +313,7 @@ def collect_frames(
     try:
         data, stderr = job.finish(deadline_s)
     except ProcessFailedError as error:
-        check_seek(error.stderr, path)
-        if FILTERS_FAILED_AT_END.search(error.stderr):
-            return FrameDecode((), has_packets=has_packets(error.stderr))
-        reason = filter_failure(error.stderr)
-        if reason is not None:
-            message = f"{path} could not be read at this crop and size: {reason}"
-            raise ProcessFailedError(message, error.stderr) from error
-        unknown_format = UNKNOWN_FORMAT_PATTERN.search(error.stderr)
-        if unknown_format is not None:
-            message = (
-                f"{path} could not be read: no video frame reached the filters, and ffmpeg could "
-                f"not determine the video's pixel format: {unknown_format[1]}"
-            )
-            raise ProcessFailedError(message, error.stderr) from error
-        is_set_up = SHOWINFO_TIME_BASE.search(error.stderr) is not None
-        is_empty = NO_FRAME_ERROR in error.stderr and not SHOWINFO_PATTERN.search(error.stderr)
-        if is_set_up and is_empty:
-            return FrameDecode((), has_packets=has_packets(error.stderr))
-        raise
+        return _decode_without_frames(error, path)
     check_seek(stderr, path)
     times_s = frame_times(stderr)
     images = split_jpegs(data)
@@ -342,6 +326,38 @@ def collect_frames(
     time_base = showinfo_time_base(stderr)
     time_base_s = 0.0 if time_base is None else time_base[0] / time_base[1]
     return FrameDecode(frames, time_base_s, has_packets=has_packets(stderr))
+
+
+def _decode_without_frames(error: ProcessFailedError, path: Path) -> FrameDecode:
+    """The decode of a process that failed after writing no frame; raises when it failed otherwise.
+
+    Raises SeekFailedError or ProcessFailedError as `collect_frames` does.
+    """
+    check_seek(error.stderr, path)
+    if FILTERS_FAILED_AT_END.search(error.stderr):
+        return FrameDecode((), has_packets=has_packets(error.stderr))
+    reason = filter_failure(error.stderr)
+    if reason is not None:
+        message = f"{path} could not be read at this crop and size: {reason}"
+        raise ProcessFailedError(message, error.stderr) from error
+    unknown_format = UNKNOWN_FORMAT_PATTERN.search(error.stderr)
+    if unknown_format is not None:
+        message = (
+            f"{path} could not be read: no video frame reached the filters, and ffmpeg could "
+            f"not determine the video's pixel format: {unknown_format[1]}"
+        )
+        raise ProcessFailedError(message, error.stderr) from error
+    is_set_up = SHOWINFO_TIME_BASE.search(error.stderr) is not None
+    is_empty = NO_FRAME_ERROR in error.stderr and not SHOWINFO_PATTERN.search(error.stderr)
+    if is_set_up and is_empty:
+        return FrameDecode((), has_packets=has_packets(error.stderr))
+    decode_errors = DECODE_ERROR_RATE_PATTERN.search(error.stderr)
+    if decode_errors is not None:
+        message = (
+            f"{path} could not be read: too many frames could not be decoded: {decode_errors[1]}"
+        )
+        raise ProcessFailedError(message, error.stderr) from error
+    raise error
 
 
 def _stopped_after_first_frame(

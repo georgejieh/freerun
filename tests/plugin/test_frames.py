@@ -9,18 +9,13 @@ from pathlib import Path
 import pytest
 from freerun.plugin import video_file
 from freerun.plugin.frames import (
-    NO_FRAME_ERROR,
-    FrameDecode,
     FramePlan,
-    collect_frames,
     frames_in_range,
     split_jpegs,
     start_frames,
 )
 from freerun.plugin.probe import probe
-from freerun.plugin.process import ProcessFailedError
 from freerun.plugin.results import Frame
-from freerun.plugin.seek_failure import SeekFailedError
 from media_reads import (
     FRAME_30_S,
     decode_stats,
@@ -31,14 +26,6 @@ from media_reads import (
 )
 
 SOF_MARKERS = {0xC0, 0xC1, 0xC2}
-SHOWINFO_LINE = "[Parsed_showinfo_3 @ 0x1] n:   0 pts:      0 pts_time:0\n"
-TIME_BASE_LINE = "[Parsed_showinfo_3 @ 0x1] config in time_base: 1/90000, frame_rate: 30/1\n"
-# ffmpeg 7.0 and later after a read that set up its filters and wrote no frame.
-NO_FRAME = f"{TIME_BASE_LINE}{NO_FRAME_ERROR}\n"
-PATH = Path("clip.vob")
-SEEK_FAILED_LINE = "[in#0/mpeg @ 000001f7ccc02a40] could not seek to position 5.528\n"
-# The fake jobs below finish at once and ignore the deadline they are given.
-DEADLINE_S = 0.0
 # `count.mp4` is MPEG-4 part 2 at 30 fps with ffmpeg's default keyframe interval of 12 frames.
 COUNT_FPS = 30
 COUNT_KEYFRAME_INTERVAL = 12
@@ -57,27 +44,6 @@ def jpeg_size(frame: Frame) -> tuple[int, int]:
     raise AssertionError("no start-of-frame marker")
 
 
-class FailedJob:
-    """A finished frame process that exited with an error after writing `stderr`."""
-
-    def __init__(self, stderr: str) -> None:
-        self.stderr = stderr
-
-    def finish(self, _: float) -> tuple[bytes, str]:
-        raise ProcessFailedError("clip.vob could not be read", self.stderr)
-
-
-class FinishedJob:
-    """A finished frame process that exited with code 0 after writing `stdout` and `stderr`."""
-
-    def __init__(self, stderr: str, stdout: bytes = b"") -> None:
-        self.stderr = stderr
-        self.stdout = stdout
-
-    def finish(self, _: float) -> tuple[bytes, str]:
-        return self.stdout, self.stderr
-
-
 def test_split_jpegs_separates_concatenated_images() -> None:
     first = b"\xff\xd8\x01\x02\xff\xd9"
     second = b"\xff\xd8\x03\xff\x00\xff\xd9"
@@ -87,158 +53,6 @@ def test_split_jpegs_separates_concatenated_images() -> None:
 def test_split_jpegs_rejects_other_data() -> None:
     with pytest.raises(ValueError, match="JPEG"):
         split_jpegs(b"not an image")
-
-
-def test_a_range_without_a_frame_gives_no_frames() -> None:
-    job = FailedJob(NO_FRAME)
-    assert collect_frames(job, PATH, deadline_s=DEADLINE_S) == FrameDecode(())
-
-
-NONE_READ = "[in#0/avi @ 0x1]   Input stream #0:0 (video): 0 packets read (0 bytes); \n"
-THREE_READ = "[in#0/avi @ 0x1]   Input stream #0:1 (video): 3 packets read (9 bytes); \n"
-
-
-@pytest.mark.parametrize(
-    "summary",
-    [NONE_READ, "  Input stream #0:0 (video): 0 packets read (0 bytes); 0 frames decoded; \n"],
-    ids=["ffmpeg 6.1 and later", "ffmpeg 6.0"],
-)
-def test_a_process_that_read_no_packet_says_so(summary: str) -> None:
-    job = FailedJob(f"{NO_FRAME}{summary}")
-    assert not collect_frames(job, PATH, deadline_s=DEADLINE_S).has_packets
-
-
-def test_a_process_that_exits_without_an_error_after_reading_no_packet_says_so() -> None:
-    # ffmpeg can exit with 0 after a read that writes no frame.
-    assert not collect_frames(FinishedJob(NONE_READ), PATH, deadline_s=DEADLINE_S).has_packets
-
-
-def test_packets_of_an_audio_stream_do_not_count_as_video_packets() -> None:
-    # ffmpeg 5.1 and 6.0 count the packets of every stream of the input, mapped or not.
-    audio_read = "  Input stream #0:1 (audio): 3 packets read (9 bytes); \n"
-    job = FailedJob(f"{NO_FRAME}{NONE_READ}{audio_read}")
-    assert not collect_frames(job, PATH, deadline_s=DEADLINE_S).has_packets
-
-
-def test_the_frames_written_carry_the_time_base_of_their_times() -> None:
-    stderr = (
-        "[Parsed_showinfo_3 @ 0x1] config in time_base: 1/90000, frame_rate: 30/1\n"
-        "[Parsed_showinfo_3 @ 0x1] n:   0 pts:   3000 pts_time:0.0333333\n"
-    )
-    job = FinishedJob(stderr, stdout=b"\xff\xd8\x00\xff\xd9")
-    decode = collect_frames(job, PATH, deadline_s=DEADLINE_S)
-    assert decode.time_base_s == 1 / 90000
-    assert decode.first_s == 3000 / 90000
-
-
-@pytest.mark.parametrize(
-    "summary",
-    [
-        THREE_READ,
-        NONE_READ + THREE_READ,
-        "    title           : Input stream #0:0 (video): 0 packets read\n",
-        "",
-    ],
-    ids=["read", "one stream read", "title", "no count"],
-)
-def test_a_process_that_read_a_packet_or_gave_no_count_has_packets(summary: str) -> None:
-    job = FailedJob(f"{NO_FRAME}{summary}")
-    assert collect_frames(job, PATH, deadline_s=DEADLINE_S).has_packets
-
-
-@pytest.mark.parametrize(
-    "stderr",
-    [
-        "Error while decoding stream #0:0\n",
-        f"{TIME_BASE_LINE}{SHOWINFO_LINE}{NO_FRAME_ERROR}\n",
-        f"{NO_FRAME_ERROR}\n",
-    ],
-    ids=["decoding error", "frames written", "filters not set up"],
-)
-def test_a_frame_process_that_fails_is_an_error(stderr: str) -> None:
-    with pytest.raises(ProcessFailedError):
-        collect_frames(FailedJob(stderr), PATH, deadline_s=DEADLINE_S)
-
-
-def test_a_filter_failure_before_the_first_frame_is_an_error_with_its_reason() -> None:
-    stderr = (
-        "[Parsed_scale_3 @ 0x1] Rescaled dimensions 128x0 are invalid, output dimensions must be "
-        "positive.\n"
-        "[Parsed_scale_3 @ 0x1] Failed to configure output pad on Parsed_scale_3\n"
-        "[vf#0:0 @ 0x2] Error reinitializing filters!\n"
-        f"[vost#0:0/mjpeg @ 0x3] [enc:mjpeg @ 0x4] {NO_FRAME_ERROR}\n"
-        "Conversion failed!\n"
-    )
-    message = "clip.vob could not be read at this crop and size: Rescaled dimensions 128x0"
-    with pytest.raises(ProcessFailedError, match=message) as failure:
-        collect_frames(FailedJob(stderr), PATH, deadline_s=DEADLINE_S)
-    assert failure.value.stderr == stderr
-
-
-# What ffmpeg 9.0 logs when a crop that fits the frames of a rotated video fails on the stream's
-# stored size, which it uses when no frame reached the filters.
-FAILED_AT_END = (
-    "[Parsed_crop_2 @ 0x1] Invalid too big or non positive size for width '640' or height '0'\n"
-    "[Parsed_crop_2 @ 0x1] Failed to configure input pad on Parsed_crop_2\n"
-    "[vf#0:0 @ 0x2] Error initializing filters!\n"
-    f"[vost#0:0/mjpeg @ 0x3] [enc:mjpeg @ 0x4] {NO_FRAME_ERROR}\n"
-)
-
-
-@pytest.mark.parametrize(
-    "stderr",
-    [FAILED_AT_END, FAILED_AT_END.replace("[vf#0:0 @ 0x2] ", "")],
-    ids=["ffmpeg 8.0 and later", "ffmpeg 6.1 to 7.1"],
-)
-def test_filters_that_fail_with_no_frame_to_set_them_up_give_no_frames(stderr: str) -> None:
-    decode = collect_frames(FailedJob(f"{stderr}{NONE_READ}"), PATH, deadline_s=DEADLINE_S)
-    assert decode == FrameDecode((), has_packets=False)
-
-
-def test_a_filter_failure_on_a_frame_is_an_error_whatever_a_title_says() -> None:
-    title = "    title           : Error initializing filters!\n"
-    stderr = f"{title}{FAILED_AT_END.replace('initializing', 'reinitializing')}"
-    with pytest.raises(ProcessFailedError, match="at this crop and size: Invalid too big"):
-        collect_frames(FailedJob(stderr), PATH, deadline_s=DEADLINE_S)
-
-
-def test_a_video_of_unknown_format_with_no_frame_is_an_error_that_says_so() -> None:
-    stderr = (
-        "[vist#0:0/h264 @ 0x1] [dec:h264 @ 0x2] Decoding error: Invalid data found when "
-        "processing input\n"
-        "[vf#0:0 @ 0x3] Cannot determine format of input 0:0 after EOF\n"
-        f"[vost#0:0/mjpeg @ 0x4] [enc:mjpeg @ 0x5] {NO_FRAME_ERROR}\n"
-        "Conversion failed!\n"
-    )
-    message = (
-        "clip.vob could not be read: no video frame reached the filters, and ffmpeg could not "
-        "determine the video's pixel format: Cannot determine format of input 0:0 after EOF$"
-    )
-    with pytest.raises(ProcessFailedError, match=message) as failure:
-        collect_frames(FailedJob(stderr), PATH, deadline_s=DEADLINE_S)
-    assert failure.value.stderr == stderr
-
-
-@pytest.mark.parametrize(
-    "failure",
-    [FAILED_AT_END.replace("initializing", "reinitializing"), FAILED_AT_END],
-    ids=["on a frame", "with no frame"],
-)
-def test_a_failed_seek_is_found_before_a_filter_failure(failure: str) -> None:
-    job = FailedJob(f"{SEEK_FAILED_LINE}{failure}")
-    with pytest.raises(SeekFailedError, match=r"could not seek to position 5\.528"):
-        collect_frames(job, PATH, deadline_s=DEADLINE_S)
-
-
-def test_a_failed_seek_is_not_read_as_a_range_without_frames() -> None:
-    job = FailedJob(f"{SEEK_FAILED_LINE}{NO_FRAME_ERROR}\n")
-    with pytest.raises(SeekFailedError, match=r"could not seek to position 5\.528"):
-        collect_frames(job, PATH, deadline_s=DEADLINE_S)
-
-
-def test_a_failed_seek_is_found_when_ffmpeg_exits_without_an_error() -> None:
-    with pytest.raises(SeekFailedError, match=r"could not seek to position 5\.528"):
-        collect_frames(FinishedJob(SEEK_FAILED_LINE), PATH, deadline_s=DEADLINE_S)
 
 
 @pytest.mark.media

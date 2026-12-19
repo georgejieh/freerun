@@ -155,6 +155,44 @@ def test_stream_rotation_rounds_the_angle_of_the_matrix_as_ffmpeg_does(
     assert stream_rotation({"side_data_list": [side_data]}) == expected
 
 
+MATRIX_90 = (
+    "\n00000000:            0      -65536           0"
+    "\n00000001:        65536           0           0"
+    "\n00000002:            0           0  1073741824\n"
+)
+
+
+def test_stream_rotation_passes_over_other_side_data() -> None:
+    side_data = [{}, {"side_data_type": "Content light level"}, {"displaymatrix": MATRIX_90}]
+    assert stream_rotation({"side_data_list": side_data}) == 90
+
+
+@pytest.mark.parametrize(
+    ("matrix", "side_data", "expected"),
+    [
+        ("\n00000000:            0      -65536\n", {}, 0),
+        ("\n00000000:            0      -65536\n", {"rotation": 90}, 90),
+        ("\n00000000:            0      -65536\n", {"rotation": -90}, 270),
+        ("\n00000000:            a           0           0" * 3, {"rotation": 90}, 90),
+        ("\n00000000:            a           0           0" * 3, {}, 0),
+        ("", {"rotation": 90}, 90),
+    ],
+    ids=[
+        "short",
+        "short, field",
+        "short, negative field",
+        "not a number, field",
+        "not a number",
+        "empty",
+    ],
+)
+def test_a_display_matrix_that_cannot_be_read_gives_the_rotation_field_or_none(
+    matrix: str, side_data: dict[str, object], expected: int
+) -> None:
+    entry = {"displaymatrix": matrix, **side_data}
+    assert stream_rotation({"side_data_list": [entry]}) == expected
+
+
 @pytest.mark.media
 def test_a_stream_turned_by_almost_90_degrees_reports_display_dimensions(
     ffmpeg: str, ffprobe: str, tmp_path: Path

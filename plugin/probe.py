@@ -171,13 +171,15 @@ def stream_rotation(video: dict[str, object]) -> int:
     ffmpeg rounds the angle of the stream's display matrix half away from zero, and turns the
     frames when that gives 90 or 270, either way. ffprobe's `rotation` field truncates the
     angle, so the angle comes from the matrix, and from that field only when ffprobe gives no
-    matrix.
+    matrix or a matrix this cannot read. An entry with neither gives 0.
     """
     for side_data in video.get("side_data_list") or []:
         if not isinstance(side_data, dict):
             continue
         if "displaymatrix" in side_data:
             angle = _matrix_angle(str(side_data["displaymatrix"]))
+            if angle is None:
+                angle = float(side_data.get("rotation", 0))
         elif "rotation" in side_data:
             angle = float(side_data["rotation"])
         else:
@@ -186,16 +188,22 @@ def stream_rotation(video: dict[str, object]) -> int:
     return 0
 
 
-def _matrix_angle(text: str) -> float:
+def _matrix_angle(text: str) -> float | None:
     """The counterclockwise angle in degrees of ffprobe's `displaymatrix` text.
 
     The text holds nine numbers after line offsets, three to a line. The angle is computed as
-    `av_display_rotation_get` computes it. It is 0 for a text without nine numbers and for a matrix
-    with a column of zeros, which `av_display_rotation_get` gives no angle and ffmpeg does not turn.
+    `av_display_rotation_get` computes it. It is None for a text that does not hold nine numbers,
+    and 0 for a matrix with a column of zeros, which `av_display_rotation_get` gives no angle and
+    ffmpeg does not turn.
     """
-    values = [int(number) for line in text.splitlines() for number in line.split(":")[-1].split()]
+    try:
+        values = [
+            int(number) for line in text.splitlines() for number in line.split(":")[-1].split()
+        ]
+    except ValueError:
+        return None
     if len(values) != DISPLAY_MATRIX_SIZE:
-        return 0.0
+        return None
     a, b, _, c, d = (value / FIXED_POINT_ONE for value in values[:5])
     scale_x, scale_y = math.hypot(a, c), math.hypot(b, d)
     if scale_x == 0 or scale_y == 0:
