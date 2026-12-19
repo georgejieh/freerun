@@ -1,17 +1,30 @@
 manifest_version: 2
 name: freerun
-version: 0.1.0 # x-release-please-version
-description: Lets the agent watch and listen to video files, and later your screen and apps.
+version: 0.1.0
+description: >-
+  Lets the agent watch and listen to video files, and later your screen and
+  apps.
 author: George Jieh
 license: MIT
 homepage: https://github.com/georgejieh/freerun
-requires_hermes: ">=1.0.4"
+requires_hermes: '>=1.0.4'
 provides_tools:
   - freerun_metadata
   - freerun_read
 provides_hooks:
   - pre_api_request
 config_schema:
-  read_size: {type: int, default: 768, description: "Long edge of frames in a read, in pixels (128 to 2000)"}
-  read_fps: {type: float, default: 2.0, description: "Frames per second in a read when the model does not choose"}
-  max_frames_per_read: {type: int, default: 50, description: "Most frames one read returns, at most 50; a longer range is sampled more sparsely"}
+  read_size:
+    type: int
+    default: 768
+    description: Long edge of frames in a read, in pixels (128 to 2000)
+  read_fps:
+    type: float
+    default: 2
+    description: Frames per second in a read when the model does not choose
+  max_frames_per_read:
+    type: int
+    default: 50
+    description: >-
+      Most frames one read returns, at most 50; a longer range is sampled more
+      sparsely
