@@ -290,5 +290,9 @@ def test_a_range_of_undecodable_frames_is_an_error_that_gives_the_rate(
         ffmpeg, tmp_path / "zeroed.mov", "testsrc2=size=160x120:rate=10:duration=6", MJPEG
     )
     zeroed_packets(clip, 4.0, ffprobe)
+    decode = [ffmpeg, "-v", "error", "-ss", "2", "-t", "0.5", "-i", str(clip), "-f", "null", "-"]
+    log = subprocess.run(decode, capture_output=True, text=True, check=False).stderr
+    if "Decode error rate" not in log:
+        pytest.skip("this ffmpeg build decodes the zeroed packets without stopping")
     with pytest.raises(ProcessFailedError, match="too many frames could not be decoded: Decode"):
         read_file(clip, request(2.0, 2.5, fps=10.0), ffmpeg, ffprobe=ffprobe)
