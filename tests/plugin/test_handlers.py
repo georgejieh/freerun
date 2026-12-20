@@ -246,6 +246,7 @@ def test_a_read_with_a_cold_version_cache_ends_at_its_deadline(
         clock.run(VERSION_RUN_S, deadline_of(options))
         return b"ffmpeg version 9.0.1", ""
 
+    monkeypatch.setattr(handlers, "required_tool", str)
     monkeypatch.setattr(handlers, "probe", slow_probe)
     monkeypatch.setattr(probe_module, "_versions", {})
     monkeypatch.setattr(probe_module, "run", slow_version_lookup)
@@ -272,6 +273,7 @@ def test_a_version_check_that_outlasts_the_read_ends_at_the_deadline(
         clock.run(SLOW_VERSION_RUN_S, options["deadline_s"])
         return b"ffmpeg version 9.0.1", ""
 
+    monkeypatch.setattr(handlers, "required_tool", str)
     monkeypatch.setattr(handlers, "probe", probe)
     monkeypatch.setattr(probe_module, "_versions", {})
     monkeypatch.setattr(probe_module, "run", slow_version_lookup)
