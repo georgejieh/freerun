@@ -16,6 +16,7 @@ provides_hooks:
   - post_approval_response
   - on_tool_start
   - post_tool_call
+  - post_compaction
   - on_session_finalize
   - on_session_reset
 config_schema:
