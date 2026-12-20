@@ -1,167 +1,77 @@
-"""One approval per session before freerun watches and listens."""
+"""One approval per conversation before freerun watches and listens."""
 
 import json
 import os
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
+from dataclasses import dataclass
 
 try:
     from gateway.session_context import get_session_env as session_env
 except ImportError:
     session_env = os.environ.get
 
+try:
+    from hermes_cli.plugin_session import turn_origin
+except ImportError:
+
+    def turn_origin() -> str | None:
+        """No gateway turn outside Hermes."""
+        return None
+
+
 RULE_KEY = "freerun"
-AUDIO_SOURCES = ("app", "system", "mic")
-SCREEN_AUDIO = frozenset({"system", "mic"})
-TARGET_AUDIO = frozenset({"app"})
-MAX_SESSIONS = 256
-CRON_REFUSED = (
-    "freerun does not record in scheduled jobs, because no one is there to approve it. "
-    "Ask the user to start freerun from a chat."
+PATTERN_KEY = f"plugin_rule:{RULE_KEY}"
+PROMPT = (
+    "Let freerun watch your screen and windows and listen to app audio, system audio and the "
+    "microphone? This one approval covers recording, background listening and the companion "
+    "for this conversation."
+)
+YES = frozenset({"once", "session", "always"})
+UNATTENDED_PLATFORMS = frozenset({"webhook", "msgraph_webhook"})
+UNATTENDED_TURNS = frozenset({"process_notification", "delegation_result", "kanban_wake"})
+MAX_ENTRIES = 256
+UNATTENDED = (
+    "freerun does not record when no one is there to approve it (scheduled jobs, webhooks, "
+    "turns Hermes started itself). Ask the user to start freerun from a chat."
 )
 CONSENT_REQUIRED = (
-    "freerun has not been approved in this session. Call freerun_start yourself so the user "
-    "is asked, or ask the user to type /freerun start."
+    "freerun has not been approved in this conversation. Call freerun_start yourself so the "
+    "user is asked, or ask the user to type /freerun start."
 )
 
-
-def requested_audio(args: Mapping[str, object]) -> frozenset[str]:
-    """The audio sources a start asks for: `audio_sources`, else the default for its target."""
-    sources = args.get("audio_sources")
-    if isinstance(sources, list):
-        return frozenset(source for source in sources if source in AUDIO_SOURCES)
-    target = args.get("target")
-    if isinstance(target, str) and target.startswith(("window:", "app:")):
-        return TARGET_AUDIO
-    return SCREEN_AUDIO
+Holder = tuple[str, str]
 
 
-def describe_target(target: object) -> str:
-    """The target of a start in words, for the approval prompt."""
-    if not isinstance(target, str) or target in {"", "screen"}:
-        return "the whole screen"
-    kind, _, name = target.partition(":")
-    if kind == "monitor":
-        return f"monitor {name}"
-    if kind in {"window", "app"} and name:
-        return f'the {kind} "{name}"'
-    return target
+@dataclass(slots=True)
+class Request:
+    """A start waiting for Hermes's approval: who asked, and which prompts the user saw."""
+
+    tool_name: str
+    holder: Holder
+    saw_own: bool = False
+    saw_other: bool = False
 
 
-def describe_audio(sources: frozenset[str]) -> str:
-    """The audio sources in words, in a fixed order."""
-    words = {"app": "the app's audio", "system": "system audio", "mic": "the microphone"}
-    names = [words[source] for source in AUDIO_SOURCES if source in sources]
-    if len(names) > 1:
-        return f"{', '.join(names[:-1])} and {names[-1]}"
-    return names[0] if names else ""
+def unattended() -> bool:
+    """True when no person can answer a prompt: cron, a webhook, or a turn Hermes started."""
+    if str(session_env("HERMES_CRON_SESSION", "") or "").strip().lower() in {"1", "true", "yes"}:
+        return True
+    if session_env("HERMES_SESSION_PLATFORM", "") in UNATTENDED_PLATFORMS:
+        return True
+    return turn_origin() in UNATTENDED_TURNS
 
 
-def prompt(target: object, sources: frozenset[str]) -> str:
-    """The approval prompt for watching `target` and listening to `sources`."""
-    what = f"watch {describe_target(target)}"
-    if sources:
-        what += f" and listen to {describe_audio(sources)}"
-    return (
-        f"Let freerun {what}? This covers recording, background listening and the companion "
-        "for this session."
-    )
+def holder(conversation_id: str, session_id: str) -> Holder | None:
+    """Who a grant belongs to: the conversation and the person in it, or None without an id.
 
-
-def in_cron_session() -> bool:
-    """True inside a Hermes scheduled job, where no person can answer a prompt."""
-    value = session_env("HERMES_CRON_SESSION", "") or ""
-    return str(value).strip().lower() in {"1", "true", "yes", "on"}
-
-
-class Consent:
-    """Which sessions approved freerun, and for which audio sources.
-
-    `pre_tool_call` asks Hermes for approval on a session's first start, and on a start that adds
-    an audio source the session has not approved. Hermes calls `on_tool_start` only for a call it
-    allowed, so that is where the grant is recorded. A call that skips the hooks, such as one
-    through `ctx.dispatch_tool`, finds no grant and is refused by `refusal`. Hermes calls hooks
-    and tools from several threads, so every access holds the lock.
+    `conversation_id` survives the session id Hermes replaces when it compresses a conversation;
+    the actor id keeps one person's approval from covering others in a shared chat.
     """
-
-    def __init__(self, is_cron: Callable[[], bool] = in_cron_session) -> None:
-        self._is_cron = is_cron
-        self._lock = threading.Lock()
-        self._grants: dict[str, frozenset[str]] = {}
-        self._pending: dict[str, tuple[str, frozenset[str]]] = {}
-
-    def on_pre_tool_call(
-        self,
-        *,
-        tool_name: str = "",
-        args: Mapping[str, object] | None = None,
-        session_id: str = "",
-        tool_call_id: str = "",
-        **_: object,
-    ) -> dict[str, str] | None:
-        """Ask for approval when a start needs more than the session's grant.
-
-        Any grant covers the companion, which listens to the session's recording; without one,
-        the companion asks as a start of the whole screen would.
-        """
-        args = args or {}
-        if not starts_capture(tool_name, args):
-            return None
-        if self._is_cron():
-            return {"action": "block", "message": CRON_REFUSED}
-        needed = requested_audio(args) if tool_name == "freerun_start" else frozenset()
-        if self.covers(session_id, needed) or not session_id or not tool_call_id:
-            return None
-        sources = needed if tool_name == "freerun_start" else SCREEN_AUDIO
-        with self._lock:
-            self._pending[tool_call_id] = (session_id, sources)
-            trim(self._pending)
-        return {
-            "action": "approve",
-            "message": prompt(args.get("target"), sources),
-            "rule_key": RULE_KEY,
-        }
-
-    def on_tool_start(self, *, tool_call_id: str = "", **_: object) -> None:
-        """Record the grant of a call Hermes allowed after asking."""
-        with self._lock:
-            pending = self._pending.pop(tool_call_id, None)
-        if pending is not None:
-            self.grant(*pending)
-
-    def on_post_tool_call(self, *, tool_call_id: str = "", **_: object) -> None:
-        """Forget the request of a call that ended, including one the user denied."""
-        with self._lock:
-            self._pending.pop(tool_call_id, None)
-
-    def on_session_end(self, *, session_id: str = "", **_: object) -> None:
-        """Drop the grant of a session that was closed or reset."""
-        with self._lock:
-            self._grants.pop(session_id, None)
-
-    def grant(self, session_id: str, sources: frozenset[str]) -> None:
-        """Approve `session_id` for capture with `sources`; `/freerun start` calls this directly."""
-        with self._lock:
-            self._grants[session_id] = self._grants.pop(session_id, frozenset()) | sources
-            trim(self._grants)
-
-    def covers(self, session_id: str, sources: frozenset[str]) -> bool:
-        """True when `session_id` approved capture with every source in `sources`."""
-        with self._lock:
-            granted = self._grants.get(session_id)
-        return granted is not None and sources <= granted
-
-    def refusal(self, session_id: str, sources: frozenset[str]) -> str | None:
-        """The tool error for a capture the session has not approved, or None when it may start.
-
-        Handlers call this before freerund opens anything, so no frame or sample exists before
-        the grant.
-        """
-        if self._is_cron():
-            return error("consent_required", CRON_REFUSED)
-        if self.covers(session_id, sources):
-            return None
-        return error("consent_required", CONSENT_REQUIRED)
+    conversation = conversation_id or session_id
+    if not conversation:
+        return None
+    return conversation, str(session_env("HERMES_SESSION_ACTOR_ID", "") or "")
 
 
 def starts_capture(tool_name: str, args: Mapping[str, object]) -> bool:
@@ -171,12 +81,145 @@ def starts_capture(tool_name: str, args: Mapping[str, object]) -> bool:
     return tool_name == "freerun_companion" and args.get("op") == "start"
 
 
-def trim(table: dict[str, object]) -> None:
-    """Keep the `MAX_SESSIONS` most recent entries of `table`."""
-    while len(table) > MAX_SESSIONS:
+class Consent:
+    """Which conversations approved freerun.
+
+    `pre_tool_call` asks Hermes for approval on a conversation's first start. The grant is
+    recorded in `on_tool_start`, which Hermes calls only for a call it allowed, unless the user
+    was shown another plugin's prompt for that call and not freerun's. When Hermes's own settings
+    approve without asking (YOLO, approvals off, a saved "always"), that setting stands for the
+    user's answer. A call that skips the hooks, such as one through `ctx.dispatch_tool`, finds
+    no grant and is refused by `refusal`. Hermes calls hooks and tools from several threads, so
+    every access holds the lock.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._grants: dict[Holder, None] = {}
+        self._requests: dict[tuple[str, str], Request] = {}
+        self._conversations: dict[str, str] = {}
+
+    def on_pre_tool_call(
+        self,
+        *,
+        tool_name: str = "",
+        args: Mapping[str, object] | None = None,
+        session_id: str = "",
+        conversation_id: str = "",
+        tool_call_id: str = "",
+        **_: object,
+    ) -> dict[str, str] | None:
+        """Ask for approval on a start in a conversation without a grant."""
+        if not starts_capture(tool_name, args or {}):
+            return None
+        if unattended():
+            return {"action": "block", "message": UNATTENDED}
+        owner = holder(conversation_id, session_id)
+        if owner is None or not tool_call_id:
+            return None
+        with self._lock:
+            self._conversations[session_id] = owner[0]
+            trim(self._conversations)
+            if owner in self._grants:
+                return None
+            self._requests[session_id, tool_call_id] = Request(tool_name, owner)
+            trim(self._requests)
+        return {"action": "approve", "message": PROMPT, "rule_key": RULE_KEY}
+
+    def on_pre_approval_request(
+        self, *, pattern_key: str = "", session_id: str = "", tool_call_id: str = "", **_: object
+    ) -> None:
+        """Note whether the prompt shown for a pending start is freerun's own."""
+        with self._lock:
+            request = self._requests.get((session_id, tool_call_id))
+            if request is None:
+                return
+            if pattern_key == PATTERN_KEY:
+                request.saw_own = True
+            else:
+                request.saw_other = True
+
+    def on_post_approval_response(
+        self,
+        *,
+        pattern_key: str = "",
+        choice: str = "",
+        session_id: str = "",
+        tool_call_id: str = "",
+        **_: object,
+    ) -> None:
+        """Drop a pending start the user did not approve."""
+        if pattern_key == PATTERN_KEY and choice not in YES:
+            with self._lock:
+                self._requests.pop((session_id, tool_call_id), None)
+
+    def on_tool_start(
+        self, *, tool_name: str = "", session_id: str = "", tool_call_id: str = "", **_: object
+    ) -> None:
+        """Record the grant of a start Hermes allowed."""
+        with self._lock:
+            request = self._requests.get((session_id, tool_call_id))
+            if request is None or request.tool_name != tool_name:
+                return
+            del self._requests[session_id, tool_call_id]
+            if request.saw_other and not request.saw_own:
+                return
+            self._grants.pop(request.holder, None)
+            self._grants[request.holder] = None
+            trim(self._grants)
+
+    def on_post_tool_call(
+        self, *, session_id: str = "", tool_call_id: str = "", **_: object
+    ) -> None:
+        """Forget the request of a call that ended, including one that was blocked."""
+        with self._lock:
+            self._requests.pop((session_id, tool_call_id), None)
+
+    def on_session_end(
+        self, *, session_id: str = "", old_session_id: str = "", **_: object
+    ) -> None:
+        """Drop the grants of a conversation whose session was closed or reset."""
+        ended = old_session_id or session_id
+        with self._lock:
+            conversation = self._conversations.pop(ended, ended)
+            for owner in [owner for owner in self._grants if owner[0] == conversation]:
+                del self._grants[owner]
+            for key in [key for key in self._requests if key[0] == ended]:
+                del self._requests[key]
+
+    def grant(self, conversation_id: str, session_id: str) -> None:
+        """Approve the conversation for its current person; `/freerun start` calls this."""
+        owner = holder(conversation_id, session_id)
+        if owner is None:
+            raise ValueError("a grant needs a conversation or session id")
+        with self._lock:
+            self._conversations[session_id] = owner[0]
+            self._grants.pop(owner, None)
+            self._grants[owner] = None
+            trim(self._conversations)
+            trim(self._grants)
+
+    def refusal(self, conversation_id: str, session_id: str) -> str | None:
+        """The tool error for a capture without approval, or None when it may start.
+
+        Handlers call this before freerund opens anything, so no frame or sample exists before
+        the grant.
+        """
+        if unattended():
+            return refusal_error(UNATTENDED)
+        owner = holder(conversation_id, session_id)
+        with self._lock:
+            if owner is not None and owner in self._grants:
+                return None
+        return refusal_error(CONSENT_REQUIRED)
+
+
+def trim(table: dict[object, object]) -> None:
+    """Keep the `MAX_ENTRIES` most recent entries of `table`."""
+    while len(table) > MAX_ENTRIES:
         del table[next(iter(table))]
 
 
-def error(code: str, message: str) -> str:
-    """A tool error with a code from the wire protocol's list."""
-    return json.dumps({"error": message, "code": code})
+def refusal_error(message: str) -> str:
+    """The `consent_required` tool error."""
+    return json.dumps({"error": message, "code": "consent_required"})

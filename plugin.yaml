@@ -12,6 +12,8 @@ provides_tools:
 provides_hooks:
   - pre_api_request
   - pre_tool_call
+  - pre_approval_request
+  - post_approval_response
   - on_tool_start
   - post_tool_call
   - on_session_finalize
