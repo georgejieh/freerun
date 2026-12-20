@@ -33,7 +33,7 @@ Hermes process                                 freerund (one per signed-in user)
 | | Windows 10 2004 and later | macOS | Linux |
 | --- | --- | --- | --- |
 | Screen and window | Windows Graphics Capture; DXGI Desktop Duplication as the fallback | ScreenCaptureKit | xdg-desktop-portal ScreenCast and PipeWire |
-| Application and system audio | WASAPI process loopback; system loopback only with the user's consent | ScreenCaptureKit audio | PipeWire |
+| Application and system audio | WASAPI process loopback and system loopback | ScreenCaptureKit audio | PipeWire |
 | Microphone | WASAPI | AVFoundation (ScreenCaptureKit from macOS 15) | PipeWire |
 | Cold tier encoding | Media Foundation hardware H.264, software fallback | VideoToolbox | VA-API, software fallback |
 | Overlay | Layered click-through window, excluded from freerun's capture | Window excluded through the capture filter | Layer-shell surface where the compositor supports it; it can appear in recordings |
@@ -50,4 +50,4 @@ Every frame is scaled and JPEG-encoded once, as it is captured, into the hot tie
 
 ## Privacy
 
-Recording starts only with the user's approval and shows an indicator while it runs. Recordings stay on the machine and expire. Only the frames and audio of a read leave it, to the model provider the user already chose, and they stay in the Hermes session history like any other attachment. Excluded applications are blacked out before encoding.
+Recording starts only with the user's approval: one Hermes approval prompt covers the screen, windows, audio and the companion for the rest of the conversation, and belongs to the person who gave it. When Hermes is set to approve without asking (YOLO mode or approvals turned off), that setting stands for the answer. freerun never records in scheduled jobs, webhook sessions or turns Hermes started itself. An indicator shows while it runs. Recordings stay on the machine and expire. Only the frames and audio of a read leave it, to the model provider the user already chose, and they stay in the Hermes session history like any other attachment. Excluded applications are blacked out before encoding.
