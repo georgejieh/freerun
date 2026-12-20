@@ -5,6 +5,7 @@ from pathlib import Path
 
 from . import schemas
 from .budget import Limits
+from .consent import Consent
 from .handlers import FileTools
 from .route import RouteTable
 from .settings import Settings
@@ -24,5 +25,11 @@ def register(ctx: object) -> None:
     )
     ctx.register_tool(name="freerun_read", toolset=TOOLSET, schema=schemas.READ, handler=tools.read)
     ctx.register_hook("pre_api_request", routes.on_pre_api_request)
+    consent = Consent()
+    ctx.register_hook("pre_tool_call", consent.on_pre_tool_call)
+    ctx.register_hook("on_tool_start", consent.on_tool_start)
+    ctx.register_hook("post_tool_call", consent.on_post_tool_call)
+    ctx.register_hook("on_session_finalize", consent.on_session_end)
+    ctx.register_hook("on_session_reset", consent.on_session_end)
     for skill_md in sorted(SKILLS_DIR.glob("*/SKILL.md")):
         ctx.register_skill(skill_md.parent.name, skill_md)
