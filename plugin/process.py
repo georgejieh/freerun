@@ -92,7 +92,7 @@ class ChildProcess:
                     self._is_over_limit = True
                     self._kill()
                     return
-        except OSError, ValueError:
+        except (OSError, ValueError):
             return
 
     def _read_stderr(self) -> None:
@@ -104,7 +104,7 @@ class ChildProcess:
                     with self._stderr_changed:
                         self._stderr += chunk
                         self._stderr_changed.notify_all()
-        except OSError, ValueError:
+        except (OSError, ValueError):
             pass
         finally:
             with self._stderr_changed:

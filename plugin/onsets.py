@@ -1,11 +1,13 @@
 """Finds the times sounds begin in 16-bit PCM audio."""
 
 import math
+import operator
 import sys
 from array import array
 from bisect import bisect_left, insort
 from collections import deque
 
+_SUMPROD = getattr(math, "sumprod", None)
 BYTES_PER_SAMPLE = 2
 ONSET_WINDOW_S = 0.01
 ONSET_FLOOR_SPAN_S = 0.5
@@ -52,10 +54,17 @@ def audio_onsets(pcm: bytes, rate: int) -> tuple[float, ...]:
     return tuple(onsets)
 
 
-def _window_levels(samples: array[int], window: int) -> list[float]:
+def _sum_of_squares(chunk: memoryview) -> int:
+    """The sum of the squares of `chunk`; `math.sumprod` does it faster where it exists (3.12+)."""
+    if _SUMPROD is not None:
+        return _SUMPROD(chunk, chunk)
+    return sum(map(operator.mul, chunk, chunk))
+
+
+def _window_levels(samples: "array[int]", window: int) -> list[float]:
     """Root-mean-square level of each full window of `window` samples."""
     view = memoryview(samples)
     return [
-        math.sqrt(math.sumprod(chunk, chunk) / window)
+        math.sqrt(_sum_of_squares(chunk) / window)
         for chunk in (view[i : i + window] for i in range(0, len(view) - window + 1, window))
     ]

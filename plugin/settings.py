@@ -30,7 +30,7 @@ class Settings:
     window_audio_sources: tuple[str, ...] = ("app",)
 
     @classmethod
-    def from_mapping(cls, raw: Mapping[str, object]) -> Settings:
+    def from_mapping(cls, raw: Mapping[str, object]) -> "Settings":
         """Settings from `raw`; unknown keys are ignored, and an invalid value keeps the default."""
         values: dict[str, object] = {}
         for field in dataclasses.fields(cls):

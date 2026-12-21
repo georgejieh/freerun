@@ -11,6 +11,7 @@ afterwards with `hermes plugins enable freerun`.
 
 import argparse
 import os
+import stat
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -30,8 +31,18 @@ def development_home(option: Path | None, environ: Mapping[str, str]) -> Path | 
 
 def is_link_to(link: Path, target: Path) -> bool:
     """True when `link` is a symlink or junction that resolves to `target`."""
-    is_junction = getattr(link, "is_junction", lambda: False)()
-    return (link.is_symlink() or is_junction) and link.resolve() == target.resolve()
+    return (link.is_symlink() or _is_junction(link)) and link.resolve() == target.resolve()
+
+
+def _is_junction(path: Path) -> bool:
+    """True when `path` is a Windows junction; Python 3.11 has no `Path.is_junction`."""
+    if sys.platform != "win32":
+        return False
+    try:
+        attributes = os.lstat(path).st_file_attributes
+    except OSError:
+        return False
+    return bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT) and not path.is_symlink()
 
 
 def make_link(link: Path, target: Path) -> None:

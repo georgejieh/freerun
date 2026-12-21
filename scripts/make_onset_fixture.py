@@ -55,7 +55,7 @@ def planted_sounds(rng: random.Random) -> list[tuple[float, float, Signal]]:
     ]
 
 
-def make_samples() -> tuple[array[int], list[float]]:
+def make_samples() -> "tuple[array[int], list[float]]":
     """The fixture's samples and its planted onset times in seconds."""
     # Seeded so the fixture is the same on every run; nothing here is secret.
     rng = random.Random(SEED)  # noqa: S311
