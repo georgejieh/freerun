@@ -521,17 +521,23 @@ def test_the_context_never_starts_freerund() -> None:
 
 
 class GoneDaemon:
-    """Acting on a real client whose daemon is gone, with starting a daemon recorded."""
+    """Acting on a real client whose daemon is gone, with installing and starting one recorded."""
 
     def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.spawned: list[int] = []
+        self.installed: list[int] = []
         self.client = DaemonClient(Settings(), tmp_path)
 
         def spawn(*_: object) -> object:
             self.spawned.append(1)
             raise DaemonError("no daemon in this test")
 
+        def install(_: Settings) -> Path:
+            self.installed.append(1)
+            return tmp_path / "freerund.exe"
+
         monkeypatch.setattr(daemon, "spawn_daemon", spawn)
+        monkeypatch.setattr(daemon, "ensure_daemon", install)
         self.consent = Consent(LocalTurn())
         self.consent.grant(CONVERSATION, SESSION)
         self.routes = RouteTable()
@@ -552,7 +558,7 @@ def gone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> GoneDaemon:
 def test_the_context_never_restarts_freerund_after_it_exited(gone: GoneDaemon) -> None:
     assert gone.live.is_attached()
     assert gone.acting.on_pre_llm_call(session_id=SESSION) is None
-    assert gone.spawned == []
+    assert gone.spawned == gone.installed == []
 
 
 def test_a_direct_call_never_restarts_freerund_after_it_exited(gone: GoneDaemon) -> None:
@@ -564,16 +570,16 @@ def test_a_direct_call_never_restarts_freerund_after_it_exited(gone: GoneDaemon)
         status="ok",
         **HOOK_IDS,
     )
-    assert gone.spawned == []
+    assert gone.spawned == gone.installed == []
 
 
 def test_a_tool_request_still_starts_freerund(gone: GoneDaemon) -> None:
     with pytest.raises(DaemonError):
         gone.live.request("status", {}, 1.0)
-    assert gone.spawned == [1]
+    assert gone.spawned == gone.installed == [1]
     with pytest.raises(DaemonError):
         gone.live.request("status", {}, 1.0, may_start=False)
-    assert gone.spawned == [1]
+    assert gone.spawned == gone.installed == [1]
 
 
 def test_the_context_line_needs_consent() -> None:

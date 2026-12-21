@@ -19,7 +19,7 @@ from multiprocessing.connection import Listener
 from pathlib import Path
 
 import pytest
-from freerun.plugin import daemon_pipe, wire
+from freerun.plugin import daemon, daemon_pipe, wire
 from freerun.plugin.daemon import (
     DaemonClient,
     DaemonError,
@@ -29,6 +29,7 @@ from freerun.plugin.daemon import (
     DaemonRequestError,
     DaemonUnsupported,
 )
+from freerun.plugin.install_error import InstallError
 from freerun.plugin.live_read import parse_read_blob, to_live_read
 from freerun.plugin.settings import Settings
 
@@ -150,9 +151,38 @@ def test_attach_is_unsupported_off_windows(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="attach starts daemons on Windows only")
-def test_attach_without_a_daemon_path_says_how_to_set_one(tmp_path: Path) -> None:
-    with pytest.raises(DaemonError, match="daemon_path"):
+def test_attach_that_cannot_install_freerund_says_how_to_set_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_install(settings: Settings) -> Path:
+        raise InstallError("download", "offline")
+
+    monkeypatch.setattr(daemon, "ensure_daemon", no_install)
+    with pytest.raises(InstallError, match="daemon_path"):
         DaemonClient.attach(Settings(), runtime_dir=tmp_path)
+
+
+def test_a_request_that_may_not_start_freerund_never_installs_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    installs: list[Settings] = []
+    monkeypatch.setattr(daemon, "ensure_daemon", installs.append)
+    client = DaemonClient(Settings(), tmp_path)
+    with pytest.raises(DaemonError, match="not running"):
+        client.request("status", timeout_s=1.0, may_start=False)
+    assert installs == []
+
+
+def test_cancel_never_starts_or_installs_freerund(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    installs: list[Settings] = []
+    monkeypatch.setattr(daemon, "ensure_daemon", installs.append)
+    client = DaemonClient(Settings(), tmp_path)
+    with pytest.raises(DaemonError, match="not running"):
+        client.cancel(7, timeout_s=1.0)
+    assert installs == []
+    assert client.spawned == []
 
 
 @pytest.mark.native

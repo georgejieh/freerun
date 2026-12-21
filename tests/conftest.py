@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import types
+import urllib.request
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -17,9 +18,24 @@ package = types.ModuleType("freerun")
 package.__path__ = [str(ROOT)]
 sys.modules.setdefault("freerun", package)
 
+from freerun.plugin import provenance, release_http  # noqa: E402
 from freerun.plugin.probe import find_tool  # noqa: E402
 from freerun.plugin.settings import Settings  # noqa: E402
 from make_fixtures import make_all  # noqa: E402
+
+
+class NoNetwork(urllib.request.HTTPSHandler):
+    """An HTTPS handler that fails the test that uses it."""
+
+    def https_open(self, req: urllib.request.Request) -> None:
+        raise AssertionError(f"a test tried to reach {req.full_url}")
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep every test off the network and away from an installed gh CLI."""
+    monkeypatch.setattr(release_http, "https_handler", NoNetwork)
+    monkeypatch.setattr(provenance, "find_gh", lambda: None)
 
 
 def require_tool(name: str) -> str:
