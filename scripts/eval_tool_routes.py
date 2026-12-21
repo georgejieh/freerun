@@ -7,7 +7,8 @@ Each job (look up a fact, read a local file, fetch a URL, list a folder) runs in
 folder through Hermes's one-shot mode, `hermes -z PROMPT`. The prompt asks the model to start a
 freerun recording first, so freerun's tools and context are active while it does the job. The
 `--oneshot` flag of `hermes chat` belongs to its `-q` path, which denies approvals by default and
-so refuses `freerun_start`; `-z` bypasses approvals, which freerun takes as the user's approval.
+so refuses `freerun_start`; `-z` bypasses approvals, which freerun takes as the user's
+approval. It also approves every other tool call the model makes, terminal commands included.
 
 After each run the script exports the job's session, `hermes sessions export OUT --cwd DIR`, as
 JSONL (one session per line) and counts the computer_use calls in its assistant messages: calls
