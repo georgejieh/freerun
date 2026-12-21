@@ -1,0 +1,12 @@
+{
+  "description": "A chunk whose last reserved word is not zero.",
+  "messages": [
+    {
+      "raw_hex": "000000000800000000000000010000004141"
+    }
+  ],
+  "outcome": {
+    "error": "bad_reserved",
+    "at": 0
+  }
+}

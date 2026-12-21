@@ -6,6 +6,8 @@ With --fix, formatting and safe lint fixes are applied before checking.
 """
 
 import argparse
+import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -20,10 +22,11 @@ NATIVE_MANIFEST = ROOT / "native" / "Cargo.toml"
 
 @dataclass(frozen=True, slots=True)
 class Step:
-    """One named command of the check."""
+    """One named command of the check, run in `cwd` (the repository root when None)."""
 
     name: str
     command: tuple[str, ...]
+    cwd: Path | None = None
 
 
 def tracked_files() -> list[Path]:
@@ -53,16 +56,29 @@ def steps(*, should_fix: bool) -> list[Step]:
         Step("pytest", (python, "-m", "pytest")),
     ]
     if NATIVE_MANIFEST.exists():
-        manifest = ("--manifest-path", str(NATIVE_MANIFEST))
+        # From the crate's folder, so rustup reads its rust-toolchain.toml.
+        native = NATIVE_MANIFEST.parent
         plan += [
-            Step("cargo fmt", ("cargo", "fmt", *manifest, "--check")),
+            Step("cargo fmt", ("cargo", "fmt", "--check"), native),
             Step(
-                "cargo clippy",
-                ("cargo", "clippy", *manifest, "--all-targets", "--", "-D", "warnings"),
+                "cargo clippy", ("cargo", "clippy", "--all-targets", "--", "-D", "warnings"), native
             ),
-            Step("cargo test", ("cargo", "test", *manifest)),
+            Step("cargo test", ("cargo", "test"), native),
         ]
+        if has_cargo_deny():
+            plan.append(Step("cargo deny", ("cargo", "deny", "check"), native))
+        else:
+            print("== cargo deny skipped: cargo-deny is not installed", flush=True)
     return plan
+
+
+def has_cargo_deny() -> bool:
+    """Whether cargo-deny is installed. In CI its absence is an error, not a reason to skip."""
+    if shutil.which("cargo-deny") is not None:
+        return True
+    if os.environ.get("CI"):
+        raise SystemExit("cargo-deny is not installed; CI must run `cargo deny check`")
+    return False
 
 
 def check_text_rules() -> bool:
@@ -86,7 +102,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     for step in steps(should_fix=args.fix):
         print(f"== {step.name}", flush=True)
-        if subprocess.run(step.command, cwd=ROOT, check=False).returncode != 0:
+        if subprocess.run(step.command, cwd=step.cwd or ROOT, check=False).returncode != 0:
             print(f"check failed at: {step.name}", file=sys.stderr)
             return 1
     print("all checks passed")

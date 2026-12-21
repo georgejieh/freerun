@@ -1,0 +1,17 @@
+{
+  "description": "A chunk with one byte more data than allowed, built from a fill byte.",
+  "messages": [
+    {
+      "generated_chunk": {
+        "id": 6,
+        "sequence": 0,
+        "fill_byte": 65,
+        "data_bytes": 262145
+      }
+    }
+  ],
+  "outcome": {
+    "error": "chunk_too_large",
+    "at": 0
+  }
+}

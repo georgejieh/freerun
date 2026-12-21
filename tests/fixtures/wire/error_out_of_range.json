@@ -1,0 +1,31 @@
+{
+  "description": "An error reply with no stream open passes through.",
+  "messages": [
+    {
+      "control": {
+        "v": 1,
+        "id": 3,
+        "ok": false,
+        "error": {
+          "code": "out_of_range",
+          "message": "the range starts after the recording ends"
+        }
+      }
+    }
+  ],
+  "outcome": {
+    "outputs": [
+      {
+        "control": {
+          "v": 1,
+          "id": 3,
+          "ok": false,
+          "error": {
+            "code": "out_of_range",
+            "message": "the range starts after the recording ends"
+          }
+        }
+      }
+    ]
+  }
+}

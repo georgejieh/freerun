@@ -4,13 +4,15 @@ The paths a user waits on, the time or space each may take, and what was last me
 
 | Path | Budget | Measured | Benchmark |
 | --- | --- | --- | --- |
-| Read, 10 s of the hot tier at 10 fps, 768 px, with audio: from tool call to the result handed to Hermes | 40 ms | not yet | |
-| Read, 10 s of the cold tier, same request | 400 ms | not yet | |
+| Read of 20 frames from the hot tier, 768 px, with audio: from tool call to the result handed to Hermes | 100 ms (p95 130 ms) | not yet | |
+| Read of 50 frames from the hot tier, the per-read cap, same request | 250 ms | not yet | |
+| Read from the hot tier whose frames all fall on keyframes, such as 2 fps | 40 ms | not yet | |
+| Read, 10 s of the cold tier at 10 fps, 768 px, with audio | 400 ms | not yet | |
 | Read, 10 s of a 1080p video file, same request | 600 ms | median 425 ms for MPEG-4 at 30 fps and 365 ms for MJPEG AVI at 60 fps, over 24 processes of 2 runs; 322 ms for the AVI when the range starts between two frames, at 10.01 s, over 12 processes of 3 runs; 50 frames delivered, the per-read cap (Windows 10, Core i7-6700K, so the times carry noise from other processes) | `scripts/bench_read.py` |
 | Plugin to daemon round trip for a control message | 1 ms | not yet | |
-| Capture of a 1440p monitor at 30 fps into the hot tier at 1280 px | 10% of one CPU core | not yet | |
+| Capture of a 1440p monitor at 30 fps into the hot tier at 768 px | 10% of one CPU core | not yet | |
 | Change score for one frame | 0.2 ms | not yet | |
-| Hot tier memory at 60 s, 30 fps, 1280 px, with stereo audio | 220 MB | not yet | |
+| Hot tier memory at 60 s, 30 fps, 768 px, with stereo audio from three sources, and the reads in flight | 220 MB | not yet | |
 | Daemon start to first frame | 300 ms | not yet | |
 | Overlay item drawn after the tool call | 16 ms (one frame at 60 Hz) | not yet | |
 

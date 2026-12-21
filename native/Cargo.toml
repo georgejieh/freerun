@@ -1,0 +1,20 @@
+[package]
+name = "freerund"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "The freerun daemon: capture, replay buffer and reads for the freerun Hermes plugin"
+license = "MIT"
+repository = "https://github.com/georgejieh/freerun"
+publish = false
+
+[dependencies]
+serde_json = "1"
+thiserror = "2"
+
+[lints.clippy]
+dbg_macro = "deny"
+expect_used = "warn"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "warn"

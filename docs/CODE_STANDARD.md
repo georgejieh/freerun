@@ -8,7 +8,7 @@ The checks in the first section run locally and in CI. They catch mistakes a rev
 
 - `python scripts/check.py` runs every check below and exits non-zero on the first failure. CI runs the same script.
 - Python: `ruff format --check` and `ruff check` with the rule set in `pyproject.toml` (PEP 8 at 100 columns, Google docstrings, type annotations on every signature, import order, the security and complexity rules).
-- Rust: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`.
+- Rust, run in `native/`: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (which also refuses `todo!`, `unimplemented!` and `dbg!`), `cargo test` and `cargo deny check` (licences, sources and advisories).
 - Text: no tab indentation outside Makefiles and GDScript, no line indented with both tabs and spaces, no trailing whitespace, and no `TODO`, `FIXME` or `XXX` work markers in comments.
 
 ## Priorities
@@ -30,7 +30,7 @@ The checks in the first section run locally and in CI. They catch mistakes a rev
 - Measure first. A change is faster only when a row in [perf.md](perf.md) moves, and every row names the benchmark that measures it.
 - Pick the data structure for the access pattern: a ring for the replay buffer, a binary search over timestamps, a dictionary built once for any lookup done more than once.
 - On a hot path nothing is allocated that can be reused, nothing is copied that can be borrowed, and nothing is built that is not read.
-- Work happens once. A frame is scaled and encoded when it is captured, not again on every read of it; a read that asks for the size it was stored at copies bytes and decodes nothing.
+- Work happens once. A frame is scaled when it is captured, not again on every read of it; a read at the size it was stored at decodes the frames it picks and scales nothing.
 - Nothing polls. Waiting is on an event, a pipe or a condition with a deadline.
 - A path that runs once per session is not made harder to read to make it faster.
 

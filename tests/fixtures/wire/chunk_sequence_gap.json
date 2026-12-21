@@ -1,0 +1,33 @@
+{
+  "description": "Chunk 2 arrives where chunk 1 is due.",
+  "messages": [
+    {
+      "control": {
+        "v": 1,
+        "id": 5,
+        "ok": true,
+        "total_bytes": 6,
+        "chunks": 3,
+        "content_type": "text/plain"
+      }
+    },
+    {
+      "chunk": {
+        "id": 5,
+        "sequence": 0,
+        "data": "AA"
+      }
+    },
+    {
+      "chunk": {
+        "id": 5,
+        "sequence": 2,
+        "data": "AA"
+      }
+    }
+  ],
+  "outcome": {
+    "error": "sequence_gap",
+    "at": 2
+  }
+}

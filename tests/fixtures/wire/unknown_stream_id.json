@@ -1,0 +1,16 @@
+{
+  "description": "A chunk for an id with no open stream.",
+  "messages": [
+    {
+      "chunk": {
+        "id": 77,
+        "sequence": 0,
+        "data": "AAAA"
+      }
+    }
+  ],
+  "outcome": {
+    "error": "unknown_stream",
+    "at": 0
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "description": "A read request with a list, a boolean and integer times.",
+  "messages": [
+    {
+      "control": {
+        "v": 1,
+        "id": 2,
+        "op": "read",
+        "start_us": 0,
+        "end_us": 10000000,
+        "fps": 2,
+        "size": 768,
+        "modalities": [
+          "frames",
+          "audio"
+        ],
+        "skip_unchanged": true
+      }
+    }
+  ],
+  "outcome": {
+    "outputs": [
+      {
+        "control": {
+          "v": 1,
+          "id": 2,
+          "op": "read",
+          "start_us": 0,
+          "end_us": 10000000,
+          "fps": 2,
+          "size": 768,
+          "modalities": [
+            "frames",
+            "audio"
+          ],
+          "skip_unchanged": true
+        }
+      }
+    ]
+  }
+}

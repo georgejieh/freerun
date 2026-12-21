@@ -1,0 +1,16 @@
+{
+  "description": "A control message one byte over the limit: {\"id\":6,\"pad\":\"aaa...a\"}.",
+  "messages": [
+    {
+      "generated_control": {
+        "id": 6,
+        "fill_byte": 97,
+        "total_bytes": 65537
+      }
+    }
+  ],
+  "outcome": {
+    "error": "control_too_large",
+    "at": 0
+  }
+}

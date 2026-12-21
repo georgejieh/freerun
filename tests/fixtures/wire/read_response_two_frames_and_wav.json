@@ -1,0 +1,57 @@
+{
+  "description": "A blob of two base64 frames and a base64 WAV, one per line, in chunks of 40 bytes.",
+  "messages": [
+    {
+      "control": {
+        "v": 1,
+        "id": 2,
+        "ok": true,
+        "total_bytes": 118,
+        "chunks": 3,
+        "content_type": "text/plain"
+      }
+    },
+    {
+      "chunk": {
+        "id": 2,
+        "sequence": 0,
+        "data": "/9j/4GZyYW1lIHplcm//2Q==\n/9j/4GZyYW1lIG9"
+      }
+    },
+    {
+      "chunk": {
+        "id": 2,
+        "sequence": 1,
+        "data": "uZf/Z\nUklGRiwAAABXQVZFZm10IBAAAAABAAEAgD"
+      }
+    },
+    {
+      "chunk": {
+        "id": 2,
+        "sequence": 2,
+        "data": "4AAAB9AAACABAAZGF0YQgAAAAAAOgDGPwAAA=="
+      }
+    },
+    {
+      "control": {
+        "v": 1,
+        "id": 2,
+        "end": true,
+        "bytes_sent": 118,
+        "stopped": false
+      }
+    }
+  ],
+  "outcome": {
+    "outputs": [
+      {
+        "blob": {
+          "id": 2,
+          "content_type": "text/plain",
+          "data": "/9j/4GZyYW1lIHplcm//2Q==\n/9j/4GZyYW1lIG9uZf/Z\nUklGRiwAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQgAAAAAAOgDGPwAAA==",
+          "is_stopped": false
+        }
+      }
+    ]
+  }
+}
