@@ -40,6 +40,12 @@ Each name used in more than one file means one thing in Python, Rust, the wire p
 | control message | A JSON object of at most 64 KiB with a request `id`, sent as one pipe message |
 | chunk | One pipe message of a blob: a 16-byte binary header (request `id`, `sequence`) and at most 256 KiB of data |
 | blob | Bytes sent as a JSON header (`total_bytes`, `chunks`, `content_type`), chunks in sequence and a JSON trailer (`end`, `bytes_sent`, `stopped`) |
+| runtime folder | The per-user folder that holds `daemon.lock` and `daemon.json` |
+| `daemon.json` | The file in the runtime folder that tells clients the running daemon's process id, pipe name, key and protocol version. Readable by the user only |
+| attach handshake | The exchange of nonces and HMAC-SHA256 proofs over the key in `daemon.json` that opens every connection, before any request |
+| `request_key` | Text a client sends with a non-idempotent request, so the daemon answers a repeat with the first result instead of acting twice |
+| `request_id` | The argument of `cancel`: the id of the pending request on the same connection to end early |
+| release | A client's `release` request: it is done with the daemon, which closes the connection and stops counting the client |
 | replay script | A JSON file of timed inputs, a seed and a quit time that the Godot addon plays so a run repeats |
 | `*_us` | A time in microseconds on the recording's monotonic clock |
 | `*_s` | A duration or time in seconds, as the model sees it |

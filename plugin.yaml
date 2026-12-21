@@ -23,3 +23,4 @@ config_schema:
   read_size: {type: int, default: 768, description: "Long edge of frames in a read, in pixels (128 to 2000)"}
   read_fps: {type: float, default: 2.0, description: "Frames per second in a read when the model does not choose"}
   max_frames_per_read: {type: int, default: 50, description: "Most frames one read returns, at most 50; a longer range is sampled more sparsely"}
+  daemon_path: {type: str, description: "Path of the freerund binary the plugin starts"}

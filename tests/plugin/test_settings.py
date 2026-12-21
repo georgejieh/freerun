@@ -53,3 +53,13 @@ def test_settings_reject_values_that_are_not_positive_and_finite(
     assert settings == Settings()
     assert f"{key}=" in caplog.text
     assert "positive finite" in caplog.text
+
+
+def test_settings_read_a_daemon_path_as_text(caplog: pytest.LogCaptureFixture) -> None:
+    assert Settings().daemon_path is None
+    path = r"C:\tools\freerund.exe"
+    assert Settings.from_mapping({"daemon_path": path}).daemon_path == path
+    with caplog.at_level(logging.WARNING):
+        for value in ("", "  ", 5, True):
+            assert Settings.from_mapping({"daemon_path": value}).daemon_path is None
+    assert "daemon_path=5 is not a path" in caplog.text

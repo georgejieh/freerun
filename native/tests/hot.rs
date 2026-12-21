@@ -10,7 +10,7 @@ const KEYFRAME_BYTES: usize = 1_000;
 const DELTA_BYTES: usize = 100;
 
 fn unit(index: u64, change_score: f32) -> AccessUnit {
-    let is_keyframe = index % KEYFRAME_EVERY == 0;
+    let is_keyframe = index.is_multiple_of(KEYFRAME_EVERY);
     AccessUnit {
         t_us: index * FRAME_US,
         is_keyframe,

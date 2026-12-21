@@ -137,18 +137,8 @@ pub enum Output {
 pub fn encode(message: &Message) -> Result<Vec<u8>, WireError> {
     match message {
         Message::Chunk(chunk) => {
-            if chunk.data.len() > MAX_CHUNK_DATA_BYTES {
-                return Err(WireError::new(
-                    "chunk_too_large",
-                    format!("{} bytes of chunk data", chunk.data.len()),
-                ));
-            }
             let mut encoded = Vec::with_capacity(CHUNK_HEADER_BYTES + chunk.data.len());
-            encoded.extend_from_slice(&[0; 4]);
-            encoded.extend_from_slice(&chunk.id.to_le_bytes());
-            encoded.extend_from_slice(&chunk.sequence.to_le_bytes());
-            encoded.extend_from_slice(&[0; 4]);
-            encoded.extend_from_slice(&chunk.data);
+            write_chunk(&mut encoded, chunk.id, chunk.sequence, &chunk.data)?;
             Ok(encoded)
         }
         Message::Control(control) => {
@@ -164,6 +154,29 @@ pub fn encode(message: &Message) -> Result<Vec<u8>, WireError> {
             Ok(encoded)
         }
     }
+}
+
+/// Replaces the contents of `out` with one chunk message, so a sender can reuse one buffer for
+/// every chunk of a blob.
+pub fn write_chunk(
+    out: &mut Vec<u8>,
+    id: u32,
+    sequence: u32,
+    data: &[u8],
+) -> Result<(), WireError> {
+    if data.len() > MAX_CHUNK_DATA_BYTES {
+        return Err(WireError::new(
+            "chunk_too_large",
+            format!("{} bytes of chunk data", data.len()),
+        ));
+    }
+    out.clear();
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(&sequence.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(data);
+    Ok(())
 }
 
 /// The message held in `raw`, one message as the pipe delivered it.
