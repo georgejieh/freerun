@@ -73,6 +73,7 @@ fn silent_recording() -> Recording {
             fps: 30,
             method: "test_pattern",
             audio_sources: Vec::new(),
+            screen: None,
         },
         clock: RecordingClock::start(),
         timeline: Arc::new(Timeline::new()),

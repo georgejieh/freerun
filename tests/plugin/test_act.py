@@ -1,0 +1,355 @@
+"""Tests for acting while freerun records: act and watch, the action hooks and their delivery."""
+
+import json
+
+import pytest
+from conftest import FakeContext
+from freerun.plugin.act import (
+    RECORDING_CONTEXT,
+    SETTLE_US,
+    Acting,
+    Delivery,
+    action_label,
+    action_payload,
+    delivery_of,
+)
+from freerun.plugin.budget import Limits
+from freerun.plugin.consent import Consent
+from freerun.plugin.daemon import DaemonClient, DaemonRequestError
+from freerun.plugin.live import LiveTools
+from freerun.plugin.live_errors import NOT_RECORDING
+from freerun.plugin.registration import register
+from freerun.plugin.route import RouteTable
+from freerun.plugin.settings import Settings
+from live_fakes import FakeClient, LocalTurn, read_blob
+
+CONVERSATION = "conversation-1"
+SESSION = "session-1"
+IDS = {"conversation_id": CONVERSATION, "session_id": SESSION, "task_id": "task-1"}
+HOOK_IDS = {"conversation_id": CONVERSATION, "session_id": SESSION}
+NOW_US = 5_000_000
+RECORDING_ID = "0123456789abcdef"
+EVENTS = {"v": 1, "id": 1, "ok": True, "recording_id": RECORDING_ID, "events": []}
+STATUS = {
+    "v": 1, "id": 1, "ok": True, "recording": True, "recording_id": RECORDING_ID,
+    "state": "running", "duration_us": NOW_US,
+}  # fmt: skip
+CLICKED = json.dumps({"ok": True, "action": "click", "verdict": {"decision": "done"}})
+DENIED = json.dumps({"error": "denied by user", "action": "click"})
+
+
+def event_answer(args: dict[str, object], now_us: int = NOW_US) -> dict[str, object]:
+    """The answer to `event`: `t_us` as asked, or now less `ago_us`, or now."""
+    t_us = args.get("t_us", now_us - int(args.get("ago_us", 0)))
+    return {"v": 1, "id": 1, "ok": True, "recording_id": RECORDING_ID, **args, "t_us": t_us}
+
+
+class Fixture:
+    """Acting on a stand-in freerund client and a stand-in computer_use.
+
+    The stand-in computer_use takes `action_us` of the recording clock.
+    """
+
+    def __init__(self, answers: dict[str, object] | None = None) -> None:
+        self.now_us = NOW_US
+        self.action_us = 0
+        answers = {
+            "event": lambda args: event_answer(args, self.now_us),
+            "events": EVENTS,
+            "status": STATUS,
+            **(answers or {}),
+        }
+        self.client = FakeClient(answers)
+        self.consent = Consent(LocalTurn())
+        self.routes = RouteTable()
+        self.routes.on_pre_api_request(session_id=SESSION, provider="openai-codex")
+        self.live = LiveTools(
+            Settings(), self.routes, Limits(), self.consent, attach=lambda _: self.client
+        )
+        self.computer_use_result: object = CLICKED
+        self.dispatched: list[tuple[dict[str, object], dict[str, object], int]] = []
+        self.acting = Acting(Settings(), self.routes, self.live, self.consent, self.dispatch)
+
+    def dispatch(self, tool_name: str, args: dict[str, object], **kwargs: object) -> object:
+        assert tool_name == "computer_use"
+        self.dispatched.append((args, kwargs, len(self.client.requests)))
+        self.now_us += self.action_us
+        return self.computer_use_result
+
+    def grant(self) -> None:
+        self.consent.grant(CONVERSATION, SESSION)
+
+    def attach(self) -> None:
+        self.live.request("status", {}, 1.0)
+        self.client.requests.clear()
+
+    def events(self) -> list[dict[str, object]]:
+        return [args for op, args in self.client.requests if op == "event"]
+
+
+@pytest.fixture
+def acting() -> Fixture:
+    fixture = Fixture({"read": read_blob((4_100_000, 4_600_000), start_us=4_000_000)})
+    fixture.grant()
+    return fixture
+
+
+def direct_call(fixture: Fixture, **overrides: object) -> None:
+    """The post_tool_call hook for a computer_use click the model ran itself in 250 ms."""
+    call = {
+        "tool_name": "computer_use",
+        "args": {"action": "click", "element": 3},
+        "result": CLICKED,
+        "duration_ms": 250,
+        "status": "ok",
+        **HOOK_IDS,
+        **overrides,
+    }
+    fixture.acting.on_post_tool_call(**call)
+
+
+def test_act_and_watch_returns_the_result_and_frames_from_the_actions_start(
+    acting: Fixture,
+) -> None:
+    result = acting.acting.act_and_watch({"action": "click", "element": 3, "fps": 4}, **IDS)
+    assert isinstance(result, dict)
+    first = result["content"][0]["text"]
+    assert first.startswith(f"computer_use click element 3 returned: {CLICKED}")
+    images = [part for part in result["content"] if part["type"] == "image_url"]
+    assert len(images) == 2
+    read = acting.client.args_of("read")
+    assert (read["start_us"], read["end_us"], read["fps"]) == (NOW_US, NOW_US + 2_000_000, 4)
+    [(args, kwargs, _)] = acting.dispatched
+    assert args == {"action": "click", "element": 3}
+    assert kwargs == {"session_id": SESSION, "task_id": "task-1"}
+
+
+def test_the_frames_go_on_past_an_action_that_outlasts_the_seconds(acting: Fixture) -> None:
+    acting.action_us = 3_000_000
+    acting.acting.act_and_watch({"action": "click", "element": 3, "seconds": 1}, **IDS)
+    read = acting.client.args_of("read")
+    assert read["start_us"] == NOW_US
+    assert read["end_us"] == NOW_US + 3_000_000 + SETTLE_US
+
+
+def test_act_and_watch_records_start_then_dispatches_then_records_end(acting: Fixture) -> None:
+    acting.acting.act_and_watch({"action": "key", "keys": "ctrl+s", "seconds": 1}, **IDS)
+    [(_, _, requests_before)] = acting.dispatched
+    assert requests_before == 1
+    assert acting.client.ops() == ["event", "event", "read", "events"]
+    start, end = acting.events()
+    assert (start["kind"], end["kind"]) == ("action_start", "action_end")
+    assert start["label"] == end["label"] == "computer_use key ctrl+s"
+    assert start["delivery"] == end["delivery"] == "background"
+
+
+def test_a_denied_action_returns_its_denial_and_no_frames(acting: Fixture) -> None:
+    acting.computer_use_result = DENIED
+    result = acting.acting.act_and_watch({"action": "click", "coordinate": [5, 6]}, **IDS)
+    assert result == DENIED
+    assert acting.client.ops() == ["event", "event"]
+    assert acting.events()[1]["label"] == "computer_use click at (5, 6) failed"
+
+
+def test_a_failed_action_returns_its_error_and_no_frames(acting: Fixture) -> None:
+    acting.computer_use_result = json.dumps({"ok": False, "action": "type", "code": "x"})
+    result = acting.acting.act_and_watch({"action": "type", "text": "secret"}, **IDS)
+    assert result == acting.computer_use_result
+    assert "read" not in acting.client.ops()
+    assert all("secret" not in str(event) for event in acting.events())
+
+
+def test_act_and_watch_without_a_recording_says_to_start_one(acting: Fixture) -> None:
+    acting.client.answers["event"] = DaemonRequestError("not_recording", "no recording")
+    result = json.loads(acting.acting.act_and_watch({"action": "click", "element": 1}, **IDS))
+    assert result == {"error": NOT_RECORDING, "code": "not_recording"}
+    assert "freerun_start" in result["error"]
+    assert acting.dispatched == []
+
+
+def test_act_and_watch_needs_consent_before_anything_runs() -> None:
+    fixture = Fixture()
+    result = json.loads(fixture.acting.act_and_watch({"action": "click", "element": 1}, **IDS))
+    assert result["code"] == "consent_required"
+    assert fixture.client.requests == []
+    assert fixture.dispatched == []
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        ({"action": "capture"}, "action must be one of"),
+        ({"action": "wait", "seconds": 1}, "action must be one of"),
+        ({"action": "click", "seconds": 11}, "seconds must be from 0.5 to 10"),
+        ({"action": "click", "fps": 0}, "fps must be above 0"),
+    ],
+)
+def test_act_and_watch_refuses_bad_arguments_before_acting(
+    acting: Fixture, args: dict[str, object], message: str
+) -> None:
+    result = json.loads(acting.acting.act_and_watch(args, **IDS))
+    assert message in result["error"]
+    assert acting.client.requests == []
+    assert acting.dispatched == []
+
+
+def test_a_foreground_action_takes_the_cursor_and_status_counts_it(acting: Fixture) -> None:
+    acting.computer_use_result = json.dumps(
+        {"ok": True, "action": "click", "delivery_mode": "foreground"}
+    )
+    action = {"action": "click", "element": 2, "delivery_mode": "foreground"}
+    acting.acting.act_and_watch(action, **IDS)
+    start, end, taken = acting.events()
+    assert start["delivery"] == end["delivery"] == "foreground"
+    assert taken == {"kind": "cursor_taken", "label": "computer_use click element 2",
+                     "t_us": NOW_US}  # fmt: skip
+    status = json.loads(acting.live.status({}, **HOOK_IDS))
+    assert status["cursor_taken_in_session"] == 1
+    other = json.loads(acting.live.status({}, conversation_id=CONVERSATION, session_id="s2"))
+    assert other["cursor_taken_in_session"] == 0
+
+
+def test_a_background_action_takes_no_cursor(acting: Fixture) -> None:
+    acting.acting.act_and_watch({"action": "scroll", "direction": "down"}, **IDS)
+    assert [event["kind"] for event in acting.events()] == ["action_start", "action_end"]
+    assert json.loads(acting.live.status({}, **HOOK_IDS))["cursor_taken_in_session"] == 0
+
+
+def test_a_direct_call_starts_its_action_its_duration_before_now(acting: Fixture) -> None:
+    acting.attach()
+    direct_call(acting)
+    start, end = acting.events()
+    assert start == {"kind": "action_start", "label": "computer_use click element 3",
+                     "delivery": "background", "bring_to_front": False,
+                     "ago_us": 250_000}  # fmt: skip
+    assert end == {"kind": "action_end", "label": "computer_use click element 3",
+                   "delivery": "background", "bring_to_front": False}  # fmt: skip
+
+
+def test_a_direct_foreground_call_adds_cursor_taken_at_its_start(acting: Fixture) -> None:
+    acting.attach()
+    args = {"action": "type", "text": "hi", "delivery_mode": "foreground"}
+    direct_call(acting, args=args, duration_ms=400)
+    kinds = [(event["kind"], event.get("t_us")) for event in acting.events()]
+    assert kinds == [
+        ("action_start", None),
+        ("action_end", None),
+        ("cursor_taken", NOW_US - 400_000),
+    ]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"tool_name": "terminal"},
+        {"args": {"action": "capture"}},
+        {"result": DENIED},
+        {"status": "blocked"},
+        {"session_id": "other", "conversation_id": "other"},
+    ],
+)
+def test_direct_calls_that_did_not_act_with_consent_add_no_events(
+    acting: Fixture, overrides: dict[str, object]
+) -> None:
+    acting.attach()
+    direct_call(acting, **overrides)
+    assert acting.client.requests == []
+
+
+def test_direct_calls_never_start_freerund(acting: Fixture) -> None:
+    direct_call(acting)
+    assert acting.client.requests == []
+    assert not acting.live.is_attached()
+
+
+def test_a_direct_call_on_a_stopped_recording_is_left_out_quietly(acting: Fixture) -> None:
+    acting.attach()
+    acting.client.answers["event"] = DaemonRequestError("not_recording", "no recording")
+    direct_call(acting)
+    assert acting.client.ops() == ["event"]
+
+
+def test_a_dispatched_call_is_put_on_the_timeline_once(
+    fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = FakeClient({"event": event_answer, "events": EVENTS, "status": STATUS,
+                         "read": read_blob((4_100_000,), start_us=4_000_000)})  # fmt: skip
+    monkeypatch.setattr(DaemonClient, "attach", lambda settings: client)
+    register(fake_ctx)
+
+    def computer_use(args: dict[str, object], **kwargs: object) -> str:
+        # Hermes would emit post_tool_call itself if it ran hooks for dispatched tools.
+        fake_ctx.call_hook(
+            "post_tool_call", tool_name="computer_use", args=args, result=CLICKED,
+            duration_ms=100, status="ok", **HOOK_IDS,
+        )  # fmt: skip
+        return CLICKED
+
+    fake_ctx.dispatchable["computer_use"] = computer_use
+    hook_ids = {**HOOK_IDS, "tool_call_id": "call-1"}
+    fake_ctx.call_hook("pre_tool_call", tool_name="freerun_start", args={}, **hook_ids)
+    fake_ctx.call_hook("on_tool_start", tool_name="freerun_start", **hook_ids)
+    act = fake_ctx.tools["freerun_act_and_watch"]["handler"]
+    result = act({"action": "click", "element": 1}, **IDS)
+    assert isinstance(result, dict), result
+    kinds = [args["kind"] for op, args in client.requests if op == "event"]
+    assert kinds == ["action_start", "action_end"]
+    [(_, _, kwargs)] = fake_ctx.dispatched
+    assert kwargs == {"session_id": SESSION, "task_id": "task-1"}
+
+
+def test_the_context_line_shows_only_while_a_recording_runs(acting: Fixture) -> None:
+    assert acting.acting.on_pre_llm_call(session_id=SESSION) is None
+    acting.attach()
+    assert acting.acting.on_pre_llm_call(session_id=SESSION) == {"context": RECORDING_CONTEXT}
+    assert acting.acting.on_pre_llm_call(session_id="other") is None
+    acting.client.answers["status"] = {**STATUS, "state": "stopped"}
+    assert acting.acting.on_pre_llm_call(session_id=SESSION) is None
+    acting.client.answers["status"] = {"v": 1, "id": 1, "ok": True, "recording": False}
+    assert acting.acting.on_pre_llm_call(session_id=SESSION) is None
+
+
+def test_the_context_line_needs_consent() -> None:
+    fixture = Fixture()
+    fixture.attach()
+    assert fixture.acting.on_pre_llm_call(session_id=SESSION) is None
+
+
+@pytest.mark.parametrize(
+    ("args", "payload", "delivery"),
+    [
+        ({"action": "click"}, {"ok": True}, Delivery("background", bring_to_front=False)),
+        ({"action": "click", "delivery_mode": "foreground"}, None,
+         Delivery("foreground", bring_to_front=False)),
+        ({"action": "click"}, {"ok": True, "delivery_mode": "foreground"},
+         Delivery("foreground", bring_to_front=False)),
+        ({"action": "key", "delivery_mode": "foreground", "bring_to_front": True}, {"ok": True},
+         Delivery("foreground", bring_to_front=True)),
+        ({"action": "key", "delivery_mode": "foreground"},
+         {"ok": True, "meta": {"foreground_focus": {"invoked": True}}},
+         Delivery("foreground", bring_to_front=True)),
+        ({"action": "focus_app", "app": "Notepad", "raise_window": True}, {"ok": True},
+         Delivery("foreground", bring_to_front=True)),
+        ({"action": "click", "bring_to_front": True}, {"ok": True},
+         Delivery("background", bring_to_front=False)),
+    ],
+)  # fmt: skip
+def test_delivery_is_named_from_the_result_and_the_arguments(
+    args: dict[str, object], payload: dict[str, object] | None, delivery: Delivery
+) -> None:
+    assert delivery_of(args, payload) == delivery
+    assert delivery.takes_cursor == (delivery.mode == "foreground")
+
+
+def test_the_payload_of_a_result_with_a_capture_is_its_action_result() -> None:
+    result = {"_multimodal": True, "content": [], "action_result": {"ok": True, "action": "key"}}
+    assert action_payload(result) == {"ok": True, "action": "key"}
+    assert action_payload("not json") is None
+
+
+def test_labels_name_the_target_but_never_typed_text() -> None:
+    assert action_label({"action": "type", "text": "password"}) == "computer_use type"
+    assert (
+        action_label({"action": "focus_app", "app": "Notepad"}) == "computer_use focus_app Notepad"
+    )
+    assert action_label({"action": "drag", "from_element": 1}) == "computer_use drag"

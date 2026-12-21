@@ -14,6 +14,7 @@ provides_tools:
   - freerun_status
   - freerun_mark
   - freerun_watch
+  - freerun_act_and_watch
 provides_hooks:
   - pre_api_request
   - pre_tool_call
@@ -25,6 +26,7 @@ provides_hooks:
   - on_session_finalize
   - on_session_reset
   - agent_loop_stopped
+  - pre_llm_call
 config_schema:
   read_size: {type: int, default: 768, description: "Long edge of frames in a read, in pixels (128 to 2000)"}
   read_fps: {type: float, default: 2.0, description: "Frames per second in a read when the model does not choose"}

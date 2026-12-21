@@ -11,6 +11,14 @@ use super::*;
 use crate::audio::AudioSource;
 use crate::capture::EndReason;
 
+fn action(edge: ActionEdge, label: Option<String>) -> Action {
+    Action {
+        edge,
+        label,
+        delivery: None,
+    }
+}
+
 #[test]
 fn spikes_close_together_collapse_into_one_burst() {
     let timeline = Timeline::new();
@@ -62,8 +70,8 @@ fn events_merge_in_time_order_within_the_range() {
         t_us: 100,
         kind: AudioEventKind::Ended(AudioSource::Mic),
     }]);
-    timeline.action(250, ActionEdge::Start, None);
-    timeline.action(50, ActionEdge::End, Some("click".into()));
+    timeline.action(250, action(ActionEdge::Start, None));
+    timeline.action(50, action(ActionEdge::End, Some("click".into())));
     let state = timeline.lock();
     let names: Vec<(u64, &str)> = state
         .events_in(60, 1_000)
@@ -100,6 +108,62 @@ fn events_render_their_fields() {
     assert_eq!(
         mark.to_json(),
         json!({"t_us": 7, "kind": "mark", "label": "here"})
+    );
+}
+
+#[test]
+fn actions_render_their_delivery_and_cursor_taken_its_label() {
+    let start = Event {
+        t_us: 9,
+        kind: EventKind::Action(Action {
+            edge: ActionEdge::Start,
+            label: Some("click".into()),
+            delivery: Some(Delivery {
+                mode: DeliveryMode::Foreground,
+                bring_to_front: true,
+            }),
+        }),
+    };
+    assert_eq!(
+        start.to_json(),
+        json!({"t_us": 9, "kind": "action_start", "label": "click",
+               "delivery": "foreground", "bring_to_front": true})
+    );
+    let end = Event {
+        t_us: 10,
+        kind: EventKind::Action(action(ActionEdge::End, None)),
+    };
+    assert_eq!(end.to_json(), json!({"t_us": 10, "kind": "action_end"}));
+    let taken = Event {
+        t_us: 9,
+        kind: EventKind::CursorTaken(Some("click".into())),
+    };
+    assert_eq!(
+        taken.to_json(),
+        json!({"t_us": 9, "kind": "cursor_taken", "label": "click"})
+    );
+}
+
+#[test]
+fn cursor_taken_events_are_counted_and_listed_in_time_order() {
+    let timeline = Timeline::new();
+    timeline.cursor_taken(500, None);
+    timeline.cursor_taken(200, Some("key".into()));
+    timeline.action(200, action(ActionEdge::Start, None));
+    let state = timeline.lock();
+    assert_eq!(state.cursor_taken_count(), 2);
+    let names: Vec<(u64, &str)> = state
+        .events_in(0, 1_000)
+        .iter()
+        .map(|event| (event.t_us, event.name()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (200, "action_start"),
+            (200, "cursor_taken"),
+            (500, "cursor_taken")
+        ]
     );
 }
 

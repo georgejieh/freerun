@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from . import wire
 from .daemon import DaemonError
+from .screen import ScreenTransform, parse_screen
 
 CONTENT_TYPE = "application/x-freerun-read"
 
@@ -54,6 +55,7 @@ class LiveRead:
     """The frames, clip and timeline facts of one read or watch.
 
     `ended_by` is set for a watch only: `end`, `change`, `audio_onset` or `cancelled`.
+    `screen` maps the frames to the screen, when freerund knows where the target lies.
     """
 
     recording_id: str
@@ -69,6 +71,7 @@ class LiveRead:
     notes: tuple[str, ...]
     cancelled: bool
     ended_by: str | None
+    screen: ScreenTransform | None
 
 
 def _slice(payload: memoryview, entry: dict[str, object]) -> str:
@@ -130,6 +133,10 @@ def parse_read_blob(blob: wire.Blob) -> LiveRead:
         )
     size = header.get("size") if isinstance(header.get("size"), dict) else {}
     ended_by = header.get("ended_by")
+    try:
+        screen = parse_screen(header.get("screen"))
+    except ValueError as error:
+        raise LiveReadError(str(error)) from None
     return LiveRead(
         recording_id=str(header.get("recording_id", "")),
         start_us=_integer(header, "start_us"),
@@ -144,6 +151,7 @@ def parse_read_blob(blob: wire.Blob) -> LiveRead:
         notes=tuple(str(note) for note in header.get("notes", [])),
         cancelled=header.get("cancelled") is True,
         ended_by=ended_by if isinstance(ended_by, str) else None,
+        screen=screen,
     )
 
 

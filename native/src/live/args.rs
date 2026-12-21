@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use crate::audio::AudioSource;
 use crate::server::response::{ErrorCode, Failure};
-use crate::timeline::{ActionEdge, MAX_LABEL_CHARS};
+use crate::timeline::{ActionEdge, Delivery, DeliveryMode, MAX_LABEL_CHARS};
 
 /// Highest read or watch frame rate.
 pub const MAX_FPS: f64 = 60.0;
@@ -90,13 +90,35 @@ pub struct WatchArgs {
     pub frames: FrameArgs,
 }
 
+/// What a `mark` or `event` request puts on the timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventEntry {
+    /// A mark (`mark`).
+    Mark,
+    /// An action edge, with its delivery when the request names one (`event`).
+    Action(ActionEdge, Option<Delivery>),
+    /// A `cursor_taken` event (`event`).
+    CursorTaken,
+}
+
+/// When a `mark` or `event` happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventTime {
+    /// When the request arrives.
+    Now,
+    /// At this time on the recording clock (`t_us`).
+    At(u64),
+    /// This many microseconds before the request arrives (`ago_us`).
+    Ago(u64),
+}
+
 /// A `mark` or `event` request: what to put on the timeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventArgs {
-    /// The action edge, for `event`; `None` for a mark.
-    pub edge: Option<ActionEdge>,
-    /// When, or `None` for now.
-    pub t_us: Option<u64>,
+    /// The entry to add.
+    pub entry: EventEntry,
+    /// When it happened.
+    pub time: EventTime,
     /// The label, at most `MAX_LABEL_CHARS` characters.
     pub label: Option<String>,
 }
@@ -316,24 +338,75 @@ pub fn parse_watch(
 /// Parses a `mark` request.
 pub fn parse_mark(fields: &Map<String, Value>) -> Result<EventArgs, Failure> {
     Ok(EventArgs {
-        edge: None,
-        t_us: optional_u64(fields, "t_us")?,
+        entry: EventEntry::Mark,
+        time: event_time(fields)?,
         label: label(fields)?,
     })
 }
 
-/// Parses an `event` request.
+/// Parses an `event` request: `kind` `action_start` or `action_end`, with an optional
+/// `delivery` and `bring_to_front`, or `cursor_taken`.
 pub fn parse_event(fields: &Map<String, Value>) -> Result<EventArgs, Failure> {
-    let edge = fields
-        .get("kind")
-        .and_then(Value::as_str)
-        .and_then(ActionEdge::parse)
-        .ok_or_else(|| bad("`event` needs `kind`: `action_start` or `action_end`"))?;
+    let kind = fields.get("kind").and_then(Value::as_str).unwrap_or("");
+    let entry = match ActionEdge::parse(kind) {
+        Some(edge) => EventEntry::Action(edge, delivery(fields)?),
+        None if kind == "cursor_taken" => {
+            if fields.contains_key("delivery") || fields.contains_key("bring_to_front") {
+                return Err(bad(
+                    "`cursor_taken` takes no `delivery` or `bring_to_front`",
+                ));
+            }
+            EventEntry::CursorTaken
+        }
+        None => {
+            return Err(bad(
+                "`event` needs `kind`: `action_start`, `action_end` or `cursor_taken`",
+            ));
+        }
+    };
     Ok(EventArgs {
-        edge: Some(edge),
-        t_us: optional_u64(fields, "t_us")?,
+        entry,
+        time: event_time(fields)?,
         label: label(fields)?,
     })
+}
+
+/// The time of a `mark` or `event`: `t_us`, `ago_us`, or now when it names neither.
+fn event_time(fields: &Map<String, Value>) -> Result<EventTime, Failure> {
+    match (
+        optional_u64(fields, "t_us")?,
+        optional_u64(fields, "ago_us")?,
+    ) {
+        (None, None) => Ok(EventTime::Now),
+        (Some(t_us), None) => Ok(EventTime::At(t_us)),
+        (None, Some(ago_us)) => Ok(EventTime::Ago(ago_us)),
+        (Some(_), Some(_)) => Err(bad("pass `t_us` or `ago_us`, not both")),
+    }
+}
+
+/// An action's `delivery` and `bring_to_front`, or `None` when it names no delivery.
+fn delivery(fields: &Map<String, Value>) -> Result<Option<Delivery>, Failure> {
+    let bring_to_front = optional_bool(fields, "bring_to_front")?;
+    let mode = match fields.get("delivery") {
+        None | Some(Value::Null) => {
+            return match bring_to_front {
+                None => Ok(None),
+                Some(_) => Err(bad("`bring_to_front` needs a `delivery`")),
+            };
+        }
+        Some(value) => value
+            .as_str()
+            .and_then(DeliveryMode::parse)
+            .ok_or_else(|| bad("`delivery` must be `background` or `foreground`"))?,
+    };
+    let bring_to_front = bring_to_front.unwrap_or(false);
+    if bring_to_front && mode != DeliveryMode::Foreground {
+        return Err(bad("`bring_to_front` needs the `foreground` delivery"));
+    }
+    Ok(Some(Delivery {
+        mode,
+        bring_to_front,
+    }))
 }
 
 /// Parses an `events` request: its range, from 0 and to the end of time by default.

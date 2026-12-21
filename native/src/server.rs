@@ -188,6 +188,9 @@ impl Daemon {
 pub fn serve(runtime_dir: &Path, idle: Duration) -> Result<ExitCode, ServeError> {
     use crate::platform::windows::pipe::{PipeListener, endpoint_name};
 
+    // Awareness set before, as by a manifest, is kept.
+    let _ = crate::platform::windows::capture::use_physical_pixels();
+
     let Some(folder) = runtime::RuntimeFolder::acquire(runtime_dir)? else {
         return Ok(ExitCode::from(LOCK_HELD_EXIT_CODE));
     };

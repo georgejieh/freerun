@@ -159,6 +159,68 @@ fn marks_events_and_since_work_together() {
 }
 
 #[test]
+fn action_events_carry_their_delivery_and_cursor_taken_is_counted() {
+    let client = recording();
+    std::thread::sleep(Duration::from_millis(400));
+    let start = client.request(
+        2,
+        "event",
+        json!({"kind": "action_start", "ago_us": 300_000, "label": "click",
+               "delivery": "foreground", "bring_to_front": false}),
+    );
+    let end = client.request(
+        3,
+        "event",
+        json!({"kind": "action_end", "delivery": "foreground"}),
+    );
+    let start_us = start["t_us"].as_u64().unwrap();
+    let end_us = end["t_us"].as_u64().unwrap();
+    assert!(end_us >= start_us + 300_000, "{start_us} {end_us}");
+    assert_eq!(start["recording_id"], end["recording_id"]);
+    let taken = client.request(
+        4,
+        "event",
+        json!({"kind": "cursor_taken", "t_us": start_us, "label": "click"}),
+    );
+    assert_eq!(taken["kind"], "cursor_taken");
+    let status = client.request(5, "status", json!({}));
+    assert_eq!(status["cursor_taken"], 1);
+    let events = client.request(6, "events", json!({"start_us": start_us}));
+    let ours: Vec<&Value> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] != "change" && event["kind"] != "audio_onset")
+        .collect();
+    assert_eq!(
+        ours,
+        [
+            &json!({"t_us": start_us, "kind": "action_start", "label": "click",
+                    "delivery": "foreground", "bring_to_front": false}),
+            &json!({"t_us": start_us, "kind": "cursor_taken", "label": "click"}),
+            &json!({"t_us": end_us, "kind": "action_end",
+                    "delivery": "foreground", "bring_to_front": false}),
+        ]
+    );
+}
+
+#[test]
+fn metadata_and_read_headers_map_frames_to_the_screen() {
+    let client = recording();
+    std::thread::sleep(Duration::from_millis(300));
+    let expected = json!({
+        "area": "monitor", "x": -1536, "y": 0, "width": 1536, "height": 864,
+        "content": {"left": 0, "top": 0, "width": 768, "height": 432},
+        "scale_x": 2.0, "scale_y": 2.0,
+    });
+    let metadata = client.request(2, "metadata", json!({}));
+    assert_eq!(metadata["screen"], expected);
+    client.send_json(json!({"v": 1, "id": 3, "op": "read", "start_us": 0, "fps": 2}));
+    let (read, _) = blob(&client, 3);
+    assert_eq!(split(&read).0["screen"], expected);
+}
+
+#[test]
 fn a_second_start_is_busy_and_a_repeated_key_gets_the_first_result() {
     let client = recording();
     let again = client.request(2, "start", json!({"target": "test_pattern"}));

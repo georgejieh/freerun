@@ -4,6 +4,7 @@ import dataclasses
 from pathlib import Path
 
 from . import schemas
+from .act import Acting
 from .budget import Limits
 from .consent import Consent
 from .live import LiveTools
@@ -21,6 +22,7 @@ def register(ctx: object) -> None:
     routes = RouteTable()
     consent = Consent(ctx)
     tools = LiveTools(settings, routes, Limits(), consent)
+    acting = Acting(settings, routes, tools, consent, ctx.dispatch_tool)
     handlers = {
         "freerun_metadata": tools.metadata,
         "freerun_read": tools.read,
@@ -29,6 +31,7 @@ def register(ctx: object) -> None:
         "freerun_status": tools.status,
         "freerun_mark": tools.mark,
         "freerun_watch": tools.watch,
+        "freerun_act_and_watch": acting.act_and_watch,
     }
     for schema in schemas.TOOLS:
         name = str(schema["name"])
@@ -39,6 +42,8 @@ def register(ctx: object) -> None:
     ctx.register_hook("post_approval_response", consent.on_post_approval_response)
     ctx.register_hook("on_tool_start", consent.on_tool_start)
     ctx.register_hook("post_tool_call", consent.on_post_tool_call)
+    ctx.register_hook("post_tool_call", acting.on_post_tool_call)
+    ctx.register_hook("pre_llm_call", acting.on_pre_llm_call)
     ctx.register_hook("post_compaction", consent.on_post_compaction)
     ctx.register_hook("on_session_finalize", consent.on_session_finalize)
     ctx.register_hook("on_session_reset", consent.on_session_reset)

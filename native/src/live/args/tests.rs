@@ -91,13 +91,62 @@ fn watch_seconds_are_bounded() {
 }
 
 #[test]
+fn action_events_take_a_delivery_and_bring_to_front_only_in_the_foreground() {
+    let foreground =
+        json!({"kind": "action_start", "delivery": "foreground", "bring_to_front": true});
+    assert_eq!(
+        parse_event(&fields(foreground)).unwrap().entry,
+        EventEntry::Action(
+            ActionEdge::Start,
+            Some(Delivery {
+                mode: DeliveryMode::Foreground,
+                bring_to_front: true
+            })
+        )
+    );
+    let background = json!({"kind": "action_end", "delivery": "background"});
+    assert_eq!(
+        parse_event(&fields(background)).unwrap().entry,
+        EventEntry::Action(
+            ActionEdge::End,
+            Some(Delivery {
+                mode: DeliveryMode::Background,
+                bring_to_front: false
+            })
+        )
+    );
+    for refused in [
+        json!({"kind": "action_start", "delivery": "background", "bring_to_front": true}),
+        json!({"kind": "action_start", "bring_to_front": false}),
+        json!({"kind": "action_start", "delivery": "sideways"}),
+        json!({"kind": "cursor_taken", "delivery": "foreground"}),
+    ] {
+        assert_eq!(
+            parse_event(&fields(refused.clone())).unwrap_err().code,
+            ErrorCode::BadRequest,
+            "{refused}"
+        );
+    }
+}
+
+#[test]
 fn marks_and_events_check_their_kind_and_label() {
     let mark = parse_mark(&fields(json!({"label": "here"}))).unwrap();
-    assert_eq!((mark.edge, mark.label.as_deref()), (None, Some("here")));
+    assert_eq!(
+        (mark.entry, mark.time, mark.label.as_deref()),
+        (EventEntry::Mark, EventTime::Now, Some("here"))
+    );
     let event = parse_event(&fields(json!({"kind": "action_end", "t_us": 3}))).unwrap();
-    assert_eq!(event.edge, Some(ActionEdge::End));
-    assert_eq!(event.t_us, Some(3));
+    assert_eq!(event.entry, EventEntry::Action(ActionEdge::End, None));
+    assert_eq!(event.time, EventTime::At(3));
+    let taken = parse_event(&fields(json!({"kind": "cursor_taken", "ago_us": 40}))).unwrap();
+    assert_eq!(
+        (taken.entry, taken.time),
+        (EventEntry::CursorTaken, EventTime::Ago(40))
+    );
     assert!(parse_event(&fields(json!({"kind": "jump"}))).is_err());
+    let both = json!({"kind": "action_start", "t_us": 3, "ago_us": 4});
+    assert!(parse_event(&fields(both)).is_err());
     let long = "x".repeat(MAX_LABEL_CHARS + 1);
     assert!(parse_mark(&fields(json!({"label": long}))).is_err());
 }

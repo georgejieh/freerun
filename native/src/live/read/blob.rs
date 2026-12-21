@@ -49,6 +49,7 @@ pub(super) fn blob(
         "end_us": covered.end_us,
         "fps": (fps * 1_000.0).round() / 1_000.0,
         "size": size_json(recording.info.size),
+        "screen": recording.screen_json(),
         "frames": frame_headers,
         "skipped": skipped,
         "audio": audio,

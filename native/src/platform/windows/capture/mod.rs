@@ -16,6 +16,7 @@ mod scaler;
 mod target;
 mod wgc;
 
+use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -23,8 +24,12 @@ use std::thread::JoinHandle;
 
 use thiserror::Error;
 use windows::Graphics::Capture::Direct3D11CaptureFrame;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
 
 pub use pool::{POOL_SLOTS, SlotLease};
 
@@ -34,6 +39,7 @@ use crate::capture::{CaptureEvent, SourceMethod};
 use crate::change::{ChangeError, Thumbnail};
 use crate::clock::RecordingClock;
 use crate::scale::{READ_LONG_EDGE, ScaleError, Size};
+use crate::screen::{AreaKind, ScreenArea};
 
 /// The default capture rate, in pictures per second.
 pub const DEFAULT_FPS: u32 = 30;
@@ -323,6 +329,39 @@ impl<S: FrameSink + Send + 'static> Drop for Capture<S> {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+/// Makes the process aware of each monitor's DPI, so the desktop coordinates Windows reports
+/// to it are physical pixels, the pixels capture takes. Fails when the awareness was set
+/// before, which leaves it as it was.
+pub fn use_physical_pixels() -> windows::core::Result<()> {
+    // SAFETY: the context is one of the predefined values.
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
+}
+
+/// The area monitor `index` covers on the desktop.
+pub fn monitor_area(index: usize) -> Result<ScreenArea, CaptureError> {
+    let monitor = probe::monitors()?
+        .into_iter()
+        .nth(index)
+        .ok_or(CaptureError::NoMonitor(index))?;
+    Ok(area_of(AreaKind::Monitor, monitor.rect))
+}
+
+/// The area window `handle`'s frame covers now, or `None` when Windows does not say.
+pub fn window_area(handle: isize) -> Option<ScreenArea> {
+    probe::window_frame(HWND(handle as *mut c_void))
+        .map(|rect| area_of(AreaKind::WindowFrame, rect))
+}
+
+fn area_of(kind: AreaKind, rect: RECT) -> ScreenArea {
+    ScreenArea {
+        kind,
+        x: rect.left,
+        y: rect.top,
+        width: rect.right.saturating_sub(rect.left).max(0) as u32,
+        height: rect.bottom.saturating_sub(rect.top).max(0) as u32,
     }
 }
 

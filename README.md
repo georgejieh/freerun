@@ -15,7 +15,7 @@ Early development. The design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 | Watching video files (`freerun_metadata`, `freerun_read`) | Works |
 | Playtesting a Godot game from a recorded run (addon and skills) | Works |
 | Recording and the replay buffer (Windows): live screen and live audio (`freerun_start`, `freerun_read`, `freerun_watch`) | Works with a self-built `freerund` |
-| Acting on the computer and watching the result | Not started |
+| Acting on the computer and watching the result (`freerun_act_and_watch`, with Hermes's `computer_use`) | Works with a self-built `freerund` |
 | Watching alongside you, overlays, voice | Not started |
 | macOS and Linux | Not started |
 
@@ -36,6 +36,7 @@ The plugin adds these tools and two skills:
 - `freerun_read` returns frames and audio from a range of a video file, at the frame rate, size and crop the agent chooses, or from a range of the live recording. A read returns at most 50 frames.
 - `freerun_start` starts recording the screen, a monitor or a window with its sound, after you approve it once in the conversation. `freerun_stop` stops it and `freerun_status` reports on it.
 - `freerun_mark` puts a labelled mark on the recording, and `freerun_watch` returns what happens over the next seconds, or until the screen changes or a sound starts.
+- `freerun_act_and_watch` runs one action of Hermes's `computer_use` tool, such as a click or a key press, and returns its result with the frames and audio from the moment it started. Actions the agent runs with `computer_use` itself are put on the recording's timeline too, and an action that takes your pointer and focus is counted, so `freerun_status` says how often that happened.
 - The `freerun:video-review` skill describes how to review a video. The `freerun:playtest` skill describes how to record and review a repeatable run of a Godot game.
 
 ## Requirements

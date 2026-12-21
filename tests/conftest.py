@@ -3,6 +3,7 @@
 import os
 import sys
 import types
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -69,13 +70,18 @@ def native_settings() -> Settings:
 
 
 class FakeContext:
-    """Records what a plugin registers, and serves settings from a dictionary."""
+    """Records what a plugin registers and serves settings from a dictionary.
+
+    `dispatch_tool` runs the handlers in `dispatchable` and records each call in `dispatched`.
+    """
 
     def __init__(self, config: dict[str, object] | None = None) -> None:
         self.config = config or {}
         self.tools: dict[str, dict[str, object]] = {}
-        self.hooks: dict[str, object] = {}
+        self.hooks: dict[str, list[Callable[..., object]]] = {}
         self.skills: dict[str, Path] = {}
+        self.dispatchable: dict[str, Callable[..., object]] = {}
+        self.dispatched: list[tuple[str, dict[str, object], dict[str, object]]] = []
 
     def get_config(self, key: str, default: object = None) -> object:
         return self.config.get(key, default)
@@ -83,8 +89,16 @@ class FakeContext:
     def register_tool(self, **entry: object) -> None:
         self.tools[str(entry["name"])] = entry
 
-    def register_hook(self, name: str, callback: object) -> None:
-        self.hooks[name] = callback
+    def register_hook(self, name: str, callback: Callable[..., object]) -> None:
+        self.hooks.setdefault(name, []).append(callback)
+
+    def call_hook(self, name: str, **kwargs: object) -> list[object]:
+        """What each callback registered for hook `name` returns, as Hermes collects them."""
+        return [callback(**kwargs) for callback in self.hooks.get(name, [])]
+
+    def dispatch_tool(self, tool_name: str, args: dict, **kwargs: object) -> object:
+        self.dispatched.append((tool_name, dict(args), dict(kwargs)))
+        return self.dispatchable[tool_name](args, **kwargs)
 
     def register_skill(self, name: str, path: Path) -> None:
         self.skills[name] = path

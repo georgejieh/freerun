@@ -191,6 +191,7 @@ def test_stop_and_status_report_times_in_seconds(live: Fixture) -> None:
         "state": "paused",
         "reason": "minimised",
         "duration_s": 2.5,
+        "cursor_taken_in_session": 0,
     }
 
 

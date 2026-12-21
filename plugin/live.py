@@ -7,7 +7,7 @@ import threading
 from collections.abc import Callable, Mapping
 
 from .budget import Limits
-from .consent import Consent
+from .consent import Consent, remember
 from .daemon import DaemonClient, DaemonError, DaemonGone, PendingRequest
 from .handlers import FileTools, error_result
 from .live_errors import daemon_failure
@@ -79,6 +79,8 @@ class LiveTools:
         self._lock = threading.Lock()
         self._client: DaemonClient | None = None
         self._pending: dict[str, set[PendingRequest]] = {}
+        # Per session: the recording its foreground actions took the cursor in, and how often.
+        self._cursor_taken: dict[str, tuple[str, int]] = {}
 
     def start(
         self,
@@ -109,7 +111,7 @@ class LiveTools:
             "fps": min(self._settings.capture_fps, MAX_CAPTURE_FPS),
         }
         try:
-            started = report(self._request("start", fields, START_TIMEOUT_S))
+            started = report(self.request("start", fields, START_TIMEOUT_S))
         except FAILURES as error:
             return daemon_failure(error, "start")
         return json.dumps({**started, "note": START_NOTE})
@@ -127,7 +129,7 @@ class LiveTools:
         if refused is not None:
             return refused
         try:
-            return json.dumps(report(self._request("stop", {}, CONTROL_TIMEOUT_S)))
+            return json.dumps(report(self.request("stop", {}, CONTROL_TIMEOUT_S)))
         except FAILURES as error:
             return daemon_failure(error, "stop")
 
@@ -139,14 +141,25 @@ class LiveTools:
         session_id: str = "",
         **_: object,
     ) -> str:
-        """Whether a recording runs, and its target, state, encoder and audio sources."""
-        refused = self._consent.read_refusal(conversation_id or "", session_id or "")
+        """Whether a recording runs, and its target, state, encoder and audio sources.
+
+        `cursor_taken` counts the foreground actions on the recording that took the user's
+        cursor; `cursor_taken_in_session` counts those of this session.
+        """
+        session_id = session_id or ""
+        refused = self._consent.read_refusal(conversation_id or "", session_id)
         if refused is not None:
             return refused
         try:
-            return json.dumps(report(self._request("status", {}, CONTROL_TIMEOUT_S)))
+            status = report(self.request("status", {}, CONTROL_TIMEOUT_S))
         except FAILURES as error:
             return daemon_failure(error, "status")
+        if status.get("recording") is True:
+            with self._lock:
+                recording_id, count = self._cursor_taken.get(session_id, ("", 0))
+            same = recording_id == status.get("recording_id")
+            status["cursor_taken_in_session"] = count if same else 0
+        return json.dumps(status)
 
     def mark(
         self,
@@ -164,7 +177,7 @@ class LiveTools:
         if not isinstance(label, str) or len(label) > MAX_LABEL_CHARS:
             return error_result(f"label must be text of at most {MAX_LABEL_CHARS} characters")
         try:
-            return json.dumps(report(self._request("mark", {"label": label}, CONTROL_TIMEOUT_S)))
+            return json.dumps(report(self.request("mark", {"label": label}, CONTROL_TIMEOUT_S)))
         except FAILURES as error:
             return daemon_failure(error, "mark")
 
@@ -186,7 +199,7 @@ class LiveTools:
         except ValueError as error:
             return error_result(str(error))
         timeout_s = float(request.fields["seconds"]) + WATCH_EXTRA_S
-        return self._read_result("watch", request, session_id, timeout_s)
+        return self.read_result("watch", request, session_id, timeout_s)
 
     def read(
         self,
@@ -209,11 +222,11 @@ class LiveTools:
             return error_result(str(error))
         if request.needs_start:
             try:
-                metadata = self._request("metadata", {}, CONTROL_TIMEOUT_S)
+                metadata = self.request("metadata", {}, CONTROL_TIMEOUT_S)
                 request = with_default_start(request, metadata)
             except FAILURES as error:
                 return daemon_failure(error, "read")
-        return self._read_result("read", request, session_id, READ_TIMEOUT_S)
+        return self.read_result("read", request, session_id, READ_TIMEOUT_S)
 
     def metadata(
         self,
@@ -230,7 +243,7 @@ class LiveTools:
         if refused is not None:
             return refused
         try:
-            described = report(self._request("metadata", {}, CONTROL_TIMEOUT_S))
+            described = report(self.request("metadata", {}, CONTROL_TIMEOUT_S))
         except FAILURES as error:
             return daemon_failure(error, "metadata")
         events, notes = self._events(0, None)
@@ -251,6 +264,18 @@ class LiveTools:
                 if client is not None:
                     client.cancel(request.id)
 
+    def is_attached(self) -> bool:
+        """Whether this process has attached to freerund; hooks check it so they never start one."""
+        with self._lock:
+            return self._client is not None
+
+    def count_cursor_taken(self, session_id: str, recording_id: str) -> None:
+        """Count a foreground action of `session_id` that took the cursor in `recording_id`."""
+        with self._lock:
+            held, count = self._cursor_taken.get(session_id, (recording_id, 0))
+            count = count + 1 if held == recording_id else 1
+            remember(self._cursor_taken, session_id, (recording_id, count))
+
     def _client_attached(self) -> DaemonClient:
         """The client of freerund, attached on first use."""
         with self._lock:
@@ -259,11 +284,11 @@ class LiveTools:
                 self._client = attach(self._settings)
             return self._client
 
-    def _request(self, op: str, fields: dict[str, object], timeout_s: float) -> object:
+    def request(self, op: str, fields: dict[str, object], timeout_s: float) -> object:
         """The answer freerund gives to `op`."""
         return self._client_attached().request(op, fields, timeout_s=timeout_s)
 
-    def _read_result(
+    def read_result(
         self, op: str, request: LiveRequest, session_id: str, timeout_s: float
     ) -> dict[str, object] | str:
         """The tool result of a `read` or `watch`: its frames, clip and timeline, or the error."""
@@ -316,7 +341,7 @@ class LiveTools:
             # The range of `events` ends before `end_us`; one more includes an event at the end.
             fields["end_us"] = end_us + 1
         try:
-            answer = self._request("events", fields, CONTROL_TIMEOUT_S)
+            answer = self.request("events", fields, CONTROL_TIMEOUT_S)
             if not isinstance(answer, dict):
                 raise DaemonError("freerund answered `events` with a blob")
             events = parse_events(answer)
