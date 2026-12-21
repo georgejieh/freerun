@@ -49,6 +49,11 @@ impl StopSignal {
         }
     }
 
+    /// The event the signal sets, for a wait on it with other handles.
+    pub fn handle(&self) -> HANDLE {
+        raw(&self.event)
+    }
+
     /// Whether the signal is set.
     pub fn is_stopped(&self) -> bool {
         // SAFETY: a zero timeout only tests the event's state.

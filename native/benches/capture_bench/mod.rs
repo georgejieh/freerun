@@ -1,6 +1,8 @@
 //! The Windows cases of the capture bench: capture alone into a counting sink, and recording,
-//! where capture feeds the encoder and the encoder the hot tier.
+//! where capture feeds the encoder and the encoder the hot tier. With the argument `audio`, it
+//! measures audio capture instead.
 
+mod audio;
 mod ffplay;
 mod record;
 
@@ -62,6 +64,12 @@ pub fn main() -> ExitCode {
     match cycles_per_second {
         Some(rate) => println!("processor cycle counter: {:.3} GHz", rate / 1e9),
         None => println!("processor cycle counter: not measured on this processor"),
+    }
+    if std::env::args().any(|arg| arg == "audio") {
+        return match audio::case(measure, cycles_per_second) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(()) => ExitCode::FAILURE,
+        };
     }
     score_cost();
     let mut failed = false;

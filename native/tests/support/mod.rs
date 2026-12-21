@@ -1,9 +1,11 @@
-//! Helpers for the Windows capture and encoder tests: test windows, a sink that records what
-//! capture hands it, and ways to start a capture into it and wait on what it records.
+//! Helpers for the Windows capture, encoder and audio tests: test windows, a sink that records
+//! what capture hands it, ways to start a capture into it and wait on what it records, and tone
+//! bursts played through the default output device.
 
 #![allow(dead_code)]
 
 pub mod sink;
+pub mod tone;
 pub mod window;
 
 use std::sync::Arc;

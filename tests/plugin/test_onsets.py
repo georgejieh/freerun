@@ -1,13 +1,16 @@
 """Tests for finding the times sounds begin in audio."""
 
 import array
+import json
 import math
 import time
+from pathlib import Path
 
 import pytest
 from freerun.plugin.onsets import audio_onsets
 
 RATE_HZ = 16_000
+FIXTURE_DIR = Path(__file__).resolve().parent.parent / "fixtures" / "onsets"
 
 
 def tone(duration_s: float, amplitude: float = 0.5, hertz: float = 1000.0) -> bytes:
@@ -55,3 +58,18 @@ def test_audio_onsets_handles_ten_minutes_in_under_a_second() -> None:
     onsets = audio_onsets(pcm, RATE_HZ)
     assert time.perf_counter() - started_s < 1.0
     assert len(onsets) == 600
+
+
+def test_audio_onsets_finds_the_onsets_planted_in_the_shared_fixture() -> None:
+    planted = json.loads((FIXTURE_DIR / "planted.json").read_text(encoding="utf-8"))
+    pcm = (FIXTURE_DIR / "planted.pcm").read_bytes()
+    onsets = audio_onsets(pcm, planted["rate_hz"])
+    assert onsets == pytest.approx(tuple(planted["onsets_s"]), abs=planted["tolerance_s"])
+
+
+def test_onset_fixture_generator_matches_the_committed_files(tmp_path: Path) -> None:
+    import make_onset_fixture  # noqa: PLC0415
+
+    make_onset_fixture.write(tmp_path)
+    for name in ("planted.pcm", "planted.json"):
+        assert (tmp_path / name).read_bytes() == (FIXTURE_DIR / name).read_bytes(), name
