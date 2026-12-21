@@ -19,6 +19,7 @@ from freerun.plugin.consent import Consent
 from freerun.plugin.daemon import DaemonClient
 from freerun.plugin.live import LiveTools
 from freerun.plugin.live_errors import NOT_RECORDING_READ
+from freerun.plugin.offers import ToolOffers
 from freerun.plugin.route import RouteTable
 from freerun.plugin.settings import Settings
 from live_fakes import LocalTurn
@@ -153,7 +154,9 @@ def test_act_and_watch_and_a_direct_call_put_actions_on_the_timeline(
         return clicked
 
     consent = tools._consent
-    acting = Acting(native_settings, tools._routes, tools, consent, computer_use)
+    offers = ToolOffers()
+    offers.record(SESSION, {"tools": [{"name": "computer_use"}]})
+    acting = Acting(native_settings, tools._routes, tools, consent, offers, call=computer_use)
     json.loads(tools.start(START, **IDS))
     wait_for_recording(tools, until_s=0.5)
     action = {"action": "click", "element": 1, "delivery_mode": "foreground", "seconds": 1}

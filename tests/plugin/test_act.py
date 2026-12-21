@@ -1,10 +1,12 @@
 """Tests for acting while freerun records: act and watch, the action hooks and their delivery."""
 
 import json
+import sys
 
 import pytest
 from conftest import FakeContext
 from freerun.plugin.act import (
+    NO_TOOL_PATH,
     RECORDING_CONTEXT,
     SETTLE_US,
     Acting,
@@ -18,6 +20,7 @@ from freerun.plugin.consent import Consent
 from freerun.plugin.daemon import DaemonClient, DaemonRequestError
 from freerun.plugin.live import LiveTools
 from freerun.plugin.live_errors import NOT_RECORDING
+from freerun.plugin.offers import NOT_OFFERED, ToolOffers
 from freerun.plugin.registration import register
 from freerun.plugin.route import RouteTable
 from freerun.plugin.settings import Settings
@@ -36,6 +39,8 @@ STATUS = {
 }  # fmt: skip
 CLICKED = json.dumps({"ok": True, "action": "click", "verdict": {"decision": "done"}})
 DENIED = json.dumps({"error": "denied by user", "action": "click"})
+WITH_COMPUTER_USE = {"tools": [{"type": "function", "function": {"name": "computer_use"}}]}
+WITHOUT_COMPUTER_USE = {"tools": [{"type": "function", "function": {"name": "terminal"}}]}
 
 
 def event_answer(args: dict[str, object], now_us: int = NOW_US) -> dict[str, object]:
@@ -66,9 +71,13 @@ class Fixture:
         self.live = LiveTools(
             Settings(), self.routes, Limits(), self.consent, attach=lambda _: self.client
         )
+        self.offers = ToolOffers()
+        self.offers.record(SESSION, WITH_COMPUTER_USE)
         self.computer_use_result: object = CLICKED
         self.dispatched: list[tuple[dict[str, object], dict[str, object], int]] = []
-        self.acting = Acting(Settings(), self.routes, self.live, self.consent, self.dispatch)
+        self.acting = Acting(
+            Settings(), self.routes, self.live, self.consent, self.offers, call=self.dispatch
+        )
 
     def dispatch(self, tool_name: str, args: dict[str, object], **kwargs: object) -> object:
         assert tool_name == "computer_use"
@@ -121,7 +130,10 @@ def test_act_and_watch_returns_the_result_and_frames_from_the_actions_start(
     assert (read["start_us"], read["end_us"], read["fps"]) == (NOW_US, NOW_US + 2_000_000, 4)
     [(args, kwargs, _)] = acting.dispatched
     assert args == {"action": "click", "element": 3}
-    assert kwargs == {"session_id": SESSION, "task_id": "task-1"}
+    call_id = kwargs.pop("tool_call_id")
+    assert isinstance(call_id, str)
+    assert call_id.startswith("freerun-act-")
+    assert kwargs == {**IDS, "user_task": None}
 
 
 def test_the_frames_go_on_past_an_action_that_outlasts_the_seconds(acting: Fixture) -> None:
@@ -269,33 +281,99 @@ def test_a_direct_call_on_a_stopped_recording_is_left_out_quietly(acting: Fixtur
     assert acting.client.ops() == ["event"]
 
 
-def test_a_dispatched_call_is_put_on_the_timeline_once(
-    fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def registered(fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch) -> FakeClient:
+    """The client of freerun registered on `fake_ctx`, approved and offered computer_use."""
     client = FakeClient({"event": event_answer, "events": EVENTS, "status": STATUS,
                          "read": read_blob((4_100_000,), start_us=4_000_000)})  # fmt: skip
     monkeypatch.setattr(DaemonClient, "attach", lambda settings: client)
     register(fake_ctx)
-
-    def computer_use(args: dict[str, object], **kwargs: object) -> str:
-        # Hermes would emit post_tool_call itself if it ran hooks for dispatched tools.
-        fake_ctx.call_hook(
-            "post_tool_call", tool_name="computer_use", args=args, result=CLICKED,
-            duration_ms=100, status="ok", **HOOK_IDS,
-        )  # fmt: skip
-        return CLICKED
-
-    fake_ctx.dispatchable["computer_use"] = computer_use
+    fake_ctx.callable_tools["computer_use"] = lambda args, **ids: CLICKED
     hook_ids = {**HOOK_IDS, "tool_call_id": "call-1"}
     fake_ctx.call_hook("pre_tool_call", tool_name="freerun_start", args={}, **hook_ids)
     fake_ctx.call_hook("on_tool_start", tool_name="freerun_start", **hook_ids)
+    fake_ctx.call_hook("pre_api_request", session_id=SESSION,
+                       request={"method": "POST", "body": WITH_COMPUTER_USE})  # fmt: skip
+    return client
+
+
+def test_computer_use_runs_through_hermess_tool_path_and_goes_on_the_timeline_once(
+    fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = registered(fake_ctx, monkeypatch)
     act = fake_ctx.tools["freerun_act_and_watch"]["handler"]
-    result = act({"action": "click", "element": 1}, **IDS)
+    result = act({"action": "click", "element": 1}, **IDS, user_task="open the file")
     assert isinstance(result, dict), result
     kinds = [args["kind"] for op, args in client.requests if op == "event"]
     assert kinds == ["action_start", "action_end"]
-    [(_, _, kwargs)] = fake_ctx.dispatched
-    assert kwargs == {"session_id": SESSION, "task_id": "task-1"}
+    [(name, args, ids)] = fake_ctx.called
+    assert (name, args) == ("computer_use", {"action": "click", "element": 1})
+    assert ids["session_id"] == SESSION
+    assert ids["conversation_id"] == CONVERSATION
+    assert ids["task_id"] == "task-1"
+    assert ids["user_task"] == "open the file"
+    assert str(ids["tool_call_id"]).startswith("freerun-act-")
+    assert fake_ctx.approvals == []
+
+
+def test_a_block_from_another_plugin_reaches_the_model_and_reads_no_frames(
+    fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = registered(fake_ctx, monkeypatch)
+
+    def guard(*, tool_name: str = "", **_: object) -> dict[str, str] | None:
+        if tool_name == "computer_use":
+            return {"action": "block", "message": "clicks are off today"}
+        return None
+
+    fake_ctx.register_hook("pre_tool_call", guard)
+    ran: list[object] = []
+    fake_ctx.callable_tools["computer_use"] = lambda args, **ids: ran.append(args) or CLICKED
+    act = fake_ctx.tools["freerun_act_and_watch"]["handler"]
+    result = act({"action": "click", "element": 1}, **IDS)
+    assert json.loads(result) == {"error": "clicks are off today"}
+    assert ran == []
+    assert [op for op, _ in client.requests] == ["event", "event"]
+    start, end = (args for op, args in client.requests if op == "event")
+    assert (start["kind"], end["kind"]) == ("action_start", "action_end")
+    assert end["label"] == "computer_use click element 1 failed"
+
+
+def test_without_hermess_tool_path_act_and_watch_says_so_before_acting(
+    fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = registered(fake_ctx, monkeypatch)
+    monkeypatch.setitem(sys.modules, "tools.calls", None)
+    act = fake_ctx.tools["freerun_act_and_watch"]["handler"]
+    result = json.loads(act({"action": "click", "element": 1}, **IDS))
+    assert result["error"].startswith(NO_TOOL_PATH)
+    assert client.requests == []
+
+
+@pytest.mark.parametrize(
+    "requests",
+    [[], [WITHOUT_COMPUTER_USE], [WITH_COMPUTER_USE, WITHOUT_COMPUTER_USE], [{"model": "m"}]],
+    ids=["no request", "not offered", "no longer offered", "no tools"],
+)
+def test_act_and_watch_refuses_unless_the_latest_request_offered_computer_use(
+    requests: list[dict[str, object]],
+) -> None:
+    fixture = Fixture()
+    fixture.grant()
+    fixture.offers.on_session_finalize(session_id=SESSION)
+    for request in requests:
+        fixture.offers.record(SESSION, request)
+    result = json.loads(fixture.acting.act_and_watch({"action": "click", "element": 1}, **IDS))
+    assert result == {"error": NOT_OFFERED, "code": "computer_use_disabled"}
+    assert fixture.client.requests == []
+    assert fixture.dispatched == []
+
+
+def test_act_and_watch_acts_once_the_latest_request_offers_computer_use(acting: Fixture) -> None:
+    acting.offers.record(SESSION, WITHOUT_COMPUTER_USE)
+    acting.offers.record(SESSION, WITH_COMPUTER_USE)
+    result = acting.acting.act_and_watch({"action": "click", "element": 1}, **IDS)
+    assert isinstance(result, dict)
+    assert len(acting.dispatched) == 1
 
 
 def test_the_context_line_shows_only_while_a_recording_runs(acting: Fixture) -> None:

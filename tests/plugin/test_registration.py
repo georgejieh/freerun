@@ -42,6 +42,11 @@ def test_register_registers_declared_hooks(fake_ctx: object) -> None:
     assert sorted(fake_ctx.hooks) == sorted(manifest()["provides_hooks"])
 
 
+def test_register_registers_declared_middleware(fake_ctx: object) -> None:
+    register(fake_ctx)
+    assert sorted(fake_ctx.middleware) == sorted(manifest()["provides_middleware"])
+
+
 @pytest.mark.parametrize("schema", schemas.TOOLS, ids=lambda schema: schema["name"])
 def test_every_tool_schema_is_an_object_whose_required_fields_exist(
     schema: dict[str, object],

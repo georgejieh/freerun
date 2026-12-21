@@ -12,6 +12,7 @@ import contextvars
 import dataclasses
 import json
 import logging
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
@@ -21,6 +22,7 @@ from .handlers import error_result
 from .live import CONTROL_TIMEOUT_S, FAILURES, READ_TIMEOUT_S, LiveTools
 from .live_errors import daemon_failure
 from .live_request import LiveRequest, frame_fields, optional_number
+from .offers import ToolOffers
 from .route import Route, RouteTable
 from .settings import Settings
 
@@ -57,7 +59,11 @@ RECORDING_CONTEXT = (
     "freerun_read, or act with freerun_act_and_watch to see what an action does."
 )
 
-# True while this thread runs the computer_use call freerun_act_and_watch dispatched, so the
+NO_TOOL_PATH = (
+    "freerun_act_and_watch needs Hermes's tool path (tools.calls), which did not import: "
+)
+
+# True while this thread runs the computer_use call freerun_act_and_watch made, so the
 # post_tool_call hook does not put that call on the timeline a second time.
 _dispatching: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "freerun_dispatching", default=False
@@ -118,6 +124,22 @@ def parse_act(args: Mapping[str, object], settings: Settings, route: Route) -> A
         watch=LiveRequest(fields, needs_start=False, has_frames=has_frames, notes=tuple(notes)),
         duration_us=round(seconds * 1_000_000),
     )
+
+
+def hermes_tool_call() -> Callable[..., object]:
+    """Hermes's path for a model's tool call. Raises ImportError outside Hermes.
+
+    The call runs every plugin's `pre_tool_call` hook and tool middleware, then `on_tool_start`
+    and `post_tool_call`, as for a call the model made. The agent loop keeps `post_tool_call`
+    for itself while freerun_act_and_watch runs, so it is turned back on for this call.
+    """
+    from tools.calls import handle_function_call, suppress_post_tool_call_hook  # noqa: PLC0415
+
+    def call(tool_name: str, args: dict[str, object], **ids: object) -> object:
+        with suppress_post_tool_call_hook(suppressed=False):
+            return handle_function_call(tool_name, args, **ids)
+
+    return call
 
 
 def action_payload(result: object) -> dict[str, object] | None:
@@ -194,23 +216,26 @@ def action_text(result: object) -> str:
 class Acting:
     """`freerun_act_and_watch`, and the hooks that keep the model's actions on the timeline.
 
-    `dispatch` is Hermes's `ctx.dispatch_tool`, which runs computer_use with its own approval.
-    The hooks never start freerund: they do nothing until this process has attached to it.
+    `call` runs a tool as the model's own calls run, `hermes_tool_call` when None. The hooks
+    never start freerund: they do nothing until this process has attached to it.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         settings: Settings,
         routes: RouteTable,
         live: LiveTools,
         consent: Consent,
-        dispatch: Callable[..., object],
+        offers: ToolOffers,
+        *,
+        call: Callable[..., object] | None = None,
     ) -> None:
         self._settings = settings
         self._routes = routes
         self._live = live
         self._consent = consent
-        self._dispatch = dispatch
+        self._offers = offers
+        self._call = call
 
     def act_and_watch(
         self,
@@ -219,22 +244,30 @@ class Acting:
         conversation_id: str = "",
         session_id: str = "",
         task_id: str = "",
+        user_task: str | None = None,
         **_: object,
     ) -> dict[str, object] | str:
         """Run one computer_use action and return its result and what the screen did after.
 
-        The frames cover the action's start to `seconds` after it, and at least `SETTLE_US`
-        after computer_use returned. An action computer_use refused, was denied or failed
-        returns its result alone.
+        computer_use runs through Hermes's tool path, and only in a session whose latest model
+        request offered it. The frames cover the action's start to `seconds` after it, and at
+        least `SETTLE_US` after computer_use returned. An action another plugin blocked, or
+        that computer_use refused, was denied or failed, returns its result alone.
         """
         session_id = session_id or ""
         refused = self._consent.refusal(conversation_id or "", session_id)
+        if refused is None:
+            refused = self._offers.refusal(session_id)
         if refused is not None:
             return refused
         try:
             request = parse_act(args, self._settings, self._routes.route_for(session_id))
         except ValueError as error:
             return error_result(str(error))
+        try:
+            call = self._call or hermes_tool_call()
+        except ImportError as error:
+            return error_result(f"{NO_TOOL_PATH}{error}")
         label = action_label(request.action)
         asked = delivery_of(request.action, None)
         try:
@@ -243,8 +276,14 @@ class Acting:
             return daemon_failure(error, "act")
         token = _dispatching.set(True)
         try:
-            result = self._dispatch(
-                COMPUTER_USE, dict(request.action), session_id=session_id, task_id=task_id or ""
+            result = call(
+                COMPUTER_USE,
+                dict(request.action),
+                task_id=task_id or None,
+                tool_call_id=f"freerun-act-{uuid.uuid4().hex}",
+                session_id=session_id or None,
+                conversation_id=conversation_id or None,
+                user_task=user_task,
             )
         finally:
             _dispatching.reset(token)
@@ -299,7 +338,7 @@ class Acting:
 
         The action started `duration_ms` before the hook runs and ended when it runs. `call`
         holds the session and conversation ids and the call's `status`. Left out: the call
-        freerun_act_and_watch dispatched, an action that was refused, denied or failed, one
+        freerun_act_and_watch made, an action that was refused, denied or failed, one
         that only looks, lists or waits, and any call while this process has not attached to
         freerund or the conversation has not approved freerun.
         """

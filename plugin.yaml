@@ -27,6 +27,8 @@ provides_hooks:
   - on_session_reset
   - agent_loop_stopped
   - pre_llm_call
+provides_middleware:
+  - llm_execution
 config_schema:
   read_size: {type: int, default: 768, description: "Long edge of frames in a read, in pixels (128 to 2000)"}
   read_fps: {type: float, default: 2.0, description: "Frames per second in a read when the model does not choose"}
