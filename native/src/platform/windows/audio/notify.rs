@@ -4,8 +4,8 @@
 use std::ffi::c_void;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use windows::Win32::Foundation::{HANDLE, PROPERTYKEY, WIN32_ERROR};
 use windows::Win32::Media::Audio::{
@@ -13,8 +13,7 @@ use windows::Win32::Media::Audio::{
     IMMNotificationClient_Impl, eCapture, eConsole, eRender,
 };
 use windows::Win32::System::Power::{
-    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY, PowerRegisterSuspendResumeNotification,
-    PowerUnregisterSuspendResumeNotification,
+    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, PowerRegisterSuspendResumeNotification,
 };
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::UI::WindowsAndMessaging::{DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC};
@@ -115,30 +114,58 @@ impl IMMNotificationClient_Impl for DeviceListener_Impl {
     }
 }
 
-/// Posts `RESUMED` when the computer wakes from sleep. Windows calls it on its own thread with
-/// the `Notices` the registration holds.
+/// The notices of every live `Watch`, which the wake callback posts to. The callback reads only
+/// this static, so a callback that runs while a `Watch` is dropped reads nothing freed.
+static WAKE_LISTENERS: Mutex<Vec<Weak<Notices>>> = Mutex::new(Vec::new());
+
+/// Whether the process is registered for waking from sleep. One registration serves every
+/// `Watch` and stays for the life of the process, so its parameters are never freed.
+static WAKE_REGISTERED: OnceLock<bool> = OnceLock::new();
+
+/// Posts `RESUMED` to every live `Watch` when the computer wakes from sleep. Windows calls it on
+/// its own thread.
 unsafe extern "system" fn power_changed(
-    context: *const c_void,
+    _context: *const c_void,
     kind: u32,
     _setting: *const c_void,
 ) -> u32 {
-    if kind == PBT_APMRESUMEAUTOMATIC && !context.is_null() {
-        // SAFETY: the context is the `Notices` a live `Watch` keeps alive until it unregisters
-        // this callback.
-        let notices = unsafe { &*context.cast::<Notices>() };
-        notices.post(RESUMED);
+    if kind == PBT_APMRESUMEAUTOMATIC {
+        let listeners = WAKE_LISTENERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for notices in listeners.iter().filter_map(Weak::upgrade) {
+            notices.post(RESUMED);
+        }
     }
     0
+}
+
+/// Registers the process for waking from sleep, once. Returns whether Windows accepted it.
+fn register_wake() -> bool {
+    *WAKE_REGISTERED.get_or_init(|| {
+        let parameters = Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+            Callback: Some(power_changed),
+            Context: std::ptr::null_mut(),
+        }));
+        let mut handle: *mut c_void = std::ptr::null_mut();
+        // SAFETY: with DEVICE_NOTIFY_CALLBACK the recipient is a pointer to the parameters,
+        // which are leaked so they outlive the registration; the handle is a valid local.
+        let result = unsafe {
+            PowerRegisterSuspendResumeNotification(
+                DEVICE_NOTIFY_CALLBACK,
+                HANDLE((&raw mut *parameters).cast()),
+                &mut handle,
+            )
+        };
+        result == WIN32_ERROR(0)
+    })
 }
 
 /// The registrations that post notices, removed when dropped.
 pub struct Watch {
     enumerator: IMMDeviceEnumerator,
     listener: IMMNotificationClient,
-    power: Option<HPOWERNOTIFY>,
-    // Kept alive while registered: the callback reads them.
-    _parameters: Box<DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS>,
-    _notices: Arc<Notices>,
+    notices: Weak<Notices>,
 }
 
 impl Watch {
@@ -154,41 +181,32 @@ impl Watch {
         .into();
         // SAFETY: the listener is a live COM object; it is unregistered in Drop.
         unsafe { enumerator.RegisterEndpointNotificationCallback(&listener) }?;
-        let mut parameters = Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
-            Callback: Some(power_changed),
-            Context: Arc::as_ptr(notices).cast_mut().cast(),
-        });
-        let mut handle: *mut c_void = std::ptr::null_mut();
-        // SAFETY: with DEVICE_NOTIFY_CALLBACK the recipient is a pointer to the parameters,
-        // which the box keeps at one address until Drop unregisters them.
-        let result = unsafe {
-            PowerRegisterSuspendResumeNotification(
-                DEVICE_NOTIFY_CALLBACK,
-                HANDLE((&raw mut *parameters).cast()),
-                &mut handle,
-            )
-        };
-        let power = (result == WIN32_ERROR(0)).then_some(HPOWERNOTIFY(handle as isize));
+        let notices = Arc::downgrade(notices);
+        if register_wake() {
+            WAKE_LISTENERS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Weak::clone(&notices));
+        }
         Ok(Self {
             enumerator: enumerator.clone(),
             listener,
-            power,
-            _parameters: parameters,
-            _notices: Arc::clone(notices),
+            notices,
         })
     }
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        // SAFETY: both registrations were made in `register` and are removed once.
-        unsafe {
-            let _ = self
-                .enumerator
-                .UnregisterEndpointNotificationCallback(&self.listener);
-            if let Some(handle) = self.power.take() {
-                let _ = PowerUnregisterSuspendResumeNotification(handle);
-            }
-        }
+        // SAFETY: the listener was registered in `register` and is removed once; it owns the
+        // notices it posts to, so a call that races this one reads nothing freed.
+        let _ = unsafe {
+            self.enumerator
+                .UnregisterEndpointNotificationCallback(&self.listener)
+        };
+        WAKE_LISTENERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|notices| notices.strong_count() > 0 && !notices.ptr_eq(&self.notices));
     }
 }

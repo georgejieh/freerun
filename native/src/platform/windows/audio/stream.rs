@@ -27,8 +27,9 @@ use crate::audio::{
 use crate::clock::RecordingClock;
 use crate::platform::windows::timer::qpc_now_hns;
 
-/// Length of the buffer Windows keeps for each stream, in 100 ns units: 200 ms, so a reader that
-/// wakes late loses nothing.
+/// Length of the buffer asked of Windows for each stream, in 100 ns units: 200 ms. Windows may
+/// grant a different size. A reader later than the buffer holds loses audio, which shows as a
+/// discontinuity.
 const BUFFER_HNS: i64 = 2_000_000;
 
 /// The format process loopback is asked for. Windows converts the process's audio to it.
@@ -39,7 +40,8 @@ const PROCESS_FORMAT: StreamFormat = StreamFormat {
     channel_mask: 0x3,
 };
 
-/// One running capture stream. Dropping it stops the stream.
+/// One running capture stream. Dropping it stops the stream. Fields drop in order, so the client
+/// and its capture service are released before the event handle they signal is closed.
 pub struct WasapiStream {
     client: IAudioClient,
     capture: IAudioCaptureClient,
@@ -121,22 +123,33 @@ impl WasapiStream {
         wave: *const WAVEFORMATEX,
         clock: RecordingClock,
     ) -> windows::core::Result<Self> {
-        // SAFETY: `wave` points at a live format for the whole call; the event handle is new
-        // and owned below; the client is used from this apartment only.
-        unsafe {
-            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_HNS, 0, wave, None)?;
-            let event = CreateEventW(None, false, false, PCWSTR::null())?;
-            let event = OwnedHandle::from_raw_handle(event.0);
-            client.SetEventHandle(HANDLE(event.as_raw_handle()))?;
-            let capture: IAudioCaptureClient = client.GetService()?;
-            client.Start()?;
-            Ok(Self {
+        // SAFETY: `wave` points at a live format for the whole call; the client is used from
+        // this apartment only.
+        unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_HNS, 0, wave, None) }?;
+        // SAFETY: CreateEventW returns a new auto-reset event handle or an error.
+        let event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }?;
+        // SAFETY: the handle was just created and nothing else owns it.
+        let event = unsafe { OwnedHandle::from_raw_handle(event.0) };
+        // SAFETY: the event handle is live; on failure the client is released before it below.
+        let started = unsafe {
+            client
+                .SetEventHandle(HANDLE(event.as_raw_handle()))
+                .and_then(|()| client.GetService::<IAudioCaptureClient>())
+                .and_then(|capture| client.Start().map(|()| capture))
+        };
+        match started {
+            Ok(capture) => Ok(Self {
                 client,
                 capture,
                 event,
                 format,
                 clock,
-            })
+            }),
+            Err(error) => {
+                drop(client);
+                drop(event);
+                Err(error)
+            }
         }
     }
 }
@@ -174,6 +187,10 @@ impl AudioStream for WasapiStream {
                     .GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc_hns))
             }
             .map_err(|_| StreamFault)?;
+            let acquired = Acquired {
+                capture: Some(&self.capture),
+                frames,
+            };
             let has_time = flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0;
             let age_hns = now_hns.saturating_sub(i64::try_from(qpc_hns).unwrap_or(i64::MAX));
             let age_us = u64::try_from(age_hns.max(0) / 10).unwrap_or(u64::MAX);
@@ -189,8 +206,31 @@ impl AudioStream for WasapiStream {
                 data: bytes,
                 is_discontinuity: flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0,
             });
-            // SAFETY: releases exactly the frames GetBuffer gave; `bytes` is no longer used.
-            unsafe { self.capture.ReleaseBuffer(frames) }.map_err(|_| StreamFault)?;
+            acquired.release()?;
+        }
+    }
+}
+
+/// A packet taken with `GetBuffer`, released with `ReleaseBuffer` once, even when the code
+/// between them unwinds.
+struct Acquired<'a> {
+    capture: Option<&'a IAudioCaptureClient>,
+    frames: u32,
+}
+
+impl Acquired<'_> {
+    fn release(mut self) -> Result<(), StreamFault> {
+        let capture = self.capture.take().ok_or(StreamFault)?;
+        // SAFETY: releases exactly the frames GetBuffer gave, after the last use of its data.
+        unsafe { capture.ReleaseBuffer(self.frames) }.map_err(|_| StreamFault)
+    }
+}
+
+impl Drop for Acquired<'_> {
+    fn drop(&mut self) {
+        if let Some(capture) = self.capture.take() {
+            // SAFETY: as in `release`; reached only when unwinding, after the data's last use.
+            let _ = unsafe { capture.ReleaseBuffer(self.frames) };
         }
     }
 }
