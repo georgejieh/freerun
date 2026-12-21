@@ -21,8 +21,9 @@ PROMPT = (
 )
 YES = frozenset({"once", "session", "always"})
 TRUE = frozenset({"1", "true", "yes", "on"})
-LOCAL_SURFACES = frozenset({"", "cli", "tui", "desktop", "acp"})
-PERSON_SOURCES = frozenset({"", "cli", "tui", "gui", "acp", "oneshot"})
+LOCAL_SURFACES = frozenset({"cli", "tui", "desktop", "acp"})
+PERSON_SOURCES = frozenset({"cli", "tui", "gui", "acp", "oneshot"})
+COMMAND_SURFACE = "local"
 MAX_ENTRIES = 256
 NOT_HERE = (
     "freerun records only from a session a person opened on this computer (the CLI, TUI, "
@@ -51,6 +52,9 @@ class Turn(Protocol):
 
     def session_source(self) -> str:
         """The label the session was created with; Hermes's own sessions carry their own label."""
+
+    def turn_origin(self) -> str | None:
+        """The Hermes producer of the running turn, such as a process notification, or None."""
 
     def in_delegated_child(self) -> bool:
         """True in a `delegate_task` child."""
@@ -102,16 +106,30 @@ class Consent:
 
     def blocker(self) -> str | None:
         """Why no capture may start in the running turn, whatever was approved, or None."""
-        cron = str(session_env("HERMES_CRON_SESSION", "") or "").strip().lower() in TRUE
-        if cron or self._turn.current_cron_execution() is not None:
-            return NOT_HERE
-        if self._turn.session_surface() not in LOCAL_SURFACES:
-            return NOT_HERE
-        if self._turn.session_source() not in PERSON_SOURCES:
+        if self.not_local():
             return NOT_HERE
         if self._turn.in_delegated_child() or self._turn.fork_origin():
             return NOT_MAIN_AGENT
         return None
+
+    def not_local(self) -> bool:
+        """True unless the running turn is in a local session a person opened and typed into.
+
+        Hermes binds no launch policy for a messaging chat or a `/bg` task sent from one, so an
+        empty surface or label is refused like any other.
+        """
+        if self._cron():
+            return True
+        if self._turn.session_surface() not in LOCAL_SURFACES:
+            return True
+        if self._turn.session_source() not in PERSON_SOURCES:
+            return True
+        return self._turn.turn_origin() is not None
+
+    def _cron(self) -> bool:
+        """True in a scheduled job."""
+        marker = str(session_env("HERMES_CRON_SESSION", "") or "").strip().lower()
+        return marker in TRUE or self._turn.current_cron_execution() is not None
 
     def on_pre_tool_call(
         self,
@@ -213,10 +231,18 @@ class Consent:
         self._end(old_session_id)
 
     def grant(self, conversation_id: str, session_id: str) -> None:
-        """Approve the running local conversation; `/freerun start` calls this."""
-        blocked = self.blocker()
-        if blocked is not None:
-            raise ValueError(blocked)
+        """Approve the running local conversation; `/freerun start` calls this.
+
+        The gateway runs a slash command typed in a local client under the surface `local`, with
+        no launch policy bound.
+        """
+        command = (
+            self._turn.session_surface() == COMMAND_SURFACE
+            and not self._turn.session_source()
+            and not self._cron()
+        )
+        if not command and self.not_local():
+            raise ValueError(NOT_HERE)
         with self._lock:
             conversation = self._conversation(conversation_id, session_id)
             if not conversation:
@@ -239,6 +265,19 @@ class Consent:
                 return None
             if conversation in self._other_prompt:
                 return refusal_error(OTHER_PROMPT)
+        return refusal_error(CONSENT_REQUIRED)
+
+    def read_refusal(self, conversation_id: str, session_id: str) -> str | None:
+        """The tool error for reading live capture, or None when it may be read.
+
+        Reading needs the same local session and approval as starting, but a subagent or fork of
+        the conversation may read.
+        """
+        if self.not_local():
+            return refusal_error(NOT_HERE)
+        with self._lock:
+            if self._conversation(conversation_id, session_id) in self._grants:
+                return None
         return refusal_error(CONSENT_REQUIRED)
 
     def _conversation(self, conversation_id: str, session_id: str) -> str:
