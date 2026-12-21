@@ -97,6 +97,15 @@ impl TestClient {
         self.send(serde_json::to_vec(&value).unwrap());
     }
 
+    /// Sends unless the daemon has already closed the link, which is a valid outcome too.
+    fn send_json_unless_closed(&self, value: Value) {
+        let _ = self
+            .to_daemon
+            .as_ref()
+            .unwrap()
+            .send(serde_json::to_vec(&value).unwrap());
+    }
+
     /// The next message, or None once the daemon has closed the link.
     fn next(&self) -> Option<Vec<u8>> {
         match self.from_daemon.recv_timeout(WAIT) {
@@ -184,7 +193,7 @@ fn hello_reports_protocol_and_build_after_the_handshake() {
 fn wrong_proof_is_dropped_before_any_request() {
     let client = TestClient::connect();
     client.answer(&[6; KEY_BYTES]);
-    client.send_json(json!({"v": 1, "id": 1, "op": "hello"}));
+    client.send_json_unless_closed(json!({"v": 1, "id": 1, "op": "hello"}));
     let refusal = client.next_fields();
     assert_eq!(refusal["id"], 0);
     assert_eq!(error_code(&refusal), "bad_request");
