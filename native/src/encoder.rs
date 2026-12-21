@@ -182,6 +182,9 @@ pub enum FallbackReason {
     HardwareRefused(i32),
     /// The hardware encoder does not take Direct3D 11 textures.
     NotD3d11Aware,
+    /// The hardware encoder returned frames out of capture order, so the recording switched to
+    /// software after it started.
+    ReorderedOutput,
     /// Software encoding was asked for.
     Forced,
 }
@@ -194,6 +197,7 @@ impl FallbackReason {
             Self::SessionLimit => "session_limit",
             Self::HardwareRefused(_) => "hardware_refused",
             Self::NotD3d11Aware => "not_d3d11_aware",
+            Self::ReorderedOutput => "reordered_output",
             Self::Forced => "forced",
         }
     }

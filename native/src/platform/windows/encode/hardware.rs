@@ -22,7 +22,7 @@ use windows::core::{HRESULT, Interface, Result};
 
 use super::media::{self, EncoderEntry, OutputStream, Settings};
 use super::output::OutputStage;
-use super::{FrameInput, Message, Worker};
+use super::{FrameInput, Message, RunError, Worker};
 use crate::encoder::FallbackReason;
 use crate::platform::windows::com::ComApartment;
 use crate::platform::windows::gpu::Gpu;
@@ -228,7 +228,11 @@ fn forward_events(source: EventSource, sender: Sender<Message>) {
 }
 
 /// Encodes frames until stopped or failed.
-pub(super) fn run(encoder: HardwareEncoder, worker: &Worker, mut stage: OutputStage) -> Result<()> {
+pub(super) fn run(
+    encoder: HardwareEncoder,
+    worker: &Worker,
+    stage: &mut OutputStage,
+) -> std::result::Result<(), RunError> {
     let source = EventSource(encoder.events.clone());
     let sender = worker.events.clone();
     let events = std::thread::Builder::new()
@@ -237,7 +241,7 @@ pub(super) fn run(encoder: HardwareEncoder, worker: &Worker, mut stage: OutputSt
         .map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
     let result = match events {
         Ok(events) => {
-            let result = feed(&encoder, worker, &mut stage);
+            let result = feed(&encoder, worker, stage);
             // SAFETY: ends streaming on the live transform; shutting it down ends its events,
             // which ends the event thread.
             unsafe {
@@ -249,13 +253,17 @@ pub(super) fn run(encoder: HardwareEncoder, worker: &Worker, mut stage: OutputSt
             let _ = events.join();
             result
         }
-        Err(error) => Err(error),
+        Err(error) => Err(error.into()),
     };
     media::shut_down(&encoder.transform);
     result
 }
 
-fn feed(encoder: &HardwareEncoder, worker: &Worker, stage: &mut OutputStage) -> Result<()> {
+fn feed(
+    encoder: &HardwareEncoder,
+    worker: &Worker,
+    stage: &mut OutputStage,
+) -> std::result::Result<(), RunError> {
     let mut wanted = 0u32;
     let mut waiting: VecDeque<FrameInput> = VecDeque::new();
     let mut drain_until: Option<Instant> = None;
@@ -305,7 +313,7 @@ fn feed(encoder: &HardwareEncoder, worker: &Worker, stage: &mut OutputStage) -> 
                             stage.remember_header(&media::sequence_header(&encoder.transform));
                         }
                         if let Some(t_us) = media::sample_time_us(&sample) {
-                            stage.emit(t_us, media::sample_bytes(&sample)?);
+                            stage.emit(t_us, media::sample_bytes(&sample)?)?;
                         }
                     }
                     if drain_until.is_some() && stage.in_flight() == 0 {
@@ -361,7 +369,7 @@ fn feed(encoder: &HardwareEncoder, worker: &Worker, stage: &mut OutputStage) -> 
                     waiting.push_front(frame);
                     wanted = 0;
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         }
     }

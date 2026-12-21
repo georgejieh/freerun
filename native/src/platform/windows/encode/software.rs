@@ -16,7 +16,7 @@ use windows::core::{Interface, Result};
 
 use super::media::{self, OutputStream, Settings};
 use super::output::OutputStage;
-use super::{FrameInput, Message, Worker};
+use super::{FrameInput, Message, RunError, Worker};
 use crate::encoder::FramePacer;
 use crate::platform::windows::gpu::Gpu;
 use crate::scale::Size;
@@ -84,8 +84,8 @@ pub(super) fn open(gpu: &Gpu, settings: &Settings) -> Result<SoftwareEncoder> {
 pub(super) fn run(
     mut encoder: SoftwareEncoder,
     worker: &Worker,
-    mut stage: OutputStage,
-) -> Result<()> {
+    stage: &mut OutputStage,
+) -> std::result::Result<(), RunError> {
     let frame_us = 1_000_000 / u64::from(worker.capture_fps.max(1));
     let mut pacer = FramePacer::new(encoder.fps, frame_us);
     let mut has_header = false;
@@ -95,20 +95,15 @@ pub(super) fn run(
         };
         let frame = match message {
             Message::Frame(frame) => frame,
-            Message::Stop | Message::EventsEnded => break drain(&mut encoder, &mut stage),
-            Message::Event(..) => continue,
+            Message::Stop => break drain(&mut encoder, stage),
+            // Left over from a hardware encoder this recording used before.
+            Message::Event(..) | Message::EventsEnded => continue,
         };
         if !pacer.admit(frame.t_us, frame.is_restart) {
             stage.skip(frame);
             continue;
         }
-        if let Err(error) = encode(
-            &mut encoder,
-            &worker.gpu,
-            frame,
-            &mut stage,
-            &mut has_header,
-        ) {
+        if let Err(error) = encode(&mut encoder, &worker.gpu, frame, stage, &mut has_header) {
             break Err(error);
         }
     };
@@ -128,7 +123,7 @@ fn encode(
     frame: FrameInput,
     stage: &mut OutputStage,
     has_header: &mut bool,
-) -> Result<()> {
+) -> std::result::Result<(), RunError> {
     read_back(encoder, gpu, &frame.texture)?;
     let decision = stage.decide(&frame);
     if decision.force_keyframe
@@ -144,7 +139,7 @@ fn encode(
         sample.SetSampleDuration(encoder.frame_hns)?;
         if let Err(error) = encoder.transform.ProcessInput(0, &sample, 0) {
             stage.undo(decision);
-            return Err(error);
+            return Err(error.into());
         }
     }
     // The texture was read back, so its slot is free again at once.
@@ -157,20 +152,23 @@ fn pull_all(
     encoder: &mut SoftwareEncoder,
     stage: &mut OutputStage,
     has_header: &mut bool,
-) -> Result<()> {
+) -> std::result::Result<(), RunError> {
     while let Some(sample) = media::pull_output(&encoder.transform, &mut encoder.stream)? {
         if !*has_header {
             *has_header = true;
             stage.remember_header(&media::sequence_header(&encoder.transform));
         }
         if let Some(t_us) = media::sample_time_us(&sample) {
-            stage.emit(t_us, media::sample_bytes(&sample)?);
+            stage.emit(t_us, media::sample_bytes(&sample)?)?;
         }
     }
     Ok(())
 }
 
-fn drain(encoder: &mut SoftwareEncoder, stage: &mut OutputStage) -> Result<()> {
+fn drain(
+    encoder: &mut SoftwareEncoder,
+    stage: &mut OutputStage,
+) -> std::result::Result<(), RunError> {
     // SAFETY: asks the live transform to return the frames it holds.
     unsafe {
         encoder

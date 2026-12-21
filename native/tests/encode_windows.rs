@@ -200,12 +200,18 @@ fn the_hardware_encoder_lands_keyframes_by_time_without_b_frames() {
     let _encoders = lock_encoders();
     let window = animated_window();
     let recorder = record(&window, EncodeOptions::default());
-    let status = recorder.encoder_status().expect("an encoder").clone();
+    let status = recorder.encoder_status().expect("an encoder");
     assert_eq!(status.kind, EncoderKind::Hardware, "{status:?}");
     println!("{status:?}");
     assert_eq!(status.fallback, None);
     wait_for_span(&recorder, RECORD_FOR);
     let units = units(&recorder);
+    // A hardware encoder that reorders frames would have been replaced by the software one.
+    assert_eq!(
+        recorder.encoder_status().expect("an encoder"),
+        status,
+        "the encoder changed"
+    );
     let counters = recorder.encoder_counters().expect("encoder counters");
     assert_eq!(counters.b_units.load(Ordering::Relaxed), 0);
     assert_eq!(recorder.ring_refusals(), 0);
@@ -226,7 +232,7 @@ fn the_forced_software_encoder_lands_keyframes_by_time_without_b_frames() {
             force_software: true,
         },
     );
-    let status = recorder.encoder_status().expect("an encoder").clone();
+    let status = recorder.encoder_status().expect("an encoder");
     assert_eq!(status.kind, EncoderKind::Software, "{status:?}");
     println!("{status:?}");
     assert_eq!(status.fallback, Some(FallbackReason::Forced));
@@ -255,7 +261,7 @@ fn a_recording_past_the_session_limit_falls_back_to_software_and_says_why() {
             "{MAX_SESSIONS} hardware sessions started without reaching a limit"
         );
         let recorder = record(&window, EncodeOptions::default());
-        let status = recorder.encoder_status().expect("an encoder").clone();
+        let status = recorder.encoder_status().expect("an encoder");
         recorders.push(recorder);
         if status.kind == EncoderKind::Software {
             break status;

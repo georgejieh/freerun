@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use thiserror::Error;
 
@@ -55,7 +55,7 @@ struct Shared {
     clock: RecordingClock,
     events: Mutex<Vec<CaptureEvent>>,
     ring: OnceLock<Arc<Mutex<HotRing>>>,
-    status: OnceLock<EncoderStatus>,
+    status: OnceLock<Arc<Mutex<EncoderStatus>>>,
     counters: OnceLock<Arc<EncoderCounters>>,
     latencies_us: Mutex<VecDeque<u32>>,
     ring_refusals: AtomicU64,
@@ -175,9 +175,16 @@ impl Recorder {
         &self.ring
     }
 
-    /// The encoder in use.
-    pub fn encoder_status(&self) -> Option<&EncoderStatus> {
-        self.shared.status.get()
+    /// The encoder in use. It changes to software when the hardware encoder returns frames out
+    /// of capture order.
+    pub fn encoder_status(&self) -> Option<EncoderStatus> {
+        let status = self.shared.status.get()?;
+        Some(
+            status
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
     }
 
     /// The encoder's counts so far.
@@ -241,7 +248,7 @@ fn make_sink(
     };
     let encoder = Encoder::start(gpu, size, info.fps, options.encode, output)
         .map_err(|error| CaptureError::Sink(error.to_string()))?;
-    let _ = shared.status.set(encoder.status().clone());
+    let _ = shared.status.set(encoder.status_handle());
     let _ = shared.counters.set(encoder.counters_handle());
     Ok(RecordSink { encoder, shared })
 }

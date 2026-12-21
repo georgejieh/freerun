@@ -2,8 +2,10 @@
 //!
 //! A hardware encoder of the capture device's GPU is used when one is listed and starts; it is
 //! fed the NV12 textures capture made, with no copy. Otherwise the system's software encoder is
-//! used at `SOFTWARE_FPS`, fed frames read back to memory. Each encoder runs on a thread of its
-//! own, which owns every Media Foundation object, and hands access units to an output callback.
+//! used at `SOFTWARE_FPS`, fed frames read back to memory. A hardware encoder that returns
+//! frames out of capture order is replaced by the software encoder for the rest of the
+//! recording. The encoder runs on a thread of its own, which owns every Media Foundation
+//! object, and hands access units to an output callback.
 
 mod hardware;
 mod media;
@@ -12,7 +14,7 @@ mod software;
 
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use thiserror::Error;
@@ -27,6 +29,7 @@ use crate::encoder::{
 };
 use crate::scale::Size;
 use media::{MediaFoundation, Settings};
+use output::{OutOfOrder, OutputStage};
 
 /// One encoded picture.
 #[derive(Debug, Clone)]
@@ -60,7 +63,8 @@ pub struct EncoderCounters {
     pub encoded: AtomicU64,
     /// Of those, keyframes.
     pub keyframes: AtomicU64,
-    /// Of those, units with a B slice; this stays 0, since B-frames are turned off.
+    /// Of those, units with a B slice. A low-latency encoder may make B slices that keep
+    /// capture order; a unit out of capture order is never handed on.
     pub b_units: AtomicU64,
     /// Frames not encoded: over the software rate, or waiting while the encoder was behind.
     pub skipped: AtomicU64,
@@ -78,6 +82,23 @@ pub enum EncoderError {
     /// The encoder's thread ended without a result.
     #[error("the encoder thread stopped unexpectedly")]
     ThreadLost,
+}
+
+/// Why an encoder stopped before it was asked to.
+#[derive(Debug, Error)]
+pub(super) enum RunError {
+    /// A Windows call failed.
+    #[error(transparent)]
+    Windows(#[from] windows::core::Error),
+    /// The encoder returned frames out of capture order.
+    #[error("the encoder returned frames out of capture order")]
+    Reordered,
+}
+
+impl From<OutOfOrder> for RunError {
+    fn from(_: OutOfOrder) -> Self {
+        Self::Reordered
+    }
 }
 
 /// A frame on its way to the encoder's thread.
@@ -102,7 +123,7 @@ enum Message {
 /// A running encoder. Dropping it stops the encoder's thread.
 pub struct Encoder {
     sender: Sender<Message>,
-    status: EncoderStatus,
+    status: Arc<Mutex<EncoderStatus>>,
     counters: Arc<EncoderCounters>,
     failure: Arc<Mutex<Option<String>>>,
     thread: Option<JoinHandle<()>>,
@@ -161,9 +182,18 @@ impl Encoder {
         }
     }
 
-    /// The encoder in use.
-    pub fn status(&self) -> &EncoderStatus {
-        &self.status
+    /// The encoder in use. It changes once, to software, when a hardware encoder returns frames
+    /// out of capture order.
+    pub fn status(&self) -> EncoderStatus {
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// A handle to the encoder status that outlives the encoder.
+    pub fn status_handle(&self) -> Arc<Mutex<EncoderStatus>> {
+        Arc::clone(&self.status)
     }
 
     /// Counts so far.
@@ -226,7 +256,7 @@ struct Worker {
     failure: Arc<Mutex<Option<String>>>,
 }
 
-type Started = mpsc::SyncSender<Result<EncoderStatus, EncoderError>>;
+type Started = mpsc::SyncSender<Result<Arc<Mutex<EncoderStatus>>, EncoderError>>;
 
 impl Worker {
     fn run(self, options: EncodeOptions, output: UnitOutput, started: &Started) {
@@ -245,7 +275,7 @@ impl Worker {
             let settings = self.settings(self.capture_fps);
             match hardware::open_first(&self.gpu, &settings) {
                 Ok(encoder) => {
-                    let _ = started.send(Ok(EncoderStatus {
+                    let status = Arc::new(Mutex::new(EncoderStatus {
                         kind: EncoderKind::Hardware,
                         name: encoder.name.clone(),
                         fps: settings.fps,
@@ -253,19 +283,46 @@ impl Worker {
                         fallback: None,
                         refused_settings: names(&encoder.refused),
                     }));
-                    let stage =
-                        output::OutputStage::new(settings.fps, output, self.counters.clone());
-                    let result = hardware::run(encoder, &self, stage);
-                    self.fail_on(result);
+                    let _ = started.send(Ok(Arc::clone(&status)));
+                    let mut stage = OutputStage::new(settings.fps, output, self.counters.clone());
+                    match hardware::run(encoder, &self, &mut stage) {
+                        Err(RunError::Reordered) => {
+                            self.run_software(
+                                FallbackReason::ReorderedOutput,
+                                stage.into_output(),
+                                |opened| match opened {
+                                    Ok(software) => {
+                                        *status.lock().unwrap_or_else(PoisonError::into_inner) =
+                                            software;
+                                    }
+                                    Err(error) => self.fail(error.to_string()),
+                                },
+                            );
+                        }
+                        result => self.fail_on(result),
+                    }
                     return;
                 }
                 Err(reason) => reason,
             }
         };
+        self.run_software(fallback, output, |opened| {
+            let _ = started.send(opened.map(|status| Arc::new(Mutex::new(status))));
+        });
+    }
+
+    /// Starts the software encoder, used for `fallback`, hands its status or why it did not
+    /// start to `publish`, and encodes with it until stopped or failed.
+    fn run_software(
+        &self,
+        fallback: FallbackReason,
+        output: UnitOutput,
+        publish: impl FnOnce(Result<EncoderStatus, EncoderError>),
+    ) {
         let settings = self.settings(SOFTWARE_FPS.min(self.capture_fps));
         match software::open(&self.gpu, &settings) {
             Ok(encoder) => {
-                let _ = started.send(Ok(EncoderStatus {
+                publish(Ok(EncoderStatus {
                     kind: EncoderKind::Software,
                     name: software::NAME.into(),
                     fps: settings.fps,
@@ -273,13 +330,11 @@ impl Worker {
                     fallback: Some(fallback),
                     refused_settings: names(&encoder.refused),
                 }));
-                let stage = output::OutputStage::new(settings.fps, output, self.counters.clone());
-                let result = software::run(encoder, &self, stage);
+                let mut stage = OutputStage::new(settings.fps, output, self.counters.clone());
+                let result = software::run(encoder, self, &mut stage);
                 self.fail_on(result);
             }
-            Err(error) => {
-                let _ = started.send(Err(error.into()));
-            }
+            Err(error) => publish(Err(error.into())),
         }
     }
 
@@ -293,11 +348,15 @@ impl Worker {
     }
 
     /// Records a failure that ended encoding, so the recording can end with it.
-    fn fail_on(&self, result: windows::core::Result<()>) {
-        if let Err(error) = result
-            && let Ok(mut failure) = self.failure.lock()
-        {
-            *failure = Some(error.to_string());
+    fn fail_on(&self, result: Result<(), RunError>) {
+        if let Err(error) = result {
+            self.fail(error.to_string());
+        }
+    }
+
+    fn fail(&self, reason: String) {
+        if let Ok(mut failure) = self.failure.lock() {
+            *failure = Some(reason);
         }
     }
 }

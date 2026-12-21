@@ -51,7 +51,7 @@ pub(super) fn case(
         let span = ring.span().map_or(0, |(first, last)| last - first);
         (ring.ring_bytes(), span)
     };
-    let status = recorder.encoder_status().cloned();
+    let status = recorder.encoder_status();
     let skipped = recorder
         .encoder_counters()
         .map_or(0, |counters| counters.skipped.load(Ordering::Relaxed));
