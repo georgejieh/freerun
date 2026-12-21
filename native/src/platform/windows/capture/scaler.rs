@@ -8,8 +8,9 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
     D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
-    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
     D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
@@ -22,6 +23,17 @@ use super::CaptureError;
 use crate::change::{THUMB_HEIGHT, THUMB_WIDTH, Thumbnail, luma_from_bgra};
 use crate::platform::windows::gpu::{Gpu, texture_size};
 use crate::scale::{Rect, Size, fit_rect};
+
+/// The captured pictures: RGB at full range, 0 to 255. Every other field is zero.
+const FULL_RANGE_RGB: D3D11_VIDEO_PROCESSOR_COLOR_SPACE =
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
+/// The scaled pictures: BT.601 YCbCr at studio range (luma 16 to 235), what an H.264 stream
+/// without colour information is taken to hold at this size and what reads convert to JPEG
+/// from; RGB outputs stay at full range. Left to the driver, one was seen to write BT.709 at
+/// full range. Nominal range sits in bits 4 and 5.
+const STUDIO_BT601: D3D11_VIDEO_PROCESSOR_COLOR_SPACE = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+    _bitfield: (D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235.0 as u32) << 4,
+};
 
 /// Where a blit draws: the rectangle the picture fills and the whole output texture, which is
 /// black outside it.
@@ -226,6 +238,8 @@ impl Scaler {
             );
             context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             context.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
+            context.VideoProcessorSetStreamColorSpace(&processor, 0, &FULL_RANGE_RGB);
+            context.VideoProcessorSetOutputColorSpace(&processor, &STUDIO_BT601);
             Ok(Processor {
                 enumerator,
                 processor,
