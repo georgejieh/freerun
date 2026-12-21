@@ -1,9 +1,13 @@
 """Where the frames of a live read lie on the screen, parsed from freerund's `screen` field.
 
-freerund reports the area the recording's target covers on the virtual desktop in physical
-screen pixels, where the primary monitor's top-left corner is (0, 0), and where that area's
-picture lies in a frame. A frame pixel maps to the screen pixel
-`area.x + (frame_x - content_left) * scale_x`, and the same for y.
+freerund reports the area the recording's target covers on the virtual desktop, where the
+primary monitor's top-left corner is (0, 0), and where that area's picture lies in a frame. The
+units are physical pixels only when freerund is per-monitor DPI aware. The report is the mapping
+at the time of the read (a window is looked up again then), not a record per frame. A frame pixel
+maps to the screen pixel `area.x + (frame_x - content_left) * scale_x`, and the same for y.
+
+These are virtual-desktop pixels. computer_use's `coordinate` is in the captured window's own
+screenshot pixels, so for a window recording the area's x and y are subtracted first.
 """
 
 from collections.abc import Mapping
@@ -87,7 +91,10 @@ def parse_screen(value: object) -> ScreenTransform | None:
 
 
 def screen_line(screen: ScreenTransform) -> str:
-    """The header line that maps frame pixels to screen pixels, for computer_use coordinates."""
+    """The header line that maps frame pixels to virtual-desktop pixels.
+
+    The result is not computer_use's `coordinate`, which is in the target window's screenshot.
+    """
     what = AREA_WORDS.get(screen.area, screen.area)
     line = (
         f"Frame to screen: the frames show {what} at ({screen.x}, {screen.y}), "

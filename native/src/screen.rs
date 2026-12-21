@@ -11,8 +11,9 @@ pub enum AreaKind {
     /// A whole monitor (`monitor`).
     Monitor,
     /// A window's frame as the compositor draws it: title bar and borders included, the
-    /// invisible resize borders and shadow left out (`window_frame`). Window capture takes
-    /// this rectangle, not the client area.
+    /// invisible resize borders and shadow left out (`window_frame`). This mapping assumes
+    /// Windows Graphics Capture takes this rectangle, not the client area; that was checked
+    /// only for a borderless test window.
     WindowFrame,
 }
 
@@ -26,9 +27,10 @@ impl AreaKind {
     }
 }
 
-/// The rectangle a target covers on the virtual desktop, in physical screen pixels. The
-/// primary monitor's top-left corner is (0, 0); a monitor left of or above it has a negative
-/// origin.
+/// The rectangle a target covers on the virtual desktop. The units are physical screen
+/// pixels only when the process is per-monitor DPI aware (see `use_physical_pixels`); scaling
+/// other than 100% is untested. The primary monitor's top-left corner is (0, 0); a monitor
+/// left of or above it has a negative origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenArea {
     /// What the rectangle is of.

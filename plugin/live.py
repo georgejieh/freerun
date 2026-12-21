@@ -144,7 +144,9 @@ class LiveTools:
         """Whether a recording runs, and its target, state, encoder and audio sources.
 
         `cursor_taken` counts the foreground actions on the recording that took the user's
-        cursor; `cursor_taken_in_session` counts those of this session.
+        cursor. `cursor_taken_in_session` counts those of this session in the current
+        recording, kept in this process: it resets with a new recording or a Hermes restart.
+        Both count successful actions classified as foreground, not observed pointer movement.
         """
         session_id = session_id or ""
         refused = self._consent.read_refusal(conversation_id or "", session_id)

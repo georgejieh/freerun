@@ -5,6 +5,7 @@ import sys
 
 import pytest
 from conftest import FakeContext
+from freerun.plugin import schemas
 from freerun.plugin.act import (
     NO_TOOL_PATH,
     RECORDING_CONTEXT,
@@ -157,6 +158,18 @@ def test_act_and_watch_returns_the_result_and_frames_from_the_actions_start(
     assert isinstance(call_id, str)
     assert call_id.startswith("freerun-act-")
     assert kwargs == {**IDS, "user_task": None}
+
+
+def test_capture_after_goes_to_computer_use_and_seconds_stays_with_the_watch(
+    acting: Fixture,
+) -> None:
+    properties = schemas.ACT_AND_WATCH["parameters"]["properties"]
+    assert properties["capture_after"]["type"] == "boolean"
+    args = {"action": "click", "element": 3, "capture_after": True, "seconds": 1}
+    result = acting.acting.act_and_watch(args, **IDS)
+    assert isinstance(result, dict)
+    [(forwarded, _, _)] = acting.dispatched
+    assert forwarded == {"action": "click", "element": 3, "capture_after": True}
 
 
 def test_the_frames_go_on_past_an_action_that_outlasts_the_seconds(acting: Fixture) -> None:

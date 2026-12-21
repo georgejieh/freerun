@@ -5,6 +5,12 @@ moment it started. The `post_tool_call` hook puts the computer_use actions the m
 on the timeline as well, and the `pre_llm_call` hook tells the model the screen is being
 recorded. Each action on the timeline carries its delivery, and one delivered in the foreground
 adds a `cursor_taken` event.
+
+freerun_act_and_watch does not check that computer_use's target is the recorded window. Its
+inner call passes the task, session and conversation ids and a fresh call id, but not the turn
+id, the API request id or the session's toolset lists, which handlers do not receive, so it
+relies on the offer check for scoping. After a successful action the read can still fail; the
+tool then returns the action's text with the error.
 """
 
 import contextlib
@@ -264,7 +270,11 @@ class Acting:
         request offered it, through the `tool_call` bridge when only the Tool Search catalog
         listed it. The frames cover the action's start to `seconds` after it, and at least
         `SETTLE_US` after computer_use returned. An action another plugin blocked, or that
-        computer_use refused, was denied or failed, returns its result alone.
+        computer_use refused, was denied or failed, returns its result alone. When the action
+        succeeded but the read or the timeline report fails, the result is the action's text
+        with the error. `coordinate` is in the target window's screenshot pixels, not the
+        virtual-desktop pixels of the frame mapping; `seconds` is the watch length, not
+        computer_use's wait.
         """
         session_id = session_id or ""
         refused = self._consent.refusal(conversation_id or "", session_id)

@@ -188,7 +188,8 @@ impl Daemon {
 pub fn serve(runtime_dir: &Path, idle: Duration) -> Result<ExitCode, ServeError> {
     use crate::platform::windows::pipe::{PipeListener, endpoint_name};
 
-    // Awareness set before, as by a manifest, is kept.
+    // Attempt per-monitor awareness and ignore a failure: awareness set before, as by a
+    // manifest, is kept, and coordinates are then in whatever units that awareness gives.
     let _ = crate::platform::windows::capture::use_physical_pixels();
 
     let Some(folder) = runtime::RuntimeFolder::acquire(runtime_dir)? else {

@@ -4,6 +4,11 @@
 session where the user turned computer_use off cannot reach it through freerun. A request offers
 it directly, or through Hermes's Tool Search bridge when the catalog in the `tool_search`
 description lists it. Hermes builds that catalog from the session's own toolsets.
+
+The latest request freerun could read for a session decides: a copy cut short leaves the earlier
+answer. A catalog that summarizes the tool's group by a count, and a bridge without a catalog,
+are not evidence: Hermes may still be able to call computer_use then, but freerun does not treat
+these as offering it and refuses.
 """
 
 import json

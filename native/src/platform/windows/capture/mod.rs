@@ -332,9 +332,10 @@ impl<S: FrameSink + Send + 'static> Drop for Capture<S> {
     }
 }
 
-/// Makes the process aware of each monitor's DPI, so the desktop coordinates Windows reports
-/// to it are physical pixels, the pixels capture takes. Fails when the awareness was set
-/// before, which leaves it as it was.
+/// Asks for per-monitor (v2) DPI awareness. Desktop coordinates are physical pixels, the
+/// pixels capture takes, only when the process is per-monitor aware. The call fails when the
+/// awareness was set before, for example by a manifest, and the process keeps what it had.
+/// Scaling other than 100% is untested.
 pub fn use_physical_pixels() -> windows::core::Result<()> {
     // SAFETY: the context is one of the predefined values.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
@@ -349,7 +350,9 @@ pub fn monitor_area(index: usize) -> Result<ScreenArea, CaptureError> {
     Ok(area_of(AreaKind::Monitor, monitor.rect))
 }
 
-/// The area window `handle`'s frame covers now, or `None` when Windows does not say.
+/// The area window `handle`'s frame covers now (`DWMWA_EXTENDED_FRAME_BOUNDS`), or `None`
+/// when Windows does not say. That these bounds equal what Windows Graphics Capture takes is
+/// an assumption of the mapping, checked only for a borderless test window.
 pub fn window_area(handle: isize) -> Option<ScreenArea> {
     probe::window_frame(HWND(handle as *mut c_void))
         .map(|rect| area_of(AreaKind::WindowFrame, rect))

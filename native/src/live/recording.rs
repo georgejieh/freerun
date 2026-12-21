@@ -176,8 +176,10 @@ impl Recording {
             .span()
     }
 
-    /// How a frame of the hot tier maps to the screen: from the area the target covers now,
-    /// or from the area at the start when that is all that is known.
+    /// How frame pixels map to the screen, as of this call: from the area the target covers
+    /// when it is called (a window is looked up again), or from the area at the start when
+    /// that is all that is known. It is not a record per frame: when the window moved or
+    /// resized during the range a read covers, earlier frames may not match.
     pub fn screen_transform(&self) -> Option<ScreenTransform> {
         let now = self
             .media

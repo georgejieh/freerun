@@ -55,7 +55,8 @@ class LiveRead:
     """The frames, clip and timeline facts of one read or watch.
 
     `ended_by` is set for a watch only: `end`, `change`, `audio_onset` or `cancelled`.
-    `screen` maps the frames to the screen, when freerund knows where the target lies.
+    `screen` maps the frames to the screen as of the time of the report, not per frame, when
+    freerund knows where the target lies; it can be None.
     """
 
     recording_id: str
