@@ -160,6 +160,17 @@ mod tests {
             )
         };
         assert!(status.is_ok(), "{status:?}");
+        let sddl = descriptor_sddl(descriptor);
+        // SAFETY: the block came from LocalAlloc and is not used after this.
+        unsafe {
+            LocalFree(Some(HLOCAL(descriptor.0)));
+        }
+        sddl
+    }
+
+    /// The owner and DACL of `descriptor` as SDDL text, written the way Windows writes it.
+    fn descriptor_sddl(descriptor: PSECURITY_DESCRIPTOR) -> String {
+        let information = DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION;
         let mut text = PWSTR::null();
         // SAFETY: `descriptor` is the valid descriptor read above; `text` is freed below.
         unsafe {
@@ -174,12 +185,32 @@ mod tests {
         .unwrap();
         // SAFETY: `text` is the null-terminated string the conversion returned.
         let sddl = unsafe { text.to_string() }.unwrap();
-        // SAFETY: both blocks came from LocalAlloc and are not used after this.
+        // SAFETY: the block came from LocalAlloc and is not used after this.
         unsafe {
             LocalFree(Some(HLOCAL(text.0.cast())));
-            LocalFree(Some(HLOCAL(descriptor.0)));
         }
         sddl
+    }
+
+    /// `sddl` as Windows writes it back, which uses short names such as `LA` for some accounts.
+    fn canonical_sddl(sddl: &str) -> String {
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `sddl` is a valid string; `descriptor` receives a LocalAlloc block freed below.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &HSTRING::from(sddl),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )
+        }
+        .unwrap();
+        let text = descriptor_sddl(descriptor);
+        // SAFETY: the block came from LocalAlloc and is not used after this.
+        unsafe {
+            LocalFree(Some(HLOCAL(descriptor.0)));
+        }
+        text
     }
 
     #[test]
@@ -188,7 +219,10 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         drop(create_private_file(&path).unwrap());
         let sid = current_user_sid().unwrap();
-        assert_eq!(file_sddl(&path), format!("O:{sid}D:P(A;;FA;;;{sid})"));
+        assert_eq!(
+            file_sddl(&path),
+            canonical_sddl(&format!("O:{sid}D:P(A;;FA;;;{sid})"))
+        );
         assert!(
             create_private_file(&path).is_err(),
             "an existing file was reused"
