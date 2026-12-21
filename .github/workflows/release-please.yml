@@ -4,17 +4,94 @@ on:
   push:
     branches: [main]
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      version: ${{ steps.release.outputs.version }}
+      sha: ${{ steps.release.outputs.sha }}
     steps:
-      - uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
+      - id: release
+        uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+
+  # Builds freerund for each Windows target from the release commit, attests the zips and adds
+  # them with SHA256SUMS to the release. The plugin installs a zip only when its provenance
+  # names this workflow, refs/heads/main and the commit the release tag names.
+  native:
+    needs: release
+    if: needs.release.outputs.release_created == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ needs.release.outputs.tag_name }}
+      VERSION: ${{ needs.release.outputs.version }}
+      RELEASE_SHA: ${{ needs.release.outputs.sha }}
+      TARGETS: x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+    steps:
+      # The provenance records the commit this run is for, so that must be the tagged commit.
+      - name: check the release commit
+        shell: bash
+        run: |
+          if [ "$RELEASE_SHA" != "$GITHUB_SHA" ]; then
+            echo "The release is tagged at $RELEASE_SHA, but this run is for $GITHUB_SHA."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.sha }}
+          persist-credentials: false
+      # native/rust-toolchain.toml selects stable; the ARM64 target is added to that toolchain.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - name: add the ARM64 target
+        working-directory: native
+        run: rustup target add aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: native
+      - name: build
+        working-directory: native
+        shell: bash
+        run: |
+          for target in $TARGETS; do
+            cargo build --release --locked --target "$target"
+          done
+      - name: package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist | Out-Null
+          foreach ($target in $env:TARGETS.Split(' ')) {
+            Compress-Archive -Path "native/target/$target/release/freerund.exe" `
+              -DestinationPath "dist/freerund-$env:VERSION-$target.zip"
+          }
+      - name: checksums
+        shell: bash
+        working-directory: dist
+        run: |
+          sha256sum -- *.zip > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.zip
+      - name: upload to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/*.zip dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
