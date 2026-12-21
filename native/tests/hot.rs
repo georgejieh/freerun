@@ -133,8 +133,8 @@ fn skip_unchanged_drops_low_score_picks_and_reports_the_span() {
 
 #[test]
 fn skip_unchanged_keeps_a_pick_once_small_changes_add_up() {
-    // 0.001 per unit: 0.015 between picks 0.5 s apart, 0.03 across two.
-    let ring = filled_ring(61, 0.001);
+    // 0.00001 per unit: 0.00015 between picks 0.5 s apart, 0.0003 across two.
+    let ring = filled_ring(61, 0.000_01);
     let selection = ring.select(0, 2_000_001, 2.0, true).unwrap();
     let kept: Vec<u64> = selection.plans.iter().map(|plan| plan.seq).collect();
     assert_eq!(kept, [0, 30, 60]);

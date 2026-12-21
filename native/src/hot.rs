@@ -19,7 +19,11 @@ pub use pcm::{PCM_JITTER_US, PcmError, PcmRing};
 /// Accumulated change score below which `select` with `skip_unchanged` drops a pick. It is the
 /// sum of the change scores of the units after the previous kept pick, up to and including this
 /// one, so slow change that adds up across a gap still keeps a frame.
-pub const UNCHANGED_SCORE: f64 = 0.02;
+///
+/// On a 1080p screen a blinking caret scores up to about 0.00003 per blink, a typed word about
+/// 0.0009 and a line of text about 0.006, so this keeps a typed word and skips a still screen
+/// with a blinking caret for several seconds at a time. A still screen scores 0.
+pub const UNCHANGED_SCORE: f64 = 0.0002;
 
 const US_PER_SECOND: f64 = 1_000_000.0;
 
