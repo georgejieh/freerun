@@ -41,6 +41,21 @@ CLICKED = json.dumps({"ok": True, "action": "click", "verdict": {"decision": "do
 DENIED = json.dumps({"error": "denied by user", "action": "click"})
 WITH_COMPUTER_USE = {"tools": [{"type": "function", "function": {"name": "computer_use"}}]}
 WITHOUT_COMPUTER_USE = {"tools": [{"type": "function", "function": {"name": "terminal"}}]}
+CATALOG = (
+    "Search 2 additional tools that are loaded on demand.\n\n"
+    "Deferred tool catalog (call schemas via `tool_describe`, invoke via `tool_call`):\n"
+)
+THROUGH_TOOL_SEARCH = {
+    "tools": [
+        {"type": "function", "function": {"name": name, "description": description}}
+        for name, description in (
+            ("terminal", ""),
+            ("tool_search", CATALOG + "- computer_use: Drive the desktop.\n- session_search"),
+            ("tool_describe", ""),
+            ("tool_call", ""),
+        )
+    ]
+}
 
 
 def event_answer(args: dict[str, object], now_us: int = NOW_US) -> dict[str, object]:
@@ -75,12 +90,20 @@ class Fixture:
         self.offers.record(SESSION, WITH_COMPUTER_USE)
         self.computer_use_result: object = CLICKED
         self.dispatched: list[tuple[dict[str, object], dict[str, object], int]] = []
+        self.tools: list[str] = []
         self.acting = Acting(
             Settings(), self.routes, self.live, self.consent, self.offers, call=self.dispatch
         )
 
     def dispatch(self, tool_name: str, args: dict[str, object], **kwargs: object) -> object:
-        assert tool_name == "computer_use"
+        """Run the stand-in computer_use, called directly or through the tool_call bridge."""
+        self.tools.append(tool_name)
+        if tool_name == "tool_call":
+            [call] = args["calls"]
+            assert call["name"] == "computer_use"
+            args = call["arguments"]
+        else:
+            assert tool_name == "computer_use"
         self.dispatched.append((args, kwargs, len(self.client.requests)))
         self.now_us += self.action_us
         return self.computer_use_result
@@ -374,6 +397,17 @@ def test_act_and_watch_acts_once_the_latest_request_offers_computer_use(acting: 
     result = acting.acting.act_and_watch({"action": "click", "element": 1}, **IDS)
     assert isinstance(result, dict)
     assert len(acting.dispatched) == 1
+    assert acting.tools == ["computer_use"]
+
+
+def test_act_and_watch_calls_computer_use_through_tool_call_when_only_the_catalog_lists_it(
+    acting: Fixture,
+) -> None:
+    acting.offers.record(SESSION, THROUGH_TOOL_SEARCH)
+    result = acting.acting.act_and_watch({"action": "click", "element": 1}, **IDS)
+    assert isinstance(result, dict)
+    assert acting.tools == ["tool_call"]
+    assert acting.dispatched[0][0] == {"action": "click", "element": 1}
 
 
 def test_the_context_line_shows_only_while_a_recording_runs(acting: Fixture) -> None:

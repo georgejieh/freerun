@@ -22,7 +22,7 @@ from .handlers import error_result
 from .live import CONTROL_TIMEOUT_S, FAILURES, READ_TIMEOUT_S, LiveTools
 from .live_errors import daemon_failure
 from .live_request import LiveRequest, frame_fields, optional_number
-from .offers import ToolOffers
+from .offers import TOOL_CALL, ToolOffers, not_offered
 from .route import Route, RouteTable
 from .settings import Settings
 
@@ -142,6 +142,17 @@ def hermes_tool_call() -> Callable[..., object]:
     return call
 
 
+def tool_args(tool: str, action: Mapping[str, object]) -> dict[str, object]:
+    """The arguments that run `action` through `tool`: computer_use, or the tool_call bridge.
+
+    Through the bridge Hermes checks the arguments against computer_use's schema, then runs
+    computer_use with every hook, as for a deferred call the model made.
+    """
+    if tool == TOOL_CALL:
+        return {"calls": [{"name": COMPUTER_USE, "arguments": dict(action)}]}
+    return dict(action)
+
+
 def action_payload(result: object) -> dict[str, object] | None:
     """The fields of a computer_use result, or None when it holds none.
 
@@ -250,16 +261,18 @@ class Acting:
         """Run one computer_use action and return its result and what the screen did after.
 
         computer_use runs through Hermes's tool path, and only in a session whose latest model
-        request offered it. The frames cover the action's start to `seconds` after it, and at
-        least `SETTLE_US` after computer_use returned. An action another plugin blocked, or
-        that computer_use refused, was denied or failed, returns its result alone.
+        request offered it, through the `tool_call` bridge when only the Tool Search catalog
+        listed it. The frames cover the action's start to `seconds` after it, and at least
+        `SETTLE_US` after computer_use returned. An action another plugin blocked, or that
+        computer_use refused, was denied or failed, returns its result alone.
         """
         session_id = session_id or ""
         refused = self._consent.refusal(conversation_id or "", session_id)
-        if refused is None:
-            refused = self._offers.refusal(session_id)
         if refused is not None:
             return refused
+        tool = self._offers.tool_for(session_id)
+        if tool is None:
+            return not_offered()
         try:
             request = parse_act(args, self._settings, self._routes.route_for(session_id))
         except ValueError as error:
@@ -277,8 +290,8 @@ class Acting:
         token = _dispatching.set(True)
         try:
             result = call(
-                COMPUTER_USE,
-                dict(request.action),
+                tool,
+                tool_args(tool, request.action),
                 task_id=task_id or None,
                 tool_call_id=f"freerun-act-{uuid.uuid4().hex}",
                 session_id=session_id or None,
