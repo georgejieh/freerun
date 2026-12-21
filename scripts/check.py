@@ -53,11 +53,14 @@ def steps(*, should_fix: bool) -> list[Step]:
     plan += [
         Step("ruff format", (python, "-m", "ruff", "format", "--check", ".")),
         Step("ruff lint", (python, "-m", "ruff", "check", ".")),
-        Step("pytest", (python, "-m", "pytest")),
     ]
+    # From the crate's folder, so rustup reads its rust-toolchain.toml.
+    native = NATIVE_MANIFEST.parent
+    if NATIVE_MANIFEST.exists() and shutil.which("cargo") is not None:
+        # The `native` tests run the debug build of freerund, so it is built before pytest.
+        plan.append(Step("cargo build", ("cargo", "build"), native))
+    plan.append(Step("pytest", (python, "-m", "pytest")))
     if NATIVE_MANIFEST.exists():
-        # From the crate's folder, so rustup reads its rust-toolchain.toml.
-        native = NATIVE_MANIFEST.parent
         plan += [
             Step("cargo fmt", ("cargo", "fmt", "--check"), native),
             Step(

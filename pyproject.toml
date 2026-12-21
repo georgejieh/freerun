@@ -30,6 +30,8 @@ convention = "google"
 # These modules start ffmpeg and ffprobe with argument lists, never through a shell.
 "plugin/process.py" = ["S603"]
 "plugin/windows_job.py" = ["S603"]
+# This module starts the freerund binary the settings name, with an argument list.
+"plugin/daemon_spawn.py" = ["S603"]
 
 [tool.ruff.format]
 quote-style = "double"

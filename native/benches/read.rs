@@ -34,7 +34,7 @@ fn main() -> ExitCode {
         let unit = AccessUnit {
             t_us: index * FRAME_US,
             is_keyframe,
-            change_score: if seed % 4 == 0 { 0.05 } else { 0.0 },
+            change_score: if seed.is_multiple_of(4) { 0.05 } else { 0.0 },
             data: vec![
                 0;
                 if is_keyframe {

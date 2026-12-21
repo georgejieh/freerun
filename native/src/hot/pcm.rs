@@ -80,7 +80,7 @@ impl PcmRing {
     /// length is overwritten.
     pub fn push(&mut self, t_us: u64, samples: &[i16]) -> Result<(), PcmError> {
         let channels = usize::from(self.channels);
-        if samples.len() % channels != 0 {
+        if !samples.len().is_multiple_of(channels) {
             return Err(PcmError::PartialFrame {
                 samples: samples.len(),
                 channels: self.channels,

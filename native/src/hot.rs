@@ -175,13 +175,13 @@ impl HotRing {
     /// Units must arrive in nondecreasing `t_us`; an older one is refused and leaves the ring as
     /// it was.
     pub fn push(&mut self, unit: AccessUnit) -> Result<PushOutcome, HotError> {
-        if let Some(last_t_us) = self.last_t_us {
-            if unit.t_us < last_t_us {
-                return Err(HotError::OutOfOrder {
-                    t_us: unit.t_us,
-                    last_t_us,
-                });
-            }
+        if let Some(last_t_us) = self.last_t_us
+            && unit.t_us < last_t_us
+        {
+            return Err(HotError::OutOfOrder {
+                t_us: unit.t_us,
+                last_t_us,
+            });
         }
         self.last_t_us = Some(unit.t_us);
         let unit_bytes = unit.data.len();

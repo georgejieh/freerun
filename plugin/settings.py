@@ -11,11 +11,15 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class Settings:
-    """Every setting with its default. `read_size` is a long edge in pixels."""
+    """Every setting with its default. `read_size` is a long edge in pixels.
+
+    `daemon_path` is the freerund binary to run; None leaves the choice to the plugin.
+    """
 
     read_size: int = 768
     read_fps: float = 2.0
     max_frames_per_read: int = 50
+    daemon_path: str | None = None
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object]) -> Settings:
@@ -26,11 +30,16 @@ class Settings:
                 continue
             value = coerce(raw[field.name], field.default)
             if value is None:
+                wanted = (
+                    "path"
+                    if field.default is None
+                    else f"positive finite {type(field.default).__name__}"
+                )
                 logger.warning(
-                    "freerun setting %s=%r is not a positive finite %s; using %r",
+                    "freerun setting %s=%r is not a %s; using %r",
                     field.name,
                     raw[field.name],
-                    type(field.default).__name__,
+                    wanted,
                     field.default,
                 )
                 continue
@@ -39,10 +48,14 @@ class Settings:
 
 
 def coerce(value: object, default: object) -> object | None:
-    """`value` as the type of `default` when it is a positive finite number, else None.
+    """`value` as the type of `default`, else None.
 
-    True and False are not numbers, and an integer too large for a float is not finite.
+    A setting whose default is None is a path and takes non-empty text. Any other setting takes
+    a positive finite number; True and False are not numbers, and an integer too large for a
+    float is not finite.
     """
+    if default is None:
+        return value if isinstance(value, str) and value.strip() else None
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
     try:

@@ -1,0 +1,393 @@
+"""The plugin's client for freerund: finding or starting the daemon and sending it requests.
+
+One daemon serves every Hermes process of the signed-in user. Its runtime folder holds
+`daemon.json` (its pid, pipe name and key, readable by the user only) and `daemon.lock`. A
+client reads `daemon.json`, connects and runs the handshake. When no daemon answers, it starts
+`freerund serve` detached, with a minimal environment, and waits for it. When the daemon speaks
+another protocol version, the client asks it to shut down and starts its own build.
+
+Requests share one connection. One lock serialises sends, and one reader thread routes every
+response to its waiter by id, so `status` and `cancel` never wait behind a watch or a blob. When
+the connection ends, every waiter gets `DaemonGone`; the next request reconnects within
+`RECONNECT_BUDGET_S`, and `request` repeats an idempotent op once on the new connection.
+"""
+
+import contextlib
+import itertools
+import json
+import logging
+import os
+import secrets
+import sys
+import threading
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import daemon_pipe, wire
+from .daemon_pipe import Connection, DaemonError, DaemonGone, DaemonRefused
+from .daemon_spawn import SpawnedDaemon, spawn_daemon
+from .settings import Settings
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "DaemonClient",
+    "DaemonError",
+    "DaemonGone",
+    "DaemonRefused",
+    "DaemonRequestError",
+    "DaemonUnsupported",
+    "PendingRequest",
+]
+
+PROTOCOL_VERSION = 1
+IDEMPOTENT_OPS = frozenset({"hello", "status", "metadata", "read", "events"})
+# Non-idempotent ops that carry a `request_key` the daemon deduplicates.
+DEDUPLICATED_OPS = frozenset({"start", "stop", "mark", "watch", "overlay", "shutdown"})
+CANCELLABLE_OPS = frozenset({"read", "watch"})
+INFO_FILE = "daemon.json"
+RECONNECT_BUDGET_S = 2.0
+ATTACH_BUDGET_S = 10.0
+HANDSHAKE_TIMEOUT_S = 2.0
+SPAWN_ATTEMPTS = 3
+# How often the reader thread wakes to see whether the client is closing.
+READER_WAKE_S = 0.25
+
+
+class DaemonUnsupported(DaemonError):  # noqa: N818 (the name says what happened)
+    """freerund cannot run on this platform yet."""
+
+
+class DaemonRequestError(DaemonError):
+    """freerund answered a request with an error."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+
+
+@dataclass(frozen=True, slots=True)
+class DaemonInfo:
+    """What `daemon.json` says about the running daemon."""
+
+    pid: int
+    endpoint: str
+    key: bytes
+
+    @classmethod
+    def read(cls, runtime_dir: Path) -> DaemonInfo | None:
+        """The info in `runtime_dir`, or None when it is missing or malformed."""
+        try:
+            fields = json.loads((runtime_dir / INFO_FILE).read_bytes())
+        except OSError, ValueError:
+            return None
+        if not isinstance(fields, dict):
+            return None
+        pid, endpoint, key = (fields.get(name) for name in ("pid", "endpoint", "key"))
+        if not (type(pid) is int and isinstance(endpoint, str) and isinstance(key, str)):
+            return None
+        try:
+            key_bytes = bytes.fromhex(key)
+        except ValueError:
+            return None
+        return cls(pid, endpoint, key_bytes) if len(key_bytes) == 32 else None
+
+
+def default_runtime_dir() -> Path:
+    """The per-user runtime folder: `freerun` in `%LOCALAPPDATA%` on Windows."""
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(base) / "freerun"
+
+
+class _Waiter:
+    """Where the reader thread leaves one response."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: dict[str, object] | wire.Blob | None = None
+        self.error: DaemonError | None = None
+
+
+class _Channel:
+    """One authenticated connection: the send lock, the waiters by id and the reader thread."""
+
+    def __init__(self, connection: Connection, info: DaemonInfo) -> None:
+        self.info = info
+        self._connection = connection
+        self._send_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._waiters: dict[int, _Waiter] = {}
+        self._gone: DaemonGone | None = None
+        self._is_closing = False
+        self._reader = threading.Thread(
+            target=self._read_loop, name="freerun-daemon-reader", daemon=True
+        )
+        self._reader.start()
+
+    @property
+    def is_gone(self) -> bool:
+        """Whether the connection has ended."""
+        return self._gone is not None
+
+    def has_pending(self, request_id: int) -> bool:
+        """Whether request `request_id` is waiting for its response."""
+        with self._lock:
+            return request_id in self._waiters
+
+    def send(self, request_id: int, fields: dict[str, object], waiter: _Waiter | None) -> None:
+        """Sends a request, registering `waiter` for its response first."""
+        message = wire.encode(wire.Control(fields))
+        with self._lock:
+            if self._gone is not None:
+                raise self._gone
+            if waiter is not None:
+                self._waiters[request_id] = waiter
+        try:
+            with self._send_lock:
+                self._connection.send_bytes(message)
+        except (EOFError, OSError) as error:
+            self.forget(request_id)
+            raise DaemonGone(f"the connection to freerund ended: {error}") from None
+
+    def forget(self, request_id: int) -> None:
+        """Stops waiting for request `request_id`; a late response is dropped."""
+        with self._lock:
+            self._waiters.pop(request_id, None)
+
+    def close(self) -> None:
+        """Asks the reader to close the connection the next time it wakes."""
+        self._is_closing = True
+
+    def _read_loop(self) -> None:
+        assembler = wire.BlobAssembler()
+        gone = DaemonGone("freerund closed the connection")
+        try:
+            while not self._is_closing:
+                if not daemon_pipe.poll_until(self._connection, time.monotonic() + READER_WAKE_S):
+                    continue
+                raw = self._connection.recv_bytes(daemon_pipe.MAX_MESSAGE_BYTES)
+                output = assembler.feed(wire.decode(raw))
+                if output is not None:
+                    self._deliver(output)
+        except wire.WireError as error:
+            gone = DaemonGone(f"freerund broke the wire format: {error}")
+        except (EOFError, OSError) as error:
+            if not daemon_pipe.is_disconnect(error):
+                gone = DaemonGone(f"the connection to freerund failed: {error}")
+        finally:
+            self._end(gone)
+
+    def _deliver(self, output: wire.Control | wire.Blob | wire.BlobError) -> None:
+        with self._lock:
+            waiter = self._waiters.pop(output.id, None)
+        if waiter is None:
+            return
+        if isinstance(output, wire.BlobError):
+            waiter.error = DaemonRequestError(output.code, output.message)
+        elif isinstance(output, wire.Blob):
+            waiter.result = output
+        elif output.fields.get("ok") is True:
+            waiter.result = output.fields
+        else:
+            error = output.fields.get("error")
+            fields = error if isinstance(error, dict) else {}
+            waiter.error = DaemonRequestError(
+                str(fields.get("code", "internal")), str(fields.get("message", ""))
+            )
+        waiter.done.set()
+
+    def _end(self, gone: DaemonGone) -> None:
+        with self._lock:
+            self._gone = gone
+            waiters, self._waiters = self._waiters, {}
+        for waiter in waiters.values():
+            waiter.error = gone
+            waiter.done.set()
+        with contextlib.suppress(OSError):
+            self._connection.close()
+
+
+class PendingRequest:
+    """A request that has been sent; `wait` returns its response."""
+
+    def __init__(
+        self, client: DaemonClient, channel: _Channel, op: str, request_id: int, deadline: float
+    ) -> None:
+        self.op = op
+        self.id = request_id
+        self._client = client
+        self._channel = channel
+        self._deadline = deadline
+        self.waiter = _Waiter()
+
+    def wait(self) -> dict[str, object] | wire.Blob:
+        """The response fields, or the blob for a blob response.
+
+        Raises `DaemonRequestError` for an error response, `DaemonGone` when the connection
+        ended first and `TimeoutError` at the deadline, after asking freerund to cancel a read
+        or watch.
+        """
+        if not self.waiter.done.wait(max(0.0, self._deadline - time.monotonic())):
+            self._channel.forget(self.id)
+            if self.op in CANCELLABLE_OPS:
+                with contextlib.suppress(DaemonError):
+                    self._client.send_cancel(self._channel, self.id)
+            raise TimeoutError(f"freerund did not answer `{self.op}` in time")
+        if self.waiter.error is not None:
+            raise self.waiter.error
+        if self.waiter.result is None:
+            raise DaemonGone("no response")
+        return self.waiter.result
+
+
+class DaemonClient:
+    """A client of the user's freerund, which it starts when none is running."""
+
+    def __init__(self, settings: Settings, runtime_dir: Path) -> None:
+        self._settings = settings
+        self._runtime_dir = runtime_dir
+        self._token = secrets.token_hex(8)
+        self._keys = itertools.count(1)
+        self._ids = itertools.count(1)
+        self._lock = threading.Lock()
+        self._channel: _Channel | None = None
+        self._is_released = False
+        self.spawned: list[SpawnedDaemon] = []
+
+    @classmethod
+    def attach(cls, settings: Settings, *, runtime_dir: Path | None = None) -> DaemonClient:
+        """A client attached to the running daemon, or to one it starts.
+
+        `runtime_dir` defaults to the per-user runtime folder. Raises `DaemonUnsupported` off
+        Windows, `DaemonRefused` when the endpoint in `daemon.json` fails the handshake, and
+        `DaemonError` when no daemon could be started.
+        """
+        if sys.platform != "win32":
+            raise DaemonUnsupported("freerund runs on Windows only for now")
+        client = cls(settings, runtime_dir or default_runtime_dir())
+        with client._lock:
+            client._channel = client._connect(time.monotonic() + ATTACH_BUDGET_S)
+        return client
+
+    @property
+    def daemon_pid(self) -> int | None:
+        """The process id of the daemon this client is connected to, if it is connected."""
+        channel = self._channel
+        return None if channel is None or channel.is_gone else channel.info.pid
+
+    def submit(
+        self, op: str, args: Mapping[str, object] | None = None, *, timeout_s: float
+    ) -> PendingRequest:
+        """Sends request `op` with `args` and returns it pending, reconnecting first if needed."""
+        deadline = time.monotonic() + timeout_s
+        channel = self._live_channel()
+        request_id = self._next_id(channel)
+        fields: dict[str, object] = {**(args or {}), "v": 1, "id": request_id, "op": op}
+        if op in DEDUPLICATED_OPS:
+            fields["request_key"] = f"{self._token}-{next(self._keys)}"
+        pending = PendingRequest(self, channel, op, request_id, deadline)
+        channel.send(request_id, fields, pending.waiter)
+        return pending
+
+    def request(
+        self, op: str, args: Mapping[str, object] | None = None, *, timeout_s: float
+    ) -> dict[str, object] | wire.Blob:
+        """The response to `op`. An idempotent op is sent once more if the connection ends."""
+        deadline = time.monotonic() + timeout_s
+        try:
+            return self.submit(op, args, timeout_s=timeout_s).wait()
+        except DaemonGone:
+            if op not in IDEMPOTENT_OPS:
+                raise
+        remaining = max(0.0, deadline - time.monotonic())
+        return self.submit(op, args, timeout_s=remaining).wait()
+
+    def cancel(self, request_id: int, *, timeout_s: float = 2.0) -> bool:
+        """Ends pending request `request_id` early; returns whether it was still pending."""
+        result = self.request("cancel", {"request_id": request_id}, timeout_s=timeout_s)
+        return isinstance(result, dict) and result.get("found") is True
+
+    def send_cancel(self, channel: _Channel, request_id: int) -> None:
+        """Sends `cancel` for `request_id` on `channel` without waiting for the answer."""
+        cancel_id = self._next_id(channel)
+        fields: dict[str, object] = {"v": 1, "id": cancel_id, "op": "cancel"}
+        channel.send(cancel_id, {**fields, "request_id": request_id}, None)
+
+    def release(self) -> None:
+        """Tells the daemon this client is done and closes the connection."""
+        with self._lock:
+            channel, self._channel = self._channel, None
+            self._is_released = True
+        if channel is None or channel.is_gone:
+            return
+        request_id = self._next_id(channel)
+        deadline = time.monotonic() + RECONNECT_BUDGET_S
+        pending = PendingRequest(self, channel, "release", request_id, deadline)
+        try:
+            channel.send(request_id, {"v": 1, "id": request_id, "op": "release"}, pending.waiter)
+            pending.wait()
+        except (DaemonError, TimeoutError) as error:
+            logger.debug("freerund release: %s", error)
+        finally:
+            channel.close()
+
+    def _next_id(self, channel: _Channel) -> int:
+        """A request id from 1 to 4294967295 that no pending request on `channel` uses."""
+        with self._lock:
+            while True:
+                request_id = next(self._ids) % (wire.MAX_ID + 1)
+                if request_id != 0 and not channel.has_pending(request_id):
+                    return request_id
+
+    def _live_channel(self) -> _Channel:
+        """The current connection, or a new one made within `RECONNECT_BUDGET_S`."""
+        with self._lock:
+            if self._is_released:
+                raise DaemonError("this client has released freerund")
+            if self._channel is None or self._channel.is_gone:
+                self._channel = self._connect(time.monotonic() + RECONNECT_BUDGET_S)
+            return self._channel
+
+    def _connect(self, deadline: float) -> _Channel:
+        """A connection to a daemon of this protocol version, starting one when needed."""
+        retired: set[str] = set()
+        spawns = 0
+        while True:
+            info = DaemonInfo.read(self._runtime_dir)
+            if info is not None and info.endpoint not in retired:
+                channel = self._open(info, deadline, retired)
+                if channel is not None:
+                    return channel
+            if spawns >= SPAWN_ATTEMPTS or time.monotonic() >= deadline:
+                raise DaemonError(f"freerund did not start in {self._runtime_dir}")
+            spawns += 1
+            self.spawned.append(
+                spawn_daemon(self._settings.daemon_path, self._runtime_dir, deadline, spawns)
+            )
+
+    def _open(self, info: DaemonInfo, deadline: float, retired: set[str]) -> _Channel | None:
+        """A channel to the daemon `info` describes, or None when it is gone or is retired."""
+        try:
+            connection = daemon_pipe.open_pipe(info.endpoint, deadline)
+        except DaemonGone, TimeoutError:
+            return None
+        try:
+            handshake_deadline = min(deadline, time.monotonic() + HANDSHAKE_TIMEOUT_S)
+            daemon_pipe.handshake(connection, info.key, handshake_deadline)
+            hello = daemon_pipe.call(connection, {"v": 1, "id": 0, "op": "hello"}, deadline)
+            if hello.get("protocol") == PROTOCOL_VERSION:
+                return _Channel(connection, info)
+            logger.info("freerund speaks protocol %r; restarting it", hello.get("protocol"))
+            retired.add(info.endpoint)
+            daemon_pipe.retire(connection, f"{self._token}-retire", deadline)
+        except DaemonGone, TimeoutError, wire.WireError:
+            connection.close()
+            return None
+        except BaseException:
+            connection.close()
+            raise
+        connection.close()
+        return None

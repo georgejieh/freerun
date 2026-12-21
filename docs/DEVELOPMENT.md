@@ -21,7 +21,7 @@ Run them from the repository root.
 
 | Command | What it does |
 | --- | --- |
-| `python scripts/check.py` | Every check CI runs: formatting, lint, the text rules and the tests, and for the crate in `native/` `cargo fmt`, `cargo clippy`, `cargo test` and `cargo deny check`. Without cargo-deny it skips that step with a note, except in CI. Exits non-zero on the first failure |
+| `python scripts/check.py` | Every check CI runs: formatting, lint, the text rules and the tests, and for the crate in `native/` `cargo build` before the tests (the `native` tests run that debug build of freerund; they are skipped off Windows), then `cargo fmt`, `cargo clippy`, `cargo test` and `cargo deny check`. Without cargo-deny it skips that step with a note, except in CI. Exits non-zero on the first failure |
 | `python scripts/check.py --fix` | Formats and applies safe lint fixes first, then checks |
 | `python -m pytest` | The Python tests alone |
 | `python scripts/make_fixtures.py` | Builds the test videos in `.cache/fixtures/` from ffmpeg's test sources. The tests build them on first use; tests that need ffmpeg are skipped without it, and fail in CI |
