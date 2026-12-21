@@ -5,6 +5,7 @@ when it is missing or the platform is not Windows, and fail when it is missing i
 Every daemon a test starts is stopped when the test ends.
 """
 
+import base64
 import json
 import os
 import secrets
@@ -25,12 +26,22 @@ from freerun.plugin.daemon import (
     DaemonGone,
     DaemonInfo,
     DaemonRefused,
+    DaemonRequestError,
     DaemonUnsupported,
 )
+from freerun.plugin.live_read import parse_read_blob, read_live
 from freerun.plugin.settings import Settings
 
 ROOT = Path(__file__).resolve().parents[2]
 WAIT_S = 10.0
+
+
+def start_test_pattern(client: DaemonClient) -> None:
+    """Starts a recording of the debug build's test pattern, with system audio."""
+    started = client.request(
+        "start", {"target": "test_pattern", "audio_sources": ["system"]}, timeout_s=WAIT_S
+    )
+    assert started["ok"] is True
 
 
 def debug_binary() -> Path:
@@ -202,7 +213,8 @@ def test_daemon_with_no_client_exits_after_the_idle_time(daemons: Daemons) -> No
 def test_killed_daemon_gives_daemon_gone_and_the_next_request_respawns(daemons: Daemons) -> None:
     client = daemons.attach()
     first_pid = client.daemon_pid
-    watch = client.submit("watch", {"seconds": 10}, timeout_s=WAIT_S)
+    start_test_pattern(client)
+    watch = client.submit("watch", {"seconds": 10, "fps": 1}, timeout_s=WAIT_S)
     client.spawned[0].kill()
     with pytest.raises(DaemonGone):
         watch.wait()
@@ -227,11 +239,13 @@ def test_killed_daemon_mid_blob_gives_daemon_gone(daemons: Daemons) -> None:
 @pytest.mark.native
 def test_status_answers_while_a_ten_second_watch_is_pending(daemons: Daemons) -> None:
     client = daemons.attach()
-    watch = client.submit("watch", {"seconds": 10}, timeout_s=15)
+    start_test_pattern(client)
+    watch = client.submit("watch", {"seconds": 10, "fps": 1}, timeout_s=15)
     started = time.monotonic()
     status = client.request("status", timeout_s=WAIT_S)
     assert time.monotonic() - started < 1.0
     assert status["pending"] == 1
+    assert status["recording"] is True
     assert not watch.waiter.done.is_set()
     client.cancel(watch.id)
     watch.wait()
@@ -240,22 +254,41 @@ def test_status_answers_while_a_ten_second_watch_is_pending(daemons: Daemons) ->
 @pytest.mark.native
 def test_cancel_ends_a_watch_with_a_partial_result(daemons: Daemons) -> None:
     client = daemons.attach()
+    start_test_pattern(client)
     started = time.monotonic()
-    watch = client.submit("watch", {"seconds": 10}, timeout_s=15)
+    watch = client.submit("watch", {"seconds": 10, "fps": 2}, timeout_s=15)
+    time.sleep(0.6)
     assert client.cancel(watch.id) is True
-    result = watch.wait()
+    blob = watch.wait()
     assert time.monotonic() - started < 5.0
-    assert result["ok"] is True
-    assert result["notes"] == ["cancelled"]
-    assert result["waited_s"] < 10.0
+    assert isinstance(blob, wire.Blob)
+    result = parse_read_blob(blob)
+    assert result.cancelled
+    assert result.ended_by == "cancelled"
+    assert result.frames
+    assert result.end_us - result.start_us < 5_000_000
     assert client.cancel(watch.id) is False
 
 
 @pytest.mark.native
-def test_ops_that_need_recording_are_unsupported(daemons: Daemons) -> None:
+def test_recording_ops_need_a_recording_and_reads_return_frames(daemons: Daemons) -> None:
     client = daemons.attach()
-    with pytest.raises(DaemonError, match="unsupported"):
-        client.request("read", {"start_us": 0, "end_us": 1}, timeout_s=WAIT_S)
+    with pytest.raises(DaemonRequestError) as raised:
+        client.request("read", {"start_us": 0, "fps": 1}, timeout_s=WAIT_S)
+    assert raised.value.code == "not_recording"
+    start_test_pattern(client)
+    with pytest.raises(DaemonRequestError) as raised:
+        read_live(client, "read", {"since": "last_mark", "fps": 2}, timeout_s=WAIT_S)
+    assert raised.value.code == "out_of_range"
+    time.sleep(0.2)
+    mark = client.request("mark", {"label": "go"}, timeout_s=WAIT_S)
+    time.sleep(1.0)
+    result = read_live(client, "read", {"since": "last_mark", "fps": 2}, timeout_s=WAIT_S)
+    assert result.start_us == mark["t_us"]
+    assert len(result.frames) >= 2
+    assert all(base64.b64decode(frame.jpeg_b64)[:2] == b"\xff\xd8" for frame in result.frames)
+    assert result.audio is not None
+    assert client.request("stop", timeout_s=WAIT_S)["ok"] is True
 
 
 @pytest.mark.native

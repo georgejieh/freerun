@@ -14,7 +14,11 @@ Each name used in more than one file means one thing in Python, Rust, the wire p
 | cold tier | The older part of the replay buffer, held on disk as H.264 segments at 1280x720 and audio, decoded only when read |
 | segment | One fixed-length, keyframe-aligned file of the cold tier |
 | access unit | One encoded H.264 picture of the hot tier, with its capture time, whether it is a keyframe and its change score |
+| step | One 1/fps slice of a read's range, from the range's start. Its frame is the first access unit in it; a unit up to 1 ms (`STEP_TOLERANCE_US`) before the step's start counts in the step |
+| carried change score | The change score a read gives a frame: the sum of the scores of the access units since the read's previous frame, at most 1.0. The first frame carries its own unit's score |
+| skipped span | Frames `skip_unchanged` left out of a read one after another, by the capture times of the first and last and their count |
 | keyframe | An access unit that decodes without any earlier one. The hot tier holds one every 0.5 s and evicts from one keyframe to the next |
+| decode worker | One of a recording's 4 threads that decode the picks of a read and encode them as JPEG. Each owns its H.264 decoder (`FrameDecoder`), made on its thread |
 | `DecodePlan` | One frame a hot-tier read picked and the access units a decoder needs for it: the keyframe at or before it, the units between and the picked unit |
 | in-flight bytes | Bytes of access units the hot tier has evicted that a read still holds. They count against the hot tier's byte budget |
 | frame | One still image with its capture time |
@@ -29,10 +33,18 @@ Each name used in more than one file means one thing in Python, Rust, the wire p
 | audio source | Where a recording's audio comes from: `app` (process loopback of the target process and the processes it starts), `system` (loopback of the default output device) or `mic` (the default input device). A recording opens only the sources in its approved `audio_sources` list, each in its own ring, and never takes one source in place of another |
 | audio event | An event audio reports on the recording's clock: `audio_onset` (a sound begins in the mix of the recording's audio sources), `audio_lost` with the source and a reason (`device_changed`, `device_lost`, `resumed`), `audio_reopened` with the source, `audio_discontinuity` with the source (WASAPI reported a discontinuity in device positions, from a stream transition or a timing glitch), and `audio_ended` with the source (its target process exited) |
 | audio onset | A time, in seconds on the source's clock, where a sound begins in the audio of a read. The read header lists them. A sound already present at the start of the read is not an onset |
-| read | One request for frames and a clip over a time range, at a frame rate, size and crop. The answer to a read is a `ReadResult` |
+| read | One request for frames and a clip over a time range, at a frame rate, size and crop. The answer to a read of a video file is a `ReadResult`; the answer to a read of the live recording is a read blob |
+| read blob | The blob that answers `read` and `watch`, of type `application/x-freerun-read`: a JSON header on one line, a line feed, then the base64 JPEGs and WAV back to back, each placed by `offset` and `length`. The plugin parses it into a `LiveRead` |
+| read slot | One of the 2 reads or watches that may run at once across a daemon. A request that finds both taken answers `busy` |
+| watch | A read of what happens from the time of the request for `seconds`. With `until_event` it ends 1 s after the first change burst or audio onset, and `ended_by` says why it ended: `end`, `change`, `audio_onset` or `cancelled` |
+| test pattern | The `test_pattern` target of debug builds: a recording with no capture device whose colour steps every second and whose audio sources hold a tone in odd seconds, for tests through the pipe |
+| `started_unix_ms` | When a recording started, in milliseconds since the Unix epoch, in `start` and `metadata` |
 | mark | A labelled point in time, set by the user's hotkey or by the model |
-| event | One entry on the timeline: a mark, an agent action, a change spike or an engine event |
-| timeline | The ordered list of events for a source |
+| event | One entry on the timeline: a capture event, an audio event, a mark, an action event or a change burst. `events` lists them in time order |
+| timeline | The ordered list of events for a source. For a recording, freerund keeps it in `Timeline`, which capture and audio report to and reads wait on |
+| action event | An event the plugin adds with the `event` op around something the agent does: `action_start` or `action_end`, with an optional label |
+| change burst | Stored access units with a change score of 0.02 or more, each less than 1 s after the one before, joined into one `change` event with its start, end and peak score |
+| `since` | Where a read's range starts instead of `start_us`: `last_mark` (the newest mark) or `last_action` (the newest `action_start`) |
 | change score | How much a frame differs from the one before, from 0.0 (same) to 1.0 (all different). Computed from the luma of the two frames' thumbnails: a pixel that moved less than 2 counts for nothing, one that moved 64 or more counts fully |
 | thumbnail | The 64x36 luma image of a captured frame that its change score is computed from |
 | read size | The size frames are captured at for the hot tier: the target's aspect, the long edge 768 px or the target's own when smaller, both sides even |

@@ -24,6 +24,7 @@ use thiserror::Error;
 
 use self::dedupe::Dedupe;
 use self::handshake::Key;
+use crate::live::Live;
 
 /// Version of the wire protocol this build speaks. `hello` reports it.
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -121,17 +122,25 @@ pub struct Daemon {
     events: Sender<DaemonEvent>,
     clients: AtomicUsize,
     dedupe: Mutex<Dedupe>,
+    live: Live,
 }
 
 impl Daemon {
-    /// A daemon that authenticates clients with `key` and reports to `events`.
+    /// A daemon that authenticates clients with `key`, reports to `events` and records on
+    /// this platform.
     pub fn new(key: Key, events: Sender<DaemonEvent>) -> Self {
         Self {
             key,
             events,
             clients: AtomicUsize::new(0),
             dedupe: Mutex::new(Dedupe::new(DEDUPE_CAPACITY)),
+            live: Live::default(),
         }
+    }
+
+    /// The recording and its reads.
+    pub fn live(&self) -> &Live {
+        &self.live
     }
 
     /// The attach key.

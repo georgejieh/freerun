@@ -2,8 +2,8 @@
 //! power notices and on the exit of the `app` target, and steps the engine every 50 ms.
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
@@ -20,6 +20,7 @@ use crate::audio::{AudioEngine, AudioEvent, AudioSource, LossReason, StartError}
 use crate::clock::RecordingClock;
 use crate::platform::windows::com::ComApartment;
 use crate::platform::windows::timer::StopSignal;
+use crate::timeline::Timeline;
 
 /// Time between engine steps: silence fill, reopening and onsets.
 const STEP_INTERVAL: Duration = Duration::from_millis(50);
@@ -30,7 +31,7 @@ pub(super) fn audio_thread(
     options: &AudioOptions,
     clock: &RecordingClock,
     stop: &StopSignal,
-    events: &Mutex<Vec<AudioEvent>>,
+    timeline: &Timeline,
     started: &SyncSender<Result<Rings, AudioError>>,
 ) {
     match open(options, clock) {
@@ -45,7 +46,7 @@ pub(super) fn audio_thread(
                 })
                 .collect();
             let _ = started.send(Ok(rings));
-            running.run(clock, stop, events);
+            running.run(clock, stop, timeline);
         }
         Err(error) => {
             let _ = started.send(Err(error));
@@ -128,7 +129,7 @@ fn is_set(handle: HANDLE) -> bool {
 }
 
 impl Running {
-    fn run(mut self, clock: &RecordingClock, stop: &StopSignal, events: &Mutex<Vec<AudioEvent>>) {
+    fn run(mut self, clock: &RecordingClock, stop: &StopSignal, timeline: &Timeline) {
         let audio_sources = self.engine.audio_sources();
         let mut pending: Vec<AudioEvent> = Vec::new();
         let mut next_step = Instant::now();
@@ -166,11 +167,7 @@ impl Running {
                 self.engine.tick(clock.now_us(), &mut pending);
                 next_step = Instant::now() + STEP_INTERVAL;
             }
-            if !pending.is_empty()
-                && let Ok(mut events) = events.lock()
-            {
-                events.append(&mut pending);
-            }
+            timeline.audio_progress(&mut pending);
         }
     }
 

@@ -25,7 +25,33 @@ pub use pcm::{PCM_JITTER_US, PcmError, PcmRing};
 /// with a blinking caret for several seconds at a time. A still screen scores 0.
 pub const UNCHANGED_SCORE: f64 = 0.0002;
 
+/// How far before a step's start, in microseconds, a unit still counts as in that step. The
+/// file reader uses the same 1 ms.
+pub const STEP_TOLERANCE_US: u64 = 1_000;
+
 const US_PER_SECOND: f64 = 1_000_000.0;
+
+/// The `1 / fps` steps of a selection, counted from its start.
+#[derive(Debug, Clone, Copy)]
+struct Steps {
+    start_us: u64,
+    fps: f64,
+}
+
+impl Steps {
+    /// The step that `t_us` falls in; a time before the first step counts as in it.
+    fn of(self, t_us: u64) -> u64 {
+        let offset_us = (t_us + STEP_TOLERANCE_US).saturating_sub(self.start_us);
+        // A float-to-integer cast saturates, so a huge offset gives the last step.
+        (offset_us as f64 * self.fps / US_PER_SECOND).floor() as u64
+    }
+
+    /// The start of `step`, rounded to a microsecond.
+    fn start_of(self, step: u64) -> u64 {
+        let offset_us = (step as f64 * US_PER_SECOND / self.fps).round() as u64;
+        self.start_us.saturating_add(offset_us)
+    }
+}
 
 /// A push or select the hot tier refuses.
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -107,6 +133,10 @@ pub struct DecodePlan {
     pub target_us: u64,
     /// Capture time of the picked unit.
     pub t_us: u64,
+    /// How much the picked unit differs from the previous kept pick: the sum of the change
+    /// scores of the units after that pick up to and including this one, at most 1.0. The first
+    /// pick of a selection carries its own unit's score.
+    pub change_score: f64,
     /// Sequence number of the picked unit, counted from the first unit the ring stored.
     pub seq: u64,
     /// Sequence number of the keyframe the decode starts from.
@@ -140,6 +170,8 @@ pub struct Selection {
 #[derive(Debug)]
 struct Slot {
     t_us: u64,
+    /// The unit's own change score, from 0.0 to 1.0.
+    change_score: f64,
     /// Sum of the change scores of every unit stored up to and including this one.
     cumulative_score: f64,
     bytes: Arc<UnitBytes>,
@@ -211,6 +243,7 @@ impl HotRing {
         self.ring_bytes += unit_bytes;
         self.slots.push_back(Slot {
             t_us: unit.t_us,
+            change_score,
             cumulative_score,
             bytes: Arc::new(UnitBytes {
                 data: unit.data,
@@ -243,12 +276,13 @@ impl HotRing {
 
     /// Picks frames at `fps` over `[start_us, end_us)` and returns what to decode for them.
     ///
-    /// The range is first narrowed to the units held. Target times run from its start in steps
-    /// of `1 / fps`, and each target takes the held unit in the range nearest to it, the earlier
-    /// one on a tie; a unit picked twice is kept once. With `skip_unchanged`, a pick whose
-    /// accumulated change score since the previous kept pick is below `UNCHANGED_SCORE` is
-    /// dropped and recorded in a `SkippedSpan`; the first pick is always kept. A range with no
-    /// unit gives an empty selection.
+    /// The range is cut into steps of `1 / fps` from `start_us`, and the first unit held in
+    /// each step is picked; a step with no unit gives no pick. A unit up to
+    /// `STEP_TOLERANCE_US` before a step's start counts as in that step, as in the file reader
+    /// (`plugin/frames.py`), so capture jitter does not move a pick to the next unit. With
+    /// `skip_unchanged`, a pick whose accumulated change score since the previous kept pick is
+    /// below `UNCHANGED_SCORE` is dropped and recorded in a `SkippedSpan`; the first pick is
+    /// always kept. A range with no unit gives an empty selection.
     pub fn select(
         &self,
         start_us: u64,
@@ -259,60 +293,41 @@ impl HotRing {
         if !(fps.is_finite() && fps > 0.0) {
             return Err(HotError::InvalidFps(fps));
         }
+        let steps = Steps { start_us, fps };
         let mut selection = Selection::default();
-        let first_index = self.slots.partition_point(|slot| slot.t_us < start_us);
-        let end_index = self.slots.partition_point(|slot| slot.t_us < end_us);
-        let Some(first) = self
-            .slots
-            .get(first_index)
-            .filter(|_| first_index < end_index)
-        else {
-            return Ok(selection);
-        };
-        let from_us = start_us.max(first.t_us);
-        let step_us = US_PER_SECOND / fps;
+        let lower_us = start_us.saturating_sub(STEP_TOLERANCE_US);
+        let upper_us = end_us.saturating_sub(STEP_TOLERANCE_US);
+        let mut index = self.slots.partition_point(|slot| slot.t_us < lower_us);
+        let end_index = self.slots.partition_point(|slot| slot.t_us < upper_us);
         let mut skipped: Option<SkippedSpan> = None;
         let mut kept_index: Option<usize> = None;
-        let mut picked_index: Option<usize> = None;
-        let mut step: u64 = 0;
-        loop {
-            // A float-to-integer cast saturates, so a huge step ends the loop below.
-            let target_us = from_us.saturating_add((step as f64 * step_us).round() as u64);
-            if target_us >= end_us {
-                break;
-            }
-            let index = self.nearest_index(target_us, first_index, end_index);
-            if picked_index != Some(index) {
-                picked_index = Some(index);
-                let is_unchanged = kept_index.is_some_and(|kept| {
-                    self.slots[index].cumulative_score - self.slots[kept].cumulative_score
-                        < UNCHANGED_SCORE
+        while index < end_index {
+            let step = steps.of(self.slots[index].t_us);
+            let carried = kept_index.map_or(self.slots[index].change_score, |kept| {
+                self.slots[index].cumulative_score - self.slots[kept].cumulative_score
+            });
+            if skip_unchanged && kept_index.is_some() && carried < UNCHANGED_SCORE {
+                let t_us = self.slots[index].t_us;
+                let span = skipped.get_or_insert(SkippedSpan {
+                    start_us: t_us,
+                    end_us: t_us,
+                    picks: 0,
                 });
-                if skip_unchanged && is_unchanged {
-                    let t_us = self.slots[index].t_us;
-                    let span = skipped.get_or_insert(SkippedSpan {
-                        start_us: t_us,
-                        end_us: t_us,
-                        picks: 0,
-                    });
-                    span.end_us = t_us;
-                    span.picks += 1;
-                } else {
-                    selection.skipped.extend(skipped.take());
-                    kept_index = Some(index);
-                    selection.plans.push(self.plan(index, target_us));
-                }
+                span.end_us = t_us;
+                span.picks += 1;
+            } else {
+                selection.skipped.extend(skipped.take());
+                kept_index = Some(index);
+                let target_us = steps.start_of(step);
+                selection
+                    .plans
+                    .push(self.plan(index, target_us, carried.min(1.0)));
             }
-            if index + 1 >= end_index {
-                break;
-            }
-            // Jump to about the first target past the midpoint to the next unit, so a high fps
-            // costs one step per unit, not one per target. Landing one step early only repeats
-            // a pick, which is skipped above.
-            let midpoint_us =
-                (self.slots[index].t_us as f64 + self.slots[index + 1].t_us as f64) / 2.0;
-            let next_step = ((midpoint_us - from_us as f64) / step_us).floor() as u64;
-            step = (step + 1).max(next_step);
+            // On to the first unit of the next step.
+            let next_index = self
+                .slots
+                .partition_point(|slot| steps.of(slot.t_us) <= step);
+            index = next_index.max(index + 1);
         }
         selection.skipped.extend(skipped);
         Ok(selection)
@@ -346,26 +361,7 @@ impl HotRing {
         }
     }
 
-    /// Index of the unit in `[first_index, end_index)` nearest to `target_us`, the earlier on a
-    /// tie. The range is not empty and `target_us` is at or after its first unit.
-    fn nearest_index(&self, target_us: u64, first_index: usize, end_index: usize) -> usize {
-        let after = self.slots.partition_point(|slot| slot.t_us < target_us);
-        if after >= end_index {
-            return end_index - 1;
-        }
-        if after <= first_index {
-            return first_index;
-        }
-        let before_gap = target_us - self.slots[after - 1].t_us;
-        let after_gap = self.slots[after].t_us - target_us;
-        if after_gap < before_gap {
-            after
-        } else {
-            after - 1
-        }
-    }
-
-    fn plan(&self, index: usize, target_us: u64) -> DecodePlan {
+    fn plan(&self, index: usize, target_us: u64, change_score: f64) -> DecodePlan {
         let seq = self.first_seq + index as u64;
         let keyframe_position = self
             .keyframe_seqs
@@ -379,6 +375,7 @@ impl HotRing {
         DecodePlan {
             target_us,
             t_us: self.slots[index].t_us,
+            change_score,
             seq,
             keyframe_seq,
             units: self

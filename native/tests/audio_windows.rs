@@ -10,11 +10,13 @@ mod support;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use freerund::audio::{AudioEvent, AudioEventKind, AudioSource};
 use freerund::clock::RecordingClock;
 use freerund::platform::windows::audio::{AudioCapture, AudioOptions};
+use freerund::timeline::Timeline;
 use support::tone::{BURST_AMPLITUDE, Bursts, play, recording_us};
 
 /// Largest distance between a burst's play time and the onset found for it, in microseconds.
@@ -66,6 +68,7 @@ fn onset_offsets(bursts: &Bursts) -> Vec<i64> {
     let capture = AudioCapture::start(
         AudioOptions::new(&[AudioSource::System], None),
         clock.clone(),
+        Arc::new(Timeline::new()),
     )
     .expect("system loopback starts");
     let plays_hns = play(bursts);
@@ -198,6 +201,7 @@ fn process_loopback_hears_its_target_and_not_another_process() {
         AudioCapture::start(
             AudioOptions::new(&[AudioSource::App], Some(pid)),
             clock.clone(),
+            Arc::new(Timeline::new()),
         )
         .expect("process loopback starts")
     };
@@ -238,8 +242,12 @@ fn process_loopback_hears_its_target_and_not_another_process() {
 #[ignore = "needs a sound input device"]
 fn the_microphone_ring_advances_with_the_clock() {
     let clock = RecordingClock::start();
-    let capture = AudioCapture::start(AudioOptions::new(&[AudioSource::Mic], None), clock.clone())
-        .expect("the microphone opens");
+    let capture = AudioCapture::start(
+        AudioOptions::new(&[AudioSource::Mic], None),
+        clock.clone(),
+        Arc::new(Timeline::new()),
+    )
+    .expect("the microphone opens");
     let ring = std::sync::Arc::clone(capture.ring(AudioSource::Mic).expect("a mic ring"));
     let deadline = Instant::now() + WAIT;
     loop {
@@ -266,6 +274,7 @@ fn app_audio_of_a_missing_process_fails_without_falling_back() {
     let error = AudioCapture::start(
         AudioOptions::new(&[AudioSource::App, AudioSource::System], Some(u32::MAX - 3)),
         RecordingClock::start(),
+        Arc::new(Timeline::new()),
     )
     .err()
     .expect("the start fails");

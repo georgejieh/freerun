@@ -4,6 +4,7 @@
 
 #![allow(dead_code)]
 
+pub mod pipe;
 pub mod sink;
 pub mod tone;
 pub mod window;

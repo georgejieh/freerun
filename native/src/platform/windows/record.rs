@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use thiserror::Error;
 
 use super::capture::{
-    Capture, CaptureError, CaptureInfo, CaptureOptions, CaptureTarget, FrameSink, ScaledFrame,
+    Capture, CaptureCounters, CaptureError, CaptureInfo, CaptureOptions, CaptureTarget, FrameSink,
+    ScaledFrame,
 };
 use super::encode::{EncodeOptions, EncodedUnit, Encoder, EncoderCounters};
 use super::gpu::Gpu;
@@ -16,7 +17,8 @@ use super::timer::qpc_now_hns;
 use crate::capture::{CaptureEvent, CaptureEventKind, EndReason};
 use crate::clock::RecordingClock;
 use crate::encoder::{EncoderStatus, HOT_SECONDS, bitrate, ring_budget};
-use crate::hot::{AccessUnit, HotRing};
+use crate::hot::{AccessUnit, HotRing, PushOutcome};
+use crate::timeline::Timeline;
 
 /// Encoder latencies kept for reports: the newest this many.
 const LATENCIES_KEPT: usize = 4_096;
@@ -53,7 +55,7 @@ pub enum RecordError {
 /// What the recording's threads share.
 struct Shared {
     clock: RecordingClock,
-    events: Mutex<Vec<CaptureEvent>>,
+    timeline: Arc<Timeline>,
     ring: OnceLock<Arc<Mutex<HotRing>>>,
     status: OnceLock<Arc<Mutex<EncoderStatus>>>,
     counters: OnceLock<Arc<EncoderCounters>>,
@@ -64,25 +66,29 @@ struct Shared {
 
 impl Shared {
     fn push_event(&self, event: CaptureEvent) {
-        if let Ok(mut events) = self.events.lock() {
-            events.push(event);
-        }
+        self.timeline.capture_event(event);
     }
 
-    /// Puts an access unit into the hot tier and notes how long it took from capture.
+    /// Puts an access unit into the hot tier, tells the timeline, and notes how long it took
+    /// from capture.
     fn keep(&self, ring: &Mutex<HotRing>, unit: EncodedUnit) {
         let latency_us =
             u32::try_from((qpc_now_hns() - unit.taken_hns).max(0) / 10).unwrap_or(u32::MAX);
+        let (t_us, change_score) = (unit.t_us, unit.change_score);
         let pushed = ring.lock().map(|mut ring| {
             ring.push(AccessUnit {
-                t_us: unit.t_us,
+                t_us,
                 is_keyframe: unit.is_keyframe,
-                change_score: unit.change_score,
+                change_score,
                 data: unit.data,
             })
         });
-        if !matches!(pushed, Ok(Ok(_))) {
-            self.ring_refusals.fetch_add(1, Ordering::Relaxed);
+        match pushed {
+            Ok(Ok(PushOutcome::Stored)) => self.timeline.unit_stored(t_us, change_score),
+            Ok(Ok(_)) => {}
+            _ => {
+                self.ring_refusals.fetch_add(1, Ordering::Relaxed);
+            }
         }
         if let Ok(mut latencies) = self.latencies_us.lock() {
             if latencies.len() >= LATENCIES_KEPT {
@@ -133,15 +139,17 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    /// Starts recording `target`, stamping frames with `clock`.
+    /// Starts recording `target`, stamping frames with `clock` and reporting stored units and
+    /// capture events to `timeline`.
     pub fn start(
         target: CaptureTarget,
         options: RecordOptions,
         clock: RecordingClock,
+        timeline: Arc<Timeline>,
     ) -> Result<Self, RecordError> {
         let shared = Arc::new(Shared {
             clock: clock.clone(),
-            events: Mutex::new(Vec::new()),
+            timeline,
             ring: OnceLock::new(),
             status: OnceLock::new(),
             counters: OnceLock::new(),
@@ -170,6 +178,11 @@ impl Recorder {
         self.capture.info()
     }
 
+    /// Capture's counts so far.
+    pub fn capture_counters(&self) -> &CaptureCounters {
+        self.capture.counters()
+    }
+
     /// The hot tier the recording fills.
     pub fn ring(&self) -> &Arc<Mutex<HotRing>> {
         &self.ring
@@ -192,13 +205,14 @@ impl Recorder {
         self.shared.counters.get().map(Arc::as_ref)
     }
 
-    /// The capture events so far.
+    /// The capture events so far, as the timeline keeps them.
     pub fn events(&self) -> Vec<CaptureEvent> {
         self.shared
-            .events
+            .timeline
             .lock()
-            .map(|events| events.clone())
-            .unwrap_or_default()
+            .capture_events()
+            .copied()
+            .collect()
     }
 
     /// The time from capture taking each of the newest frames to its access unit entering the

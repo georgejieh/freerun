@@ -1,13 +1,13 @@
 //! The requests a connection serves after the handshake.
 //!
 //! A request is `{"v":1,"id":<u32>,"op":<name>,...}` with its arguments beside `op`.
-//! `start`, `stop`, `mark`, `metadata`, `read`, `events` and `overlay` answer `unsupported`
-//! until the daemon can record.
+//! `overlay` answers `unsupported`: this build has no overlay.
+
+mod live;
 
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
@@ -20,22 +20,16 @@ use super::stop::{Pending, PendingError};
 use super::{BUILD_VERSION, Daemon, PROTOCOL_VERSION};
 use crate::wire::{self, Message};
 
-/// Shortest `watch`, in seconds.
-pub const MIN_WATCH_S: f64 = 0.5;
-/// Longest `watch`, in seconds.
-pub const MAX_WATCH_S: f64 = 30.0;
 /// Largest `debug_blob`, in bytes.
 const MAX_DEBUG_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 /// Longest pause `debug_blob` takes between chunks, in milliseconds.
 const MAX_DEBUG_PAUSE_MS: u64 = 1000;
 
-/// Ops that need a recording, which this build cannot make yet.
-const RECORDING_OPS: [&str; 7] = [
-    "start", "stop", "mark", "metadata", "read", "events", "overlay",
-];
 /// Non-idempotent ops whose `request_key` the daemon deduplicates. `cancel` and `release` act
 /// on their own connection only, so a repeat on another connection has nothing to repeat.
-const DEDUPLICATED_OPS: [&str; 6] = ["start", "stop", "mark", "watch", "overlay", "shutdown"];
+const DEDUPLICATED_OPS: [&str; 7] = [
+    "start", "stop", "mark", "event", "watch", "overlay", "shutdown",
+];
 
 /// Whether the connection keeps reading after a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,13 +125,14 @@ impl Session {
             "hello" => Ok(object(
                 json!({"protocol": PROTOCOL_VERSION, "build": BUILD_VERSION}),
             )),
-            "status" => Ok(object(json!({
-                "clients": self.daemon.client_count(),
-                "pending": self.pending.len(),
-                "recording": false,
-            }))),
+            "status" => self.status(),
+            "start" => self.start(fields),
+            "stop" => self.stop(),
+            "mark" | "event" => self.mark(fields, op),
+            "metadata" => self.metadata(),
+            "events" => self.events(fields),
             "cancel" => self.cancel(fields),
-            "watch" => match self.watch(id, fields, key) {
+            "read" | "watch" => match self.read(id, op, fields, key) {
                 Ok(()) => return Flow::Continue,
                 Err(failure) => Err(failure),
             },
@@ -155,9 +150,9 @@ impl Session {
                 Ok(()) => return Flow::Continue,
                 Err(failure) => Err(failure),
             },
-            op if RECORDING_OPS.contains(&op) => Err(Failure::new(
+            "overlay" => Err(Failure::new(
                 ErrorCode::Unsupported,
-                format!("`{op}` needs recording, which this freerund build cannot do yet"),
+                "this freerund build has no overlay",
             )),
             op => Err(Failure::new(
                 ErrorCode::BadRequest,
@@ -190,48 +185,6 @@ impl Session {
         self.pending.begin(id).map_err(|error| match error {
             PendingError::DuplicateId(_) => Failure::new(ErrorCode::BadRequest, error.to_string()),
             PendingError::Full => Failure::new(ErrorCode::Busy, error.to_string()),
-        })
-    }
-
-    /// Waits the requested seconds, or less when cancelled, and answers with an empty result.
-    /// The daemon cannot capture yet, so a watch has no frames to return.
-    fn watch(
-        &self,
-        id: u32,
-        fields: &Map<String, Value>,
-        key: Option<&str>,
-    ) -> Result<(), Failure> {
-        let seconds = fields
-            .get("seconds")
-            .and_then(Value::as_f64)
-            .filter(|seconds| (MIN_WATCH_S..=MAX_WATCH_S).contains(seconds))
-            .ok_or_else(|| {
-                Failure::new(
-                    ErrorCode::BadRequest,
-                    format!("`watch` needs `seconds` from {MIN_WATCH_S} to {MAX_WATCH_S}"),
-                )
-            })?;
-        let signal = self.begin(id)?;
-        let daemon = Arc::clone(&self.daemon);
-        let outbox = self.outbox.clone();
-        let pending = self.pending.clone();
-        let key = key.map(str::to_owned);
-        let spawned = thread::Builder::new().name("watch".into()).spawn(move || {
-            let started = Instant::now();
-            let was_cancelled = signal.wait_for(Duration::from_secs_f64(seconds));
-            pending.finish(id);
-            let notes: Vec<&str> = if was_cancelled {
-                vec!["cancelled"]
-            } else {
-                vec![]
-            };
-            let waited_s = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
-            let result = object(json!({"waited_s": waited_s, "notes": notes}));
-            complete(&daemon, &outbox, id, key.as_deref(), Ok(result));
-        });
-        spawned.map(|_| ()).map_err(|error| {
-            self.pending.finish(id);
-            Failure::new(ErrorCode::Internal, format!("no watch thread: {error}"))
         })
     }
 

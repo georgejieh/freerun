@@ -1,0 +1,103 @@
+//! Tests of parsing the recording ops' arguments.
+
+use serde_json::json;
+
+use super::*;
+
+fn fields(value: Value) -> Map<String, Value> {
+    value.as_object().cloned().unwrap()
+}
+
+#[test]
+fn targets_parse_from_text() {
+    assert_eq!(parse_target("screen").unwrap(), TargetSpec::Screen);
+    assert_eq!(parse_target("monitor:1").unwrap(), TargetSpec::Monitor(1));
+    assert_eq!(
+        parse_target("window:0x1f").unwrap(),
+        TargetSpec::Window(0x1f)
+    );
+    assert_eq!(parse_target("window:42").unwrap(), TargetSpec::Window(42));
+    for text in ["", "monitor:", "window:0", "window:zz", "app:x", "screen:1"] {
+        assert!(parse_target(text).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn start_defaults_to_the_screen_without_audio() {
+    let start = parse_start(&Map::new()).unwrap();
+    assert_eq!(start.target, TargetSpec::Screen);
+    assert!(start.audio_sources.is_empty());
+    assert_eq!(start.fps, 30);
+    let start = parse_start(&fields(
+        json!({"audio_sources": ["mic", "system", "mic"], "fps": 15}),
+    ))
+    .unwrap();
+    assert_eq!(start.audio_sources, [AudioSource::Mic, AudioSource::System]);
+    assert_eq!(start.fps, 15);
+    assert!(parse_start(&fields(json!({"audio_sources": ["speakers"]}))).is_err());
+    assert!(parse_start(&fields(json!({"fps": 0}))).is_err());
+}
+
+#[test]
+fn a_read_takes_a_start_or_since_but_not_both() {
+    let read = parse_read(&fields(json!({"start_us": 5, "end_us": 9, "fps": 2})), 768).unwrap();
+    assert_eq!(read.start, ReadStart::At(5));
+    assert_eq!(read.end_us, Some(9));
+    assert_eq!(read.frames.max_frames, MAX_FRAMES);
+    assert!(!read.frames.skip_unchanged);
+    let since = parse_read(&fields(json!({"since": "last_action", "fps": 2})), 768).unwrap();
+    assert_eq!(since.start, ReadStart::LastAction);
+    for bad_read in [
+        json!({"fps": 2}),
+        json!({"start_us": 5, "since": "last_mark", "fps": 2}),
+        json!({"since": "yesterday", "fps": 2}),
+        json!({"start_us": 9, "end_us": 9, "fps": 2}),
+        json!({"start_us": 0, "fps": 0}),
+        json!({"start_us": 0, "fps": 61}),
+        json!({"start_us": 0, "fps": 2, "max_frames": 51}),
+        json!({"start_us": -1, "fps": 2}),
+    ] {
+        let error = parse_read(&fields(bad_read.clone()), 768).unwrap_err();
+        assert_eq!(error.code, ErrorCode::BadRequest, "{bad_read}");
+    }
+}
+
+#[test]
+fn crop_and_other_sizes_need_the_full_resolution_tier() {
+    for read in [
+        json!({"start_us": 0, "fps": 2, "crop": [0, 0, 0.5, 0.5]}),
+        json!({"start_us": 0, "fps": 2, "size": 1280}),
+        json!({"start_us": 0, "fps": 2, "size": 384}),
+    ] {
+        let error = parse_read(&fields(read), 768).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unsupported);
+        assert!(error.message.contains("full-resolution tier"));
+    }
+    assert!(parse_read(&fields(json!({"start_us": 0, "fps": 2, "size": 768})), 768).is_ok());
+}
+
+#[test]
+fn watch_seconds_are_bounded() {
+    let watch = parse_watch(&fields(json!({"seconds": 1.5, "fps": 4})), 768).unwrap();
+    assert_eq!(watch.duration_us, 1_500_000);
+    assert!(!watch.until_event);
+    for seconds in [json!(0.4), json!(31), json!("5"), Value::Null] {
+        let watch = fields(json!({"seconds": seconds, "fps": 2}));
+        assert_eq!(
+            parse_watch(&watch, 768).unwrap_err().code,
+            ErrorCode::BadRequest
+        );
+    }
+}
+
+#[test]
+fn marks_and_events_check_their_kind_and_label() {
+    let mark = parse_mark(&fields(json!({"label": "here"}))).unwrap();
+    assert_eq!((mark.edge, mark.label.as_deref()), (None, Some("here")));
+    let event = parse_event(&fields(json!({"kind": "action_end", "t_us": 3}))).unwrap();
+    assert_eq!(event.edge, Some(ActionEdge::End));
+    assert_eq!(event.t_us, Some(3));
+    assert!(parse_event(&fields(json!({"kind": "jump"}))).is_err());
+    let long = "x".repeat(MAX_LABEL_CHARS + 1);
+    assert!(parse_mark(&fields(json!({"label": long}))).is_err());
+}

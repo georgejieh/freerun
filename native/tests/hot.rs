@@ -1,6 +1,8 @@
 //! Tests of the hot tier: frame picking, eviction by bytes and the audio ring.
 
-use freerund::hot::{AccessUnit, HotError, HotRing, PcmError, PcmRing, PushOutcome, SkippedSpan};
+use freerund::hot::{
+    AccessUnit, HotError, HotRing, PcmError, PcmRing, PushOutcome, STEP_TOLERANCE_US, SkippedSpan,
+};
 
 /// 30 fps in whole microseconds.
 const FRAME_US: u64 = 33_333;
@@ -41,22 +43,62 @@ fn filled_ring(count: u64, change_score: f32) -> HotRing {
 /// Every unit the ring holds, through a select at a rate above the capture rate.
 fn every_unit(ring: &HotRing) -> freerund::hot::Selection {
     let (first_us, last_us) = ring.span().unwrap_or_default();
-    ring.select(first_us, last_us + 1, 1_000.0, false).unwrap()
+    ring.select(first_us, last_us + STEP_TOLERANCE_US + 1, 1_000.0, false)
+        .unwrap()
 }
 
 #[test]
-fn two_fps_over_ten_seconds_picks_the_twenty_nearest_units() {
+fn two_fps_over_ten_seconds_picks_the_first_unit_of_each_step() {
     let ring = filled_ring(20 * 30, 0.5);
     let selection = ring.select(0, 10_000_000, 2.0, false).unwrap();
     assert_eq!(selection.plans.len(), 20);
     for (step, plan) in selection.plans.iter().enumerate() {
         let target_us = step as u64 * 500_000;
         assert_eq!(plan.target_us, target_us);
-        let nearest = (target_us + FRAME_US / 2) / FRAME_US;
-        assert_eq!(plan.seq, nearest);
-        assert_eq!(plan.t_us, nearest * FRAME_US);
+        let first = (target_us.saturating_sub(STEP_TOLERANCE_US)).div_ceil(FRAME_US);
+        assert_eq!(plan.seq, first);
+        assert_eq!(plan.t_us, first * FRAME_US);
     }
     assert!(selection.skipped.is_empty());
+}
+
+#[test]
+fn a_unit_just_before_a_step_counts_in_it_and_an_empty_step_gives_no_pick() {
+    let mut ring = HotRing::new(usize::MAX);
+    // Keyframes at 0 and 0.999 s, then nothing until 2.5 s.
+    for t_us in [0, 400_000, 999_200, 1_100_000, 2_500_000] {
+        let unit = AccessUnit {
+            t_us,
+            is_keyframe: t_us != 400_000 && t_us != 1_100_000,
+            change_score: 0.5,
+            data: vec![0; 10],
+        };
+        assert_eq!(ring.push(unit), Ok(PushOutcome::Stored));
+    }
+    let picked: Vec<u64> = ring
+        .select(0, 3_000_000, 1.0, false)
+        .unwrap()
+        .plans
+        .iter()
+        .map(|plan| plan.t_us)
+        .collect();
+    assert_eq!(picked, [0, 999_200, 2_500_000]);
+}
+
+#[test]
+fn a_pick_carries_the_change_since_the_previous_pick() {
+    let ring = filled_ring(60, 0.01);
+    let selection = ring.select(0, 2_000_000, 2.0, false).unwrap();
+    let scores: Vec<f64> = selection
+        .plans
+        .iter()
+        .map(|plan| plan.change_score)
+        .collect();
+    assert_eq!(scores.len(), 4);
+    assert!((scores[0] - 0.01).abs() < 1e-9, "{scores:?}");
+    for score in &scores[1..] {
+        assert!((score - 0.15).abs() < 1e-6, "{scores:?}");
+    }
 }
 
 #[test]
@@ -135,7 +177,8 @@ fn skip_unchanged_drops_low_score_picks_and_reports_the_span() {
 fn skip_unchanged_keeps_a_pick_once_small_changes_add_up() {
     // 0.00001 per unit: 0.00015 between picks 0.5 s apart, 0.0003 across two.
     let ring = filled_ring(61, 0.000_01);
-    let selection = ring.select(0, 2_000_001, 2.0, true).unwrap();
+    let end_us = 60 * FRAME_US + STEP_TOLERANCE_US + 1;
+    let selection = ring.select(0, end_us, 2.0, true).unwrap();
     let kept: Vec<u64> = selection.plans.iter().map(|plan| plan.seq).collect();
     assert_eq!(kept, [0, 30, 60]);
     assert_eq!(selection.skipped.len(), 2);
@@ -175,7 +218,10 @@ fn eviction_keeps_the_budget_with_reads_in_flight_and_every_unit_keeps_its_keyfr
         // A read holds the ring's oldest GOP for a while, as a decode in progress does.
         if index % 100 == 50 {
             let (first_us, _) = ring.span().unwrap();
-            held.push(ring.select(first_us, first_us + 1, 30.0, false).unwrap());
+            held.push(
+                ring.select(first_us, first_us + FRAME_US, 30.0, false)
+                    .unwrap(),
+            );
         }
         if index % 100 == 99 {
             held.clear();
@@ -191,7 +237,7 @@ fn bytes_a_read_holds_count_once_evicted_and_are_released_when_dropped() {
     for index in 0..45 {
         assert_eq!(ring.push(unit(index, 0.5)), Ok(PushOutcome::Stored));
     }
-    let read = ring.select(0, 1, 30.0, false).unwrap();
+    let read = ring.select(0, FRAME_US, 30.0, false).unwrap();
     assert_eq!(ring.in_flight_bytes(), 0);
     assert_eq!(ring.push(unit(45, 0.5)), Ok(PushOutcome::Stored));
     assert_eq!(ring.in_flight_bytes(), KEYFRAME_BYTES);
@@ -266,7 +312,7 @@ fn an_empty_ring_and_ranges_outside_it_give_empty_selections() {
         assert!(selection.skipped.is_empty());
     }
     let between_units = ring
-        .select(FRAME_US + 1, 2 * FRAME_US, 30.0, false)
+        .select(FRAME_US + STEP_TOLERANCE_US + 1, 2 * FRAME_US, 30.0, false)
         .unwrap();
     assert!(between_units.plans.is_empty());
 }
@@ -283,7 +329,7 @@ fn a_range_reaching_before_the_ring_starts_from_its_first_unit() {
         .iter()
         .map(|plan| plan.t_us / FRAME_US)
         .collect();
-    assert_eq!(seqs, [30, 45, 59]);
+    assert_eq!(seqs, [30, 45]);
 }
 
 #[test]

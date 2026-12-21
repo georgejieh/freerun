@@ -32,10 +32,10 @@ const MIN_OUTPUT_BYTES: u32 = 1 << 20;
 const MAX_OUTPUT_TYPES: u32 = 64;
 
 /// Media Foundation started on this thread, shut down when dropped.
-pub(super) struct MediaFoundation(());
+pub(in crate::platform::windows) struct MediaFoundation(());
 
 impl MediaFoundation {
-    pub(super) fn start() -> Result<Self> {
+    pub(in crate::platform::windows) fn start() -> Result<Self> {
         // SAFETY: no pointers; a success is balanced by MFShutdown in Drop.
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }?;
         Ok(Self(()))
@@ -392,7 +392,7 @@ pub(super) fn sequence_header(transform: &IMFTransform) -> Vec<u8> {
 }
 
 /// Shuts a transform down, releasing its hardware session at once.
-pub(super) fn shut_down(transform: &IMFTransform) {
+pub(in crate::platform::windows) fn shut_down(transform: &IMFTransform) {
     if let Ok(shutdown) = transform.cast::<IMFShutdown>() {
         // SAFETY: shutting down a live transform has no other precondition.
         let _ = unsafe { shutdown.Shutdown() };

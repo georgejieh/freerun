@@ -221,40 +221,24 @@ fn replayed_answer_is_refused_on_a_new_connection() {
 }
 
 #[test]
-fn status_answers_while_a_watch_is_pending_and_cancel_ends_it() {
+fn recording_ops_need_a_recording_and_unknown_ops_are_bad_requests() {
     let client = TestClient::attached();
-    let started = Instant::now();
-    client.send_json(json!({"v": 1, "id": 1, "op": "watch", "seconds": 10}));
-    let status = client.request(2, "status", json!({}));
-    assert_eq!(status["pending"], 1);
-    assert_eq!(status["recording"], false);
-    let cancel = client.request(3, "cancel", json!({"request_id": 1}));
-    assert_eq!(cancel["found"], true);
-    let watch = client.next_fields();
-    assert_eq!(watch["id"], 1);
-    assert_eq!(watch["ok"], true);
-    assert_eq!(watch["notes"], json!(["cancelled"]));
-    assert!(watch["waited_s"].as_f64().unwrap() < 10.0);
-    assert!(started.elapsed() < Duration::from_secs(5));
-}
-
-#[test]
-fn watch_out_of_range_is_a_bad_request() {
-    let client = TestClient::attached();
-    for seconds in [json!(0.4), json!(31), json!("5"), Value::Null] {
-        let reply = client.request(1, "watch", json!({"seconds": seconds}));
-        assert_eq!(error_code(&reply), "bad_request");
+    for op in ["stop", "mark", "event", "metadata", "events"] {
+        assert_eq!(
+            error_code(&client.request(1, op, json!({"kind": "action_start"}))),
+            "not_recording"
+        );
     }
-}
-
-#[test]
-fn recording_ops_are_unsupported_and_unknown_ops_are_bad_requests() {
-    let client = TestClient::attached();
-    for op in [
-        "start", "stop", "mark", "metadata", "read", "events", "overlay",
-    ] {
-        assert_eq!(error_code(&client.request(1, op, json!({}))), "unsupported");
-    }
+    let read = client.request(1, "read", json!({"start_us": 0, "fps": 1}));
+    assert_eq!(error_code(&read), "not_recording");
+    let watch = client.request(1, "watch", json!({"seconds": 1, "fps": 1}));
+    assert_eq!(error_code(&watch), "not_recording");
+    assert_eq!(
+        error_code(&client.request(1, "overlay", json!({}))),
+        "unsupported"
+    );
+    let start = client.request(1, "start", json!({"target": "window:nope"}));
+    assert_eq!(error_code(&start), "bad_request");
     assert_eq!(
         error_code(&client.request(2, "fly", json!({}))),
         "bad_request"
@@ -287,24 +271,6 @@ fn shutdown_reply_comes_before_the_shutdown_event() {
     let client = TestClient::attached();
     assert_eq!(client.request(1, "shutdown", json!({}))["ok"], true);
     client.wait_for_event(&DaemonEvent::Shutdown);
-}
-
-#[test]
-fn repeated_request_key_gets_the_first_result() {
-    let client = TestClient::attached();
-    let arguments = json!({"seconds": 0.5, "request_key": "client-1"});
-    let first = client.request(1, "watch", arguments.clone());
-    let second = client.request(2, "watch", arguments);
-    assert_eq!(second["id"], 2);
-    assert_eq!(second["waited_s"], first["waited_s"]);
-}
-
-#[test]
-fn duplicate_pending_id_is_a_bad_request() {
-    let client = TestClient::attached();
-    client.send_json(json!({"v": 1, "id": 1, "op": "watch", "seconds": 10}));
-    let duplicate = client.request(1, "watch", json!({"seconds": 10}));
-    assert_eq!(error_code(&duplicate), "bad_request");
 }
 
 #[test]
@@ -344,3 +310,6 @@ fn blob_streams_whole_and_cancel_stops_it_between_chunks() {
     assert!(stopped.is_stopped);
     assert!(stopped.data.len() < 8_000_000);
 }
+
+#[path = "connection_tests/live.rs"]
+mod live;
