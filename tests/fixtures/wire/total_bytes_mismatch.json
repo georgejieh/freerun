@@ -1,0 +1,42 @@
+{
+  "description": "The trailer ends the stream with fewer bytes than the header declared.",
+  "messages": [
+    {
+      "control": {
+        "v": 1,
+        "id": 7,
+        "ok": true,
+        "total_bytes": 30,
+        "chunks": 2,
+        "content_type": "text/plain"
+      }
+    },
+    {
+      "chunk": {
+        "id": 7,
+        "sequence": 0,
+        "data": "AAAAAAAAAA"
+      }
+    },
+    {
+      "chunk": {
+        "id": 7,
+        "sequence": 1,
+        "data": "BBBBBBBBBB"
+      }
+    },
+    {
+      "control": {
+        "v": 1,
+        "id": 7,
+        "end": true,
+        "bytes_sent": 20,
+        "stopped": false
+      }
+    }
+  ],
+  "outcome": {
+    "error": "total_mismatch",
+    "at": 3
+  }
+}

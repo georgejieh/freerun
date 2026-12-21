@@ -1,0 +1,41 @@
+{
+  "description": "A hello request and its reply: control messages pass through.",
+  "messages": [
+    {
+      "control": {
+        "v": 1,
+        "id": 1,
+        "op": "hello"
+      }
+    },
+    {
+      "control": {
+        "v": 1,
+        "id": 1,
+        "ok": true,
+        "protocol": 1,
+        "build": "0.1.0"
+      }
+    }
+  ],
+  "outcome": {
+    "outputs": [
+      {
+        "control": {
+          "v": 1,
+          "id": 1,
+          "op": "hello"
+        }
+      },
+      {
+        "control": {
+          "v": 1,
+          "id": 1,
+          "ok": true,
+          "protocol": 1,
+          "build": "0.1.0"
+        }
+      }
+    ]
+  }
+}

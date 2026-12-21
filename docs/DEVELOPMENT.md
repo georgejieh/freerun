@@ -4,7 +4,7 @@ How to set up, check and contribute to freerun. The rules for the code are in [C
 
 ## Setup
 
-You need Python 3.14 (the version Hermes Agent runs), Git, and ffmpeg 5.1 or later on your path or bundled with Hermes. Work on the native daemon also needs Rust through `rustup`. Reads of MJPEG and other intra-only video are faster with ffmpeg 7.0 or later, which can drop unpicked frames before decoding them; older versions decode every frame. The H.264 test fixtures, which `scripts/make_fixtures.py` names, need an ffmpeg build with libx264.
+You need Python 3.14 (the version Hermes Agent runs), Git, and ffmpeg 5.1 or later on your path or bundled with Hermes. Work on the native daemon also needs Rust through `rustup` and `cargo-deny` (`cargo install cargo-deny --locked`); `native/rust-toolchain.toml` picks the toolchain, and on Windows that is the MSVC one. Reads of MJPEG and other intra-only video are faster with ffmpeg 7.0 or later, which can drop unpicked frames before decoding them; older versions decode every frame. The H.264 test fixtures, which `scripts/make_fixtures.py` names, need an ffmpeg build with libx264.
 
 ```bash
 python -m venv .venv
@@ -21,11 +21,12 @@ Run them from the repository root.
 
 | Command | What it does |
 | --- | --- |
-| `python scripts/check.py` | Every check CI runs: formatting, lint, the text rules and the tests. Exits non-zero on the first failure |
+| `python scripts/check.py` | Every check CI runs: formatting, lint, the text rules and the tests, and for the crate in `native/` `cargo fmt`, `cargo clippy`, `cargo test` and `cargo deny check`. Without cargo-deny it skips that step with a note, except in CI. Exits non-zero on the first failure |
 | `python scripts/check.py --fix` | Formats and applies safe lint fixes first, then checks |
 | `python -m pytest` | The Python tests alone |
 | `python scripts/make_fixtures.py` | Builds the test videos in `.cache/fixtures/` from ffmpeg's test sources. The tests build them on first use; tests that need ffmpeg are skipped without it, and fail in CI |
 | `python scripts/dev_link.py --home DIR` | Links this checkout into the Hermes home `DIR` as the plugin `freerun`; `--remove` takes the link away. Without `--home` it uses `HERMES_HOME`, and without either it stops |
+| `python scripts/make_wire_golden.py` | Writes the wire protocol cases in `tests/fixtures/wire/`, which the Python and Rust tests both read. Run it after changing a case; a second run changes nothing |
 | `python scripts/bench_read.py` | Times `freerun_read` on a 1080p file for the file-read row of [perf.md](perf.md) |
 
 ## Linking into a development Hermes home

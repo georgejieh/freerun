@@ -1,0 +1,57 @@
+{
+  "description": "A blob for the largest id, then a request with id 0.",
+  "messages": [
+    {
+      "control": {
+        "v": 1,
+        "id": 4294967295,
+        "ok": true,
+        "total_bytes": 4,
+        "chunks": 1,
+        "content_type": "text/plain"
+      }
+    },
+    {
+      "chunk": {
+        "id": 4294967295,
+        "sequence": 0,
+        "data": "AAAA"
+      }
+    },
+    {
+      "control": {
+        "v": 1,
+        "id": 4294967295,
+        "end": true,
+        "bytes_sent": 4,
+        "stopped": false
+      }
+    },
+    {
+      "control": {
+        "v": 1,
+        "id": 0,
+        "op": "status"
+      }
+    }
+  ],
+  "outcome": {
+    "outputs": [
+      {
+        "blob": {
+          "id": 4294967295,
+          "content_type": "text/plain",
+          "data": "AAAA",
+          "is_stopped": false
+        }
+      },
+      {
+        "control": {
+          "v": 1,
+          "id": 0,
+          "op": "status"
+        }
+      }
+    ]
+  }
+}

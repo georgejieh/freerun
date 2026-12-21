@@ -1,0 +1,12 @@
+{
+  "description": "A control message that is JSON but not an object.",
+  "messages": [
+    {
+      "raw_hex": "5b7b226964223a317d5d"
+    }
+  ],
+  "outcome": {
+    "error": "bad_control",
+    "at": 0
+  }
+}

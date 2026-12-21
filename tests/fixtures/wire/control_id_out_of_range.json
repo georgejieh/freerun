@@ -1,0 +1,12 @@
+{
+  "description": "A control message whose id is one above the largest u32.",
+  "messages": [
+    {
+      "raw_hex": "7b226964223a343239343936373239362c226f70223a22737461747573227d"
+    }
+  ],
+  "outcome": {
+    "error": "bad_id",
+    "at": 0
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "description": "A message that starts with 0x00 but holds only 10 bytes.",
+  "messages": [
+    {
+      "raw_hex": "00000000080000000000"
+    }
+  ],
+  "outcome": {
+    "error": "truncated",
+    "at": 0
+  }
+}

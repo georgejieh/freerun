@@ -10,8 +10,8 @@ Each name used in more than one file means one thing in Python, Rust, the wire p
 | target | What a recording captures: a monitor, a window or an application |
 | recording | One continuous capture of one target, from start to stop. Identified by `recording_id` |
 | replay buffer | The recent past of the current recording, kept for reads. It has a hot tier and a cold tier |
-| hot tier | The newest seconds of the replay buffer (60 by default), held as already-encoded JPEG frames and PCM audio in memory, so a read decodes nothing |
-| cold tier | The older part of the replay buffer, held on disk as encoded video segments and audio, decoded only when read |
+| hot tier | The newest seconds of the replay buffer (60 by default), held in memory as H.264 at the default read size (768x432, a keyframe every 0.5 s) and PCM audio. A read decodes the frames it picks and encodes them as JPEG |
+| cold tier | The older part of the replay buffer, held on disk as H.264 segments at 1280x720 and audio, decoded only when read |
 | segment | One fixed-length, keyframe-aligned file of the cold tier |
 | frame | One still image with its capture time |
 | clip | The audio of one read: one WAV covering the read's time range |
@@ -33,6 +33,9 @@ Each name used in more than one file means one thing in Python, Rust, the wire p
 | companion | The loop that watches alongside the user between turns and writes notes or overlay items |
 | route | How media reaches the model for the current provider: `codex`, `frames_only`, or `unknown` before the session's first request |
 | budget | The most one read may return (frames, long edge, audio seconds and base64 bytes), so the read fits in one provider request. Held as `Limits` |
+| control message | A JSON object of at most 64 KiB with a request `id`, sent as one pipe message |
+| chunk | One pipe message of a blob: a 16-byte binary header (request `id`, `sequence`) and at most 256 KiB of data |
+| blob | Bytes sent as a JSON header (`total_bytes`, `chunks`, `content_type`), chunks in sequence and a JSON trailer (`end`, `bytes_sent`, `stopped`) |
 | replay script | A JSON file of timed inputs, a seed and a quit time that the Godot addon plays so a run repeats |
 | `*_us` | A time in microseconds on the recording's monotonic clock |
 | `*_s` | A duration or time in seconds, as the model sees it |

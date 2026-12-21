@@ -26,7 +26,7 @@ Hermes process                                 freerund (one per signed-in user)
 
 - **The plugin** is a native Hermes plugin: `plugin.yaml` and `register(ctx)`. It registers the tools, hooks and the `/freerun` command, decides how media reaches the current model, keeps the conversation inside the provider's media limits, and reads video files through ffmpeg. It uses the Python standard library only, so installing it adds nothing to Hermes's environment.
 - **freerund** is a Rust program. Everything that runs per frame or per audio sample lives here. It runs as its own process, so a capture fault stays out of the Hermes process. One instance serves all of the user's Hermes processes, so two sessions share one capture.
-- **The pipe** is a Windows named pipe or a Unix domain socket that only the user can open. Each message is a length-prefixed JSON header followed by zero or more binary blobs, so frames and audio never pass through a JSON parser. The daemon base64-encodes each JPEG and WAV once, so the plugin joins strings and encodes nothing.
+- **The pipe** is a Windows named pipe in message mode, or a Unix domain socket elsewhere, that only the user can open. Each write is one message and each read returns one message, so the format needs no length prefix. Requests and replies are JSON control messages of at most 64 KiB, each with a request id. A frame or audio reply is a JSON header, then chunk messages of at most 256 KiB of data, each behind a 16-byte binary header that starts with a zero byte so it is never read as JSON, then a JSON trailer; an error reply for the same id can end it in place of the trailer. Frames and audio never pass through a JSON parser. The daemon base64-encodes each JPEG and WAV, so the plugin joins strings and encodes nothing. `plugin/wire.py` and `native/src/wire.rs` implement the format, and both are tested against the same cases in `tests/fixtures/wire/`.
 
 ## Capture
 
@@ -38,7 +38,7 @@ Hermes process                                 freerund (one per signed-in user)
 | Cold tier encoding | Media Foundation hardware H.264, software fallback | VideoToolbox | VA-API, software fallback |
 | Overlay | Layered click-through window, excluded from freerun's capture | Window excluded through the capture filter | Layer-shell surface where the compositor supports it; it can appear in recordings |
 
-Every frame is scaled and JPEG-encoded once, as it is captured, into the hot tier. A read from the hot tier selects frames by timestamp and copies bytes; it scales again only when the model asks for a smaller size. Audio is kept as PCM on the same clock and cut into a WAV per read.
+Every frame is scaled on the GPU to the default read size (768x432) and encoded as H.264 into the hot tier, a ring in memory with a keyframe every 0.5 s. The cold tier holds H.264 segments on disk at 1280x720 with a keyframe every 2 s, and serves reads at a larger size or with a crop. A read from the hot tier picks frames by timestamp, decodes each from the keyframe at or before it, and encodes the JPEGs the model receives at read time; a read at 2 fps or below whose frames fall on keyframes decodes keyframes only. Audio is kept as PCM on the same clock and cut into a WAV per read.
 
 ## How media reaches the model
 
