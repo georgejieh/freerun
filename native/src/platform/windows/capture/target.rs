@@ -18,7 +18,7 @@ pub(super) enum Target {
     Monitor {
         device_name: String,
         rect: RECT,
-        can_hide_border: bool,
+        has_border_setting: bool,
     },
 }
 
@@ -54,12 +54,12 @@ impl Target {
                     .nth(index)
                     .ok_or(CaptureError::NoMonitor(index))?;
                 let gpu = Gpu::new(Some(&monitor.adapter))?;
-                let can_hide_border = WgcSource::can_hide_border();
-                let (source, method) = open_monitor(&gpu, &monitor, can_hide_border, only)?;
+                let has_border_setting = WgcSource::has_border_setting();
+                let (source, method) = open_monitor(&gpu, &monitor, has_border_setting, only)?;
                 let target = Self::Monitor {
                     device_name: monitor.device_name,
                     rect: monitor.rect,
-                    can_hide_border,
+                    has_border_setting,
                 };
                 Ok((target, gpu, source, method))
             }
@@ -82,7 +82,7 @@ impl Target {
             Self::Monitor {
                 device_name,
                 rect,
-                can_hide_border,
+                has_border_setting,
             } => {
                 let Ok(monitors) = probe::monitors() else {
                     return Reopen::Failed;
@@ -94,7 +94,7 @@ impl Target {
                     return Reopen::Gone;
                 };
                 *rect = monitor.rect;
-                match open_monitor(gpu, &monitor, *can_hide_border, only) {
+                match open_monitor(gpu, &monitor, *has_border_setting, only) {
                     Ok((source, _)) => Reopen::Opened(source),
                     Err(_) => Reopen::Failed,
                 }
@@ -107,7 +107,7 @@ impl Target {
 fn open_monitor(
     gpu: &Gpu,
     monitor: &Monitor,
-    can_hide_border: bool,
+    has_border_setting: bool,
     only: Option<SourceMethod>,
 ) -> Result<(Box<dyn FrameSource>, SourceMethod), CaptureError> {
     let forced;
@@ -116,7 +116,7 @@ fn open_monitor(
             forced = [method];
             &forced[..]
         }
-        None => source_methods(TargetKind::Monitor, can_hide_border, monitor.is_rotated),
+        None => source_methods(TargetKind::Monitor, has_border_setting, monitor.is_rotated),
     };
     open_first(
         methods,

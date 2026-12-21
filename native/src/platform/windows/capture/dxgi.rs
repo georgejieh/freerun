@@ -1,8 +1,9 @@
 //! DXGI Desktop Duplication of one monitor.
 //!
-//! `AcquireNextFrame` is only called with a timeout of 0. A call that waits holds the device's
-//! multithread lock, which the encoder needs on the same device, and starved it to half the
-//! frame rate in measurements; the capture loop's own timer does the waiting instead.
+//! `AcquireNextFrame` is only called with a timeout of 0, and the capture loop's own timer does
+//! the waiting. On Windows 10 19045 a call that waited was seen to hold the device's
+//! multithread lock, which the encoder needs on the same device, and the encoder fell to half
+//! the frame rate.
 
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::{

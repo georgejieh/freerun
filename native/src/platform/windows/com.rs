@@ -20,8 +20,9 @@ impl ComApartment {
     /// Joins the multithreaded apartment. Fails on a thread already in a single-threaded one.
     ///
     /// The first call also keeps the apartment alive for the rest of the process. Without that,
-    /// the last capture thread to leave tears the apartment down while Windows Graphics Capture
-    /// may still release objects on its own threads, which crashes the process.
+    /// on Windows 10 19045 the process was seen to crash after the last capture thread left the
+    /// apartment, likely because Windows Graphics Capture still released objects on its own
+    /// threads after the apartment was torn down.
     pub fn multithreaded() -> Result<Self> {
         keep_apartment()?;
         // SAFETY: no reserved pointer; a success is balanced by CoUninitialize in Drop.
