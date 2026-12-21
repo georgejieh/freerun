@@ -11,11 +11,13 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use freerund::capture::{CaptureEventKind, SourceMethod};
 use freerund::clock::RecordingClock;
 use freerund::hot::UNCHANGED_SCORE;
-use freerund::platform::windows::capture::{Capture, CaptureOptions, CaptureTarget};
-use freerund::scale::{READ_LONG_EDGE, read_size};
+use freerund::platform::windows::capture::{Capture, CaptureInfo, CaptureOptions, CaptureTarget};
+use freerund::scale::{READ_LONG_EDGE, fit_rect, read_size};
 use support::sink::{Recording, RecordingSink};
 use support::window::{BLACK, TestWindow, WHITE, WindowSpec};
 use support::{WAIT, start, window};
+use windows::Win32::Foundation::POINT;
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
 
 /// Held by tests that capture the primary monitor: one process can duplicate an output only
 /// once at a time.
@@ -189,4 +191,96 @@ fn a_typed_word_counts_as_a_change_and_a_caret_blink_does_not() {
     assert!(caret < UNCHANGED_SCORE, "a caret scored {caret}");
     assert!(word > UNCHANGED_SCORE, "a word scored {word}");
     assert!(line > word, "a line scored {line}, a word {word}");
+}
+
+/// Puts the mouse pointer back where it was when dropped.
+struct PointerRestore(POINT);
+
+impl PointerRestore {
+    fn save() -> Self {
+        let mut position = POINT::default();
+        // SAFETY: the out pointer is a valid local.
+        unsafe { GetCursorPos(&mut position) }.expect("the pointer position");
+        Self(position)
+    }
+}
+
+impl Drop for PointerRestore {
+    fn drop(&mut self) {
+        // SAFETY: SetCursorPos only moves the pointer.
+        let _ = unsafe { SetCursorPos(self.0.x, self.0.y) };
+    }
+}
+
+fn move_pointer(x: i32, y: i32) {
+    // SAFETY: SetCursorPos only moves the pointer.
+    unsafe { SetCursorPos(x, y) }.expect("the pointer moves");
+}
+
+/// Side of the square, in desktop pixels, whose top-left corner is the pointer's position and
+/// that holds the drawn arrow.
+const POINTER_AREA: u32 = 24;
+
+/// The darkest luma in the scaled picture over the square of `POINTER_AREA` at (`x`, `y`) on
+/// the primary monitor.
+fn darkest(luma: &[u8], info: &CaptureInfo, (x, y): (i32, i32)) -> u8 {
+    let (x, y) = (u32::try_from(x).unwrap(), u32::try_from(y).unwrap());
+    let placed = fit_rect(info.source_size, info.read_size);
+    let scale = |at: u32, source: u32, offset: u32, length: u32| {
+        (offset + (u64::from(at) * u64::from(length) / u64::from(source)) as u32) as usize
+    };
+    let to_x = |at| scale(at, info.source_size.width, placed.left, placed.width);
+    let to_y = |at| scale(at, info.source_size.height, placed.top, placed.height);
+    let width = info.read_size.width as usize;
+    (to_y(y)..=to_y(y + POINTER_AREA))
+        .flat_map(|row| (to_x(x)..=to_x(x + POINTER_AREA)).map(move |column| row * width + column))
+        .map(|at| luma[at])
+        .min()
+        .unwrap()
+}
+
+#[test]
+#[ignore = "needs a desktop session, a GPU and a mouse pointer; moves the pointer briefly"]
+fn the_pointer_is_drawn_in_duplicated_frames() {
+    let _monitor = lock_monitor();
+    let _restore = PointerRestore::save();
+    let page = TestWindow::open(WindowSpec {
+        left: 200,
+        top: 150,
+        width: 1200,
+        height: 800,
+        color: WHITE,
+        is_topmost: true,
+    });
+    let (first, second) = ((1300, 850), (700, 500));
+    move_pointer(first.0, first.1);
+    let (capture, recording) = start(
+        CaptureTarget::Monitor(0),
+        CaptureOptions {
+            method: Some(SourceMethod::Dxgi),
+            ..CaptureOptions::default()
+        },
+        true,
+    );
+    let info = *capture.info();
+    let settled = wait_settled(&recording, 0, "the screen to settle");
+    move_pointer(second.0, second.1);
+    let moved = wait_settled(
+        &recording,
+        settled,
+        "the screen to settle with the pointer moved",
+    );
+    capture.stop().expect("capture stops");
+    page.close();
+    let recorded = recording.lock();
+    let luma = |index: usize| recorded.frames[index].luma.as_deref().unwrap();
+    let (before, after) = (luma(settled - 1), luma(moved - 1));
+    let spot = |luma, at| darkest(luma, &info, at);
+    let (first_before, first_after) = (spot(before, first), spot(after, first));
+    let (second_before, second_after) = (spot(before, second), spot(after, second));
+    assert!(
+        first_before + 40 < first_after && second_after + 40 < second_before,
+        "darkest luma at the first spot {first_before} then {first_after}, \
+         at the second spot {second_before} then {second_after}"
+    );
 }
