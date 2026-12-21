@@ -6,6 +6,7 @@ Each name used in more than one file means one thing in Python, Rust, the wire p
 | --- | --- |
 | `freerund` | The native daemon that captures, buffers, reads and draws. One per signed-in user; plugins attach to it over a local pipe |
 | plugin | The Python package Hermes loads (`plugin.yaml` and `register(ctx)`) |
+| cache folder | `%LOCALAPPDATA%\freerun\bin\<version>`: the freerund the plugin downloaded and verified for its version, `freerund.exe` with `freerund.json` recording its SHA-256, version and target |
 | source | What a read is taken from: `live` (the replay buffer) or a video file path |
 | target | What a recording captures: a monitor, a window or an application |
 | recording | One continuous capture of one target, from start to stop. Identified by `recording_id` |

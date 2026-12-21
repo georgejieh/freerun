@@ -84,18 +84,16 @@ def _exit_code(process: SpawnedDaemon) -> int | None:
 
 
 def spawn_daemon(
-    daemon_path: str | None, runtime_dir: Path, deadline: float, attempt: int
+    daemon_path: Path, runtime_dir: Path, deadline: float, attempt: int
 ) -> SpawnedDaemon:
-    """Starts `freerund serve` for `runtime_dir` and waits by `deadline` until it is ready.
+    """Starts `freerund serve` from `daemon_path` for `runtime_dir` and waits until it is ready.
 
-    Returns the process, also when it exited because another daemon holds the runtime folder;
-    the caller then attaches to that daemon. `attempt` (from 1) lengthens the pause after such
-    an exit. Raises `DaemonError` when no binary is configured or the daemon fails to start.
+    Waits until `deadline`. Returns the process, also when it exited because another daemon
+    holds the runtime folder; the caller then attaches to that daemon. `attempt` (from 1)
+    lengthens the pause after such an exit. Raises `DaemonError` when the daemon fails to start.
     """
-    if not daemon_path:
-        raise DaemonError("no freerund binary is configured; set the daemon_path setting")
     runtime_dir.mkdir(parents=True, exist_ok=True)
-    command = [daemon_path, "serve", "--runtime-dir", str(runtime_dir)]
+    command = [str(daemon_path), "serve", "--runtime-dir", str(runtime_dir)]
     try:
         process = _start(command, runtime_dir)
     except OSError as error:

@@ -28,6 +28,7 @@ from pathlib import Path
 from . import daemon_pipe, wire
 from .daemon_pipe import Connection, DaemonError, DaemonGone, DaemonRefused
 from .daemon_spawn import SpawnedDaemon, spawn_daemon
+from .install import ensure_daemon
 from .settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -323,8 +324,13 @@ class DaemonClient:
         return self.submit(op, args, timeout_s=remaining, may_start=may_start).wait()
 
     def cancel(self, request_id: int, *, timeout_s: float = 2.0) -> bool:
-        """Ends pending request `request_id` early; returns whether it was still pending."""
-        result = self.request("cancel", {"request_id": request_id}, timeout_s=timeout_s)
+        """Ends pending request `request_id` early; returns whether it was still pending.
+
+        Never starts or installs a daemon: a request of a daemon that is gone has ended already.
+        """
+        result = self.request(
+            "cancel", {"request_id": request_id}, timeout_s=timeout_s, may_start=False
+        )
         return isinstance(result, dict) and result.get("found") is True
 
     def send_cancel(self, channel: _Channel, request_id: int) -> None:
@@ -374,10 +380,12 @@ class DaemonClient:
         """A connection to a daemon of this protocol version, starting one when needed.
 
         With `may_start` False it connects only to a running daemon that `daemon.json`
-        describes and that speaks this protocol; it never starts or retires one.
+        describes and that speaks this protocol; it never starts or retires one, and never
+        downloads freerund. Time spent downloading it before a start extends `deadline`.
         """
         retired: set[str] = set()
         spawns = 0
+        daemon_path: Path | None = None
         while True:
             info = DaemonInfo.read(self._runtime_dir)
             if info is not None and info.endpoint not in retired:
@@ -388,10 +396,12 @@ class DaemonClient:
                 raise DaemonError(f"freerund is not running in {self._runtime_dir}")
             if spawns >= SPAWN_ATTEMPTS or time.monotonic() >= deadline:
                 raise DaemonError(f"freerund did not start in {self._runtime_dir}")
+            if daemon_path is None:
+                started = time.monotonic()
+                daemon_path = ensure_daemon(self._settings)
+                deadline += time.monotonic() - started
             spawns += 1
-            self.spawned.append(
-                spawn_daemon(self._settings.daemon_path, self._runtime_dir, deadline, spawns)
-            )
+            self.spawned.append(spawn_daemon(daemon_path, self._runtime_dir, deadline, spawns))
 
     def _open(
         self, info: DaemonInfo, deadline: float, retired: set[str], *, may_retire: bool = True

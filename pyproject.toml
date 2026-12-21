@@ -32,6 +32,8 @@ convention = "google"
 "plugin/windows_job.py" = ["S603"]
 # This module starts the freerund binary the settings name, with an argument list.
 "plugin/daemon_spawn.py" = ["S603"]
+# This module runs the gh CLI found on PATH, with an argument list.
+"plugin/provenance.py" = ["S603"]
 
 [tool.ruff.format]
 quote-style = "double"
