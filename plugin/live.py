@@ -271,6 +271,11 @@ class LiveTools:
         with self._lock:
             return self._client is not None
 
+    def has_pending(self, session_id: str) -> bool:
+        """Whether a read or watch of `session_id` is waiting on freerund."""
+        with self._lock:
+            return bool(self._pending.get(session_id))
+
     def count_cursor_taken(self, session_id: str, recording_id: str) -> None:
         """Count a foreground action of `session_id` that took the cursor in `recording_id`."""
         with self._lock:
@@ -286,9 +291,15 @@ class LiveTools:
                 self._client = attach(self._settings)
             return self._client
 
-    def request(self, op: str, fields: dict[str, object], timeout_s: float) -> object:
-        """The answer freerund gives to `op`."""
-        return self._client_attached().request(op, fields, timeout_s=timeout_s)
+    def request(
+        self, op: str, fields: dict[str, object], timeout_s: float, *, may_start: bool = True
+    ) -> object:
+        """The answer freerund gives to `op`.
+
+        With `may_start` False a lost connection is remade only to a running freerund, and
+        `DaemonError` is raised at once when there is none; hooks use that so they never start it.
+        """
+        return self._client_attached().request(op, fields, timeout_s=timeout_s, may_start=may_start)
 
     def read_result(
         self, op: str, request: LiveRequest, session_id: str, timeout_s: float

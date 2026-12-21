@@ -2,14 +2,16 @@
 
 import json
 import sys
+from pathlib import Path
 
 import pytest
 from conftest import FakeContext
-from freerun.plugin import schemas
+from freerun.plugin import daemon, routes_guard, schemas
 from freerun.plugin.act import (
     NO_TOOL_PATH,
     RECORDING_CONTEXT,
     SETTLE_US,
+    TOOLS_FIRST_CONTEXT,
     Acting,
     Delivery,
     action_label,
@@ -18,7 +20,7 @@ from freerun.plugin.act import (
 )
 from freerun.plugin.budget import Limits
 from freerun.plugin.consent import Consent
-from freerun.plugin.daemon import DaemonClient, DaemonRequestError
+from freerun.plugin.daemon import DaemonClient, DaemonError, DaemonRequestError
 from freerun.plugin.live import LiveTools
 from freerun.plugin.live_errors import NOT_RECORDING
 from freerun.plugin.offers import NOT_OFFERED, ToolOffers
@@ -374,6 +376,70 @@ def test_a_block_from_another_plugin_reaches_the_model_and_reads_no_frames(
     assert end["label"] == "computer_use click element 1 failed"
 
 
+ADDRESS_BAR_PAGE = json.dumps({
+    "mode": "ax", "app": "Google Chrome", "window_title": "New Tab - Google Chrome",
+    "elements": [{"index": 1, "role": "Edit", "label": "Address and search bar"}],
+})  # fmt: skip
+
+
+def in_the_address_bar(
+    fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> tuple[FakeClient, list[dict[str, object]]]:
+    """The registered plugin with web_search offered, after a click in Chrome's address bar.
+
+    Returns the client and the list of actions the screen search guard evaluated.
+    """
+    client = registered(fake_ctx, monkeypatch)
+    fake_ctx.call_hook("pre_api_request", session_id=SESSION, request={
+        "method": "POST", "body": {"tools": [{"name": "computer_use"}, {"name": "web_search"}]},
+    })  # fmt: skip
+    fake_ctx.callable_tools["computer_use"] = lambda args, **ids: (
+        ADDRESS_BAR_PAGE if args["action"] == "capture" else CLICKED
+    )
+    fake_ctx.handle_function_call("computer_use", {"action": "capture"}, **IDS)
+    fake_ctx.handle_function_call("computer_use", {"action": "click", "element": 1}, **IDS)
+    fake_ctx.callable_tools["freerun_act_and_watch"] = fake_ctx.tools["freerun_act_and_watch"][
+        "handler"
+    ]
+    evaluated: list[dict[str, object]] = []
+    check = routes_guard.screen_search
+
+    def counted(args: dict[str, object], screen: routes_guard.Screen) -> object:
+        evaluated.append(dict(args))
+        return check(args, screen)
+
+    monkeypatch.setattr(routes_guard, "screen_search", counted)
+    fake_ctx.called.clear()
+    client.requests.clear()
+    return client, evaluated
+
+
+def test_a_screen_search_through_act_and_watch_is_a_failed_action_with_no_frames(
+    fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, evaluated = in_the_address_bar(fake_ctx, monkeypatch)
+    search = {"action": "type", "text": "weather in paris"}
+    result = fake_ctx.handle_function_call("freerun_act_and_watch", search, **IDS)
+    message = json.loads(result)["error"]
+    assert "web_search tool" in message
+    assert evaluated == [search]
+    assert [name for name, _, _ in fake_ctx.called] == ["freerun_act_and_watch", "computer_use"]
+    assert client.ops() == ["event", "event"]
+    end = [args for op, args in client.requests if op == "event"][-1]
+    assert end["label"] == "computer_use type failed"
+
+
+def test_an_allowed_action_through_act_and_watch_is_evaluated_once_and_runs(
+    fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, evaluated = in_the_address_bar(fake_ctx, monkeypatch)
+    url = {"action": "type", "text": "example.com"}
+    result = fake_ctx.handle_function_call("freerun_act_and_watch", url, **IDS)
+    assert isinstance(result, dict), result
+    assert evaluated == [url]
+    assert "read" in client.ops()
+
+
 def test_without_hermess_tool_path_act_and_watch_says_so_before_acting(
     fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -423,15 +489,91 @@ def test_act_and_watch_calls_computer_use_through_tool_call_when_only_the_catalo
     assert acting.dispatched[0][0] == {"action": "click", "element": 1}
 
 
-def test_the_context_line_shows_only_while_a_recording_runs(acting: Fixture) -> None:
+def test_the_context_shows_only_while_a_recording_runs(acting: Fixture) -> None:
     assert acting.acting.on_pre_llm_call(session_id=SESSION) is None
     acting.attach()
-    assert acting.acting.on_pre_llm_call(session_id=SESSION) == {"context": RECORDING_CONTEXT}
+    context = f"{RECORDING_CONTEXT}\n{TOOLS_FIRST_CONTEXT}"
+    assert acting.acting.on_pre_llm_call(session_id=SESSION) == {"context": context}
     assert acting.acting.on_pre_llm_call(session_id="other") is None
+    acting.client.answers["status"] = {**STATUS, "state": "paused"}
+    assert acting.acting.on_pre_llm_call(session_id=SESSION) == {"context": context}
     acting.client.answers["status"] = {**STATUS, "state": "stopped"}
     assert acting.acting.on_pre_llm_call(session_id=SESSION) is None
     acting.client.answers["status"] = {"v": 1, "id": 1, "ok": True, "recording": False}
     assert acting.acting.on_pre_llm_call(session_id=SESSION) is None
+
+
+def test_a_pending_watch_keeps_the_tools_first_line_without_a_recording(
+    acting: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    acting.attach()
+    acting.client.answers["status"] = {"v": 1, "id": 1, "ok": True, "recording": False}
+    monkeypatch.setattr(acting.live, "has_pending", lambda session_id: session_id == SESSION)
+    assert acting.acting.on_pre_llm_call(session_id=SESSION) == {"context": TOOLS_FIRST_CONTEXT}
+
+
+def test_the_context_never_starts_freerund() -> None:
+    fixture = Fixture()
+    fixture.grant()
+    assert fixture.acting.on_pre_llm_call(session_id=SESSION) is None
+    assert not fixture.live.is_attached()
+    assert fixture.client.requests == []
+
+
+class GoneDaemon:
+    """Acting on a real client whose daemon is gone, with starting a daemon recorded."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.spawned: list[int] = []
+        self.client = DaemonClient(Settings(), tmp_path)
+
+        def spawn(*_: object) -> object:
+            self.spawned.append(1)
+            raise DaemonError("no daemon in this test")
+
+        monkeypatch.setattr(daemon, "spawn_daemon", spawn)
+        self.consent = Consent(LocalTurn())
+        self.consent.grant(CONVERSATION, SESSION)
+        self.routes = RouteTable()
+        self.live = LiveTools(
+            Settings(), self.routes, Limits(), self.consent, attach=lambda _: self.client
+        )
+        self.live._client = self.client
+        offers = ToolOffers()
+        offers.record(SESSION, WITH_COMPUTER_USE)
+        self.acting = Acting(Settings(), self.routes, self.live, self.consent, offers)
+
+
+@pytest.fixture
+def gone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> GoneDaemon:
+    return GoneDaemon(tmp_path, monkeypatch)
+
+
+def test_the_context_never_restarts_freerund_after_it_exited(gone: GoneDaemon) -> None:
+    assert gone.live.is_attached()
+    assert gone.acting.on_pre_llm_call(session_id=SESSION) is None
+    assert gone.spawned == []
+
+
+def test_a_direct_call_never_restarts_freerund_after_it_exited(gone: GoneDaemon) -> None:
+    gone.acting.on_post_tool_call(
+        tool_name="computer_use",
+        args={"action": "click", "element": 3},
+        result=CLICKED,
+        duration_ms=250,
+        status="ok",
+        **HOOK_IDS,
+    )
+    assert gone.spawned == []
+
+
+def test_a_tool_request_still_starts_freerund(gone: GoneDaemon) -> None:
+    with pytest.raises(DaemonError):
+        gone.live.request("status", {}, 1.0)
+    assert gone.spawned == [1]
+    with pytest.raises(DaemonError):
+        gone.live.request("status", {}, 1.0, may_start=False)
+    assert gone.spawned == [1]
 
 
 def test_the_context_line_needs_consent() -> None:

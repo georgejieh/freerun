@@ -3,8 +3,8 @@
 `freerun_act_and_watch` runs one computer_use action and returns what the screen did from the
 moment it started. The `post_tool_call` hook puts the computer_use actions the model runs itself
 on the timeline as well, and the `pre_llm_call` hook tells the model the screen is being
-recorded. Each action on the timeline carries its delivery, and one delivered in the foreground
-adds a `cursor_taken` event.
+recorded and to prefer a direct tool to the screen. Each action on the timeline carries its
+delivery, and one delivered in the foreground adds a `cursor_taken` event.
 
 freerun_act_and_watch does not check that computer_use's target is the recorded window. Its
 inner call passes the task, session and conversation ids and a fresh call id, but not the turn
@@ -63,6 +63,10 @@ MAX_LABEL_CHARS = 200
 RECORDING_CONTEXT = (
     "freerun is recording the screen for this conversation. Read what happened with "
     "freerun_read, or act with freerun_act_and_watch to see what an action does."
+)
+TOOLS_FIRST_CONTEXT = (
+    "Use a direct tool (web search, files, terminal, the browser tool) when one does the job; "
+    "use the screen only for what needs it."
 )
 
 NO_TOOL_PATH = (
@@ -234,7 +238,8 @@ class Acting:
     """`freerun_act_and_watch`, and the hooks that keep the model's actions on the timeline.
 
     `call` runs a tool as the model's own calls run, `hermes_tool_call` when None. The hooks
-    never start freerund: they do nothing until this process has attached to it.
+    never start or restart freerund: they do nothing until this process has attached to it, and
+    they ask it only when it is running.
     """
 
     def __init__(  # noqa: PLR0913
@@ -383,43 +388,70 @@ class Acting:
         ago_us = max(0, round(duration_ms * 1_000)) if is_number else 0
         fields = delivery.fields()
         try:
-            start = self._event("action_start", label, {**fields, "ago_us": ago_us}, HOOK_TIMEOUT_S)
-            self._event("action_end", label, fields, HOOK_TIMEOUT_S)
+            start = self._event(
+                "action_start", label, {**fields, "ago_us": ago_us}, HOOK_TIMEOUT_S, may_start=False
+            )
+            self._event("action_end", label, fields, HOOK_TIMEOUT_S, may_start=False)
             if delivery.takes_cursor:
-                self._take_cursor(session_id, start, label, HOOK_TIMEOUT_S)
+                self._take_cursor(session_id, start, label, HOOK_TIMEOUT_S, may_start=False)
         except FAILURES as error:
             logger.debug("freerun could not put %s on the timeline: %s", label, error)
 
     def on_pre_llm_call(self, *, session_id: str = "", **_: object) -> dict[str, str] | None:
-        """One context line while a recording runs and the session's conversation approved it."""
-        if self._consent.read_refusal("", session_id or "") is not None:
+        """The turn's context while freerun is active for the session, else None.
+
+        freerun is active while a recording runs or is paused and the session's conversation
+        approved it, or while a watch of the session is pending. The context says the screen is
+        being recorded when it is, and always to prefer a direct tool to the screen.
+        """
+        session_id = session_id or ""
+        if self._consent.read_refusal("", session_id) is not None:
             return None
         if not self._live.is_attached():
             return None
+        lines = [RECORDING_CONTEXT] if self._is_recording() else []
+        if not lines and not self._live.has_pending(session_id):
+            return None
+        return {"context": "\n".join([*lines, TOOLS_FIRST_CONTEXT])}
+
+    def _is_recording(self) -> bool:
+        """Whether freerund reports a running or paused recording; False when it cannot say."""
         try:
-            status = self._live.request("status", {}, HOOK_TIMEOUT_S)
+            status = self._live.request("status", {}, HOOK_TIMEOUT_S, may_start=False)
         except FAILURES:
-            return None
+            return False
         if not isinstance(status, dict) or status.get("recording") is not True:
-            return None
-        if status.get("state") not in {"running", "paused"}:
-            return None
-        return {"context": RECORDING_CONTEXT}
+            return False
+        return status.get("state") in {"running", "paused"}
 
     def _event(
-        self, kind: str, label: str, fields: Mapping[str, object], timeout_s: float
+        self,
+        kind: str,
+        label: str,
+        fields: Mapping[str, object],
+        timeout_s: float,
+        *,
+        may_start: bool = True,
     ) -> dict[str, object]:
         """The answer freerund gives to adding a `kind` event with `label` and `fields`."""
-        answer = self._live.request("event", {"kind": kind, "label": label, **fields}, timeout_s)
+        answer = self._live.request(
+            "event", {"kind": kind, "label": label, **fields}, timeout_s, may_start=may_start
+        )
         if not isinstance(answer, dict) or not isinstance(answer.get("t_us"), int):
             raise DaemonError(f"freerund answered `event` without a time: {answer!r}")
         return answer
 
     def _take_cursor(
-        self, session_id: str, start: Mapping[str, object], label: str, timeout_s: float
+        self,
+        session_id: str,
+        start: Mapping[str, object],
+        label: str,
+        timeout_s: float,
+        *,
+        may_start: bool = True,
     ) -> None:
         """Add `cursor_taken` at the action's start and count it for the session."""
-        self._event("cursor_taken", label, {"t_us": start["t_us"]}, timeout_s)
+        self._event("cursor_taken", label, {"t_us": start["t_us"]}, timeout_s, may_start=may_start)
         self._live.count_cursor_taken(session_id, str(start.get("recording_id", "")))
 
 

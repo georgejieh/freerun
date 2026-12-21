@@ -18,7 +18,9 @@ class Settings:
     `daemon_path` is the freerund binary to run; None leaves the choice to the plugin.
     `capture_fps` is the frame rate a recording captures at, 1 to 60. `screen_audio_sources` and
     `window_audio_sources` are the audio sources `freerun_start` records when the model names
-    none, for a monitor and for a window; an empty list records no audio.
+    none, for a monitor and for a window; an empty list records no audio. `guard_screen_search`
+    blocks a web search typed into a browser through computer_use while the session has a search
+    tool; false turns the guard off.
     """
 
     read_size: int = 768
@@ -28,6 +30,7 @@ class Settings:
     capture_fps: int = 30
     screen_audio_sources: tuple[str, ...] = ("system", "mic")
     window_audio_sources: tuple[str, ...] = ("app",)
+    guard_screen_search: bool = True
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object]) -> "Settings":
@@ -54,6 +57,8 @@ def wanted(default: object) -> str:
     """What a setting with `default` takes, in words."""
     if default is None:
         return "path"
+    if isinstance(default, bool):
+        return "true or false"
     if isinstance(default, tuple):
         return f"list of {', '.join(AUDIO_SOURCES)}"
     return f"positive finite {type(default).__name__}"
@@ -63,11 +68,13 @@ def coerce(value: object, default: object) -> object | None:
     """`value` as the type of `default`, else None.
 
     A setting whose default is None is a path and takes non-empty text. A setting whose default
-    is a tuple takes a list of audio source names, each once, and may be empty. Any other setting
-    takes a positive finite number.
+    is True or False takes True or False. A setting whose default is a tuple takes a list of audio
+    source names, each once, and may be empty. Any other setting takes a positive finite number.
     """
     if default is None:
         return value if isinstance(value, str) and value.strip() else None
+    if isinstance(default, bool):
+        return value if isinstance(value, bool) else None
     if isinstance(default, tuple):
         is_names = isinstance(value, list | tuple) and all(name in AUDIO_SOURCES for name in value)
         return tuple(dict.fromkeys(value)) if is_names else None

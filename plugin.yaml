@@ -37,3 +37,4 @@ config_schema:
   capture_fps: {type: int, default: 30, description: "Frames per second a recording captures (1 to 60)"}
   screen_audio_sources: {type: list, default: [system, mic], description: "Audio a recording of a monitor takes when the agent names none: app, system, mic"}
   window_audio_sources: {type: list, default: [app], description: "Audio a recording of a window takes when the agent names none: app, system, mic"}
+  guard_screen_search: {type: bool, default: true, description: "Block a web search typed into a browser through computer_use while a web search tool is offered"}

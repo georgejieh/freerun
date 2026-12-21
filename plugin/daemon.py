@@ -279,11 +279,20 @@ class DaemonClient:
         return None if channel is None or channel.is_gone else channel.info.pid
 
     def submit(
-        self, op: str, args: Mapping[str, object] | None = None, *, timeout_s: float
+        self,
+        op: str,
+        args: Mapping[str, object] | None = None,
+        *,
+        timeout_s: float,
+        may_start: bool = True,
     ) -> PendingRequest:
-        """Sends request `op` with `args` and returns it pending, reconnecting first if needed."""
+        """Sends request `op` with `args` and returns it pending, reconnecting first if needed.
+
+        With `may_start` False a lost connection is only remade to a daemon that is still
+        running; otherwise `DaemonError` is raised at once and no daemon is started or retired.
+        """
         deadline = time.monotonic() + timeout_s
-        channel = self._live_channel()
+        channel = self._live_channel(may_start=may_start)
         request_id = self._next_id(channel)
         fields: dict[str, object] = {**(args or {}), "v": 1, "id": request_id, "op": op}
         if op in DEDUPLICATED_OPS:
@@ -293,17 +302,25 @@ class DaemonClient:
         return pending
 
     def request(
-        self, op: str, args: Mapping[str, object] | None = None, *, timeout_s: float
+        self,
+        op: str,
+        args: Mapping[str, object] | None = None,
+        *,
+        timeout_s: float,
+        may_start: bool = True,
     ) -> dict[str, object] | wire.Blob:
-        """The response to `op`. An idempotent op is sent once more if the connection ends."""
+        """The response to `op`. An idempotent op is sent once more if the connection ends.
+
+        `may_start` is as for `submit`.
+        """
         deadline = time.monotonic() + timeout_s
         try:
-            return self.submit(op, args, timeout_s=timeout_s).wait()
+            return self.submit(op, args, timeout_s=timeout_s, may_start=may_start).wait()
         except DaemonGone:
             if op not in IDEMPOTENT_OPS:
                 raise
         remaining = max(0.0, deadline - time.monotonic())
-        return self.submit(op, args, timeout_s=remaining).wait()
+        return self.submit(op, args, timeout_s=remaining, may_start=may_start).wait()
 
     def cancel(self, request_id: int, *, timeout_s: float = 2.0) -> bool:
         """Ends pending request `request_id` early; returns whether it was still pending."""
@@ -342,25 +359,33 @@ class DaemonClient:
                 if request_id != 0 and not channel.has_pending(request_id):
                     return request_id
 
-    def _live_channel(self) -> _Channel:
+    def _live_channel(self, *, may_start: bool = True) -> _Channel:
         """The current connection, or a new one made within `RECONNECT_BUDGET_S`."""
         with self._lock:
             if self._is_released:
                 raise DaemonError("this client has released freerund")
             if self._channel is None or self._channel.is_gone:
-                self._channel = self._connect(time.monotonic() + RECONNECT_BUDGET_S)
+                self._channel = self._connect(
+                    time.monotonic() + RECONNECT_BUDGET_S, may_start=may_start
+                )
             return self._channel
 
-    def _connect(self, deadline: float) -> _Channel:
-        """A connection to a daemon of this protocol version, starting one when needed."""
+    def _connect(self, deadline: float, *, may_start: bool = True) -> _Channel:
+        """A connection to a daemon of this protocol version, starting one when needed.
+
+        With `may_start` False it connects only to a running daemon that `daemon.json`
+        describes and that speaks this protocol; it never starts or retires one.
+        """
         retired: set[str] = set()
         spawns = 0
         while True:
             info = DaemonInfo.read(self._runtime_dir)
             if info is not None and info.endpoint not in retired:
-                channel = self._open(info, deadline, retired)
+                channel = self._open(info, deadline, retired, may_retire=may_start)
                 if channel is not None:
                     return channel
+            if not may_start:
+                raise DaemonError(f"freerund is not running in {self._runtime_dir}")
             if spawns >= SPAWN_ATTEMPTS or time.monotonic() >= deadline:
                 raise DaemonError(f"freerund did not start in {self._runtime_dir}")
             spawns += 1
@@ -368,8 +393,13 @@ class DaemonClient:
                 spawn_daemon(self._settings.daemon_path, self._runtime_dir, deadline, spawns)
             )
 
-    def _open(self, info: DaemonInfo, deadline: float, retired: set[str]) -> _Channel | None:
-        """A channel to the daemon `info` describes, or None when it is gone or is retired."""
+    def _open(
+        self, info: DaemonInfo, deadline: float, retired: set[str], *, may_retire: bool = True
+    ) -> _Channel | None:
+        """A channel to the daemon `info` describes, or None when it is gone or is retired.
+
+        A daemon of another protocol version is retired only when `may_retire` is true.
+        """
         try:
             connection = daemon_pipe.open_pipe(info.endpoint, deadline)
         except (DaemonGone, TimeoutError):
@@ -380,6 +410,9 @@ class DaemonClient:
             hello = daemon_pipe.call(connection, {"v": 1, "id": 0, "op": "hello"}, deadline)
             if hello.get("protocol") == PROTOCOL_VERSION:
                 return _Channel(connection, info)
+            if not may_retire:
+                connection.close()
+                return None
             logger.info("freerund speaks protocol %r; restarting it", hello.get("protocol"))
             retired.add(info.endpoint)
             daemon_pipe.retire(connection, f"{self._token}-retire", deadline)

@@ -71,7 +71,9 @@ def test_registered_handlers_take_the_ids_hermes_passes_and_ask_consent(
     requests: list[str] = []
 
     class Client:
-        def request(self, op: str, args: object, *, timeout_s: float) -> dict[str, object]:
+        def request(
+            self, op: str, args: object, *, timeout_s: float, may_start: bool = True
+        ) -> dict[str, object]:
             requests.append(op)
             return {"v": 1, "id": 1, "ok": True, "recording_id": "ab", "duration_us": 1_000_000}
 
@@ -82,7 +84,10 @@ def test_registered_handlers_take_the_ids_hermes_passes_and_ask_consent(
     ids = {"task_id": "t", "session_id": "s1", "conversation_id": "c1", "user_task": None}
     assert json.loads(stop({}, **ids))["code"] == "consent_required"
     hook_ids = {"session_id": "s1", "conversation_id": "c1", "tool_call_id": "call-1"}
-    [asked] = fake_ctx.call_hook("pre_tool_call", tool_name="freerun_start", args={}, **hook_ids)
+    asked, guarded = fake_ctx.call_hook(
+        "pre_tool_call", tool_name="freerun_start", args={}, **hook_ids
+    )
+    assert guarded is None
     assert asked["action"] == "approve"
     fake_ctx.call_hook("on_tool_start", tool_name="freerun_start", **hook_ids)
     assert json.loads(stop({}, **ids)) == {"recording_id": "ab", "duration_s": 1.0}
