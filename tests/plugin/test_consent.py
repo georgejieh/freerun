@@ -1,4 +1,4 @@
-"""Tests for the one approval a person gives a conversation before freerun watches and listens."""
+"""Tests for the one approval a local conversation gives before freerun watches and listens."""
 
 import json
 from dataclasses import dataclass, field
@@ -6,13 +6,13 @@ from dataclasses import dataclass, field
 import pytest
 from freerun.plugin.consent import (
     CONSENT_REQUIRED,
+    NOT_HERE,
     NOT_MAIN_AGENT,
+    OTHER_PROMPT,
+    PATTERN_KEY,
     PROMPT,
     RULE_KEY,
-    UNATTENDED,
-    UNKNOWN_SENDER,
     Consent,
-    rule_key,
 )
 
 
@@ -20,17 +20,17 @@ from freerun.plugin.consent import (
 class Turn:
     """What Hermes's plugin context reports about the running turn."""
 
-    origin: str | None = None
     surface: str = "cli"
+    source: str = "cli"
     delegated: bool = False
     fork: str = ""
     cron: object = None
 
-    def turn_origin(self) -> str | None:
-        return self.origin
-
     def session_surface(self) -> str:
         return self.surface
+
+    def session_source(self) -> str:
+        return self.source
 
     def in_delegated_child(self) -> bool:
         return self.delegated
@@ -44,12 +44,11 @@ class Turn:
 
 @dataclass
 class Gate:
-    """Hermes's approval gate: YOLO, saved answers per chat route, then the prompt."""
+    """Hermes's approval gate: YOLO, saved answers, then the prompt."""
 
     answer: str = "once"
     yolo: bool = False
-    always: set[str] = field(default_factory=set)
-    session: set[tuple[str, str]] = field(default_factory=set)
+    saved: set[str] = field(default_factory=set)
     prompts: list[str] = field(default_factory=list)
 
 
@@ -59,7 +58,6 @@ class Host:
 
     turn: Turn = field(default_factory=Turn)
     gate: Gate = field(default_factory=Gate)
-    route: str = "chat"
     other_plugin_rule: str | None = None
     approval_ids_have_session: bool = False
     captures: list[str] = field(default_factory=list)
@@ -77,9 +75,7 @@ class Host:
 
     def approve(self, rule: str, message: str, ids: dict[str, str]) -> bool:
         pattern_key = f"plugin_rule:{rule}"
-        if self.gate.yolo or pattern_key in self.gate.always:
-            return True
-        if (self.route, pattern_key) in self.gate.session:
+        if self.gate.yolo or pattern_key in self.gate.saved:
             return True
         hook_ids = {"turn_id": ids["turn_id"], "tool_call_id": ids["tool_call_id"]}
         if self.approval_ids_have_session:
@@ -88,10 +84,8 @@ class Host:
         self.gate.prompts.append(message)
         answer = self.gate.answer
         self.consent.on_post_approval_response(pattern_key=pattern_key, choice=answer, **hook_ids)
-        if answer == "session":
-            self.gate.session.add((self.route, pattern_key))
-        if answer == "always":
-            self.gate.always.add(pattern_key)
+        if answer in {"session", "always"}:
+            self.gate.saved.add(pattern_key)
         return answer in {"once", "session", "always"}
 
     def call(
@@ -134,19 +128,13 @@ class Host:
 
 
 @pytest.fixture(autouse=True)
-def attended(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in ("HERMES_CRON_SESSION", "HERMES_SESSION_ACTOR_ID"):
-        monkeypatch.delenv(name, raising=False)
+def not_cron(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
 
 
 @pytest.fixture
 def host() -> Host:
     return Host()
-
-
-def chat_host(monkeypatch: pytest.MonkeyPatch, person: str) -> Host:
-    monkeypatch.setenv("HERMES_SESSION_ACTOR_ID", person)
-    return Host(turn=Turn(surface="telegram"))
 
 
 def code(result: str) -> str:
@@ -175,19 +163,19 @@ def test_one_approval_covers_later_starts_and_the_companion(host: Host, answer: 
     assert host.captures == ["s1"] * 4
 
 
-def test_another_conversation_asks(host: Host) -> None:
+def test_another_conversation_asks_after_a_once_answer(host: Host) -> None:
     host.start("s1", "c1")
     host.start("s2", "c1")
     assert len(host.gate.prompts) == 2
 
 
-def test_always_skips_the_prompt_after_a_restart(host: Host) -> None:
+def test_a_saved_answer_skips_the_prompt_after_a_restart(host: Host) -> None:
     host.gate.answer = "always"
     host.start("s1", "c1")
     restarted = Host(gate=host.gate)
     assert restarted.start("s2", "c1") == "started"
     assert len(host.gate.prompts) == 1
-    assert host.gate.always == {f"plugin_rule:{RULE_KEY}"}
+    assert host.gate.saved == {PATTERN_KEY}
 
 
 def test_hermes_settings_that_skip_prompts_stand_for_the_answer(host: Host) -> None:
@@ -206,8 +194,13 @@ def test_denied_start_opens_no_capture_and_leaves_no_grant(host: Host) -> None:
 @pytest.mark.parametrize("ids", ["documented", "with_session"])
 def test_a_denial_is_matched_with_the_documented_ids(host: Host, ids: str) -> None:
     host.approval_ids_have_session = ids == "with_session"
-    host.gate.answer = "deny"
-    host.start("s1", "c1")
+    host.consent.on_pre_tool_call(
+        tool_name="freerun_start", args={}, session_id="s1", turn_id="t1", tool_call_id="c1"
+    )
+    hook_ids = {"turn_id": "t1", "tool_call_id": "c1"}
+    if host.approval_ids_have_session:
+        hook_ids["session_id"] = "s1"
+    host.consent.on_post_approval_response(pattern_key=PATTERN_KEY, choice="deny", **hook_ids)
     host.consent.on_tool_start(tool_name="freerun_start", session_id="s1", tool_call_id="c1")
     assert code(host.handler("", "s1")) == "consent_required"
 
@@ -219,19 +212,19 @@ def test_a_repeated_call_id_in_another_session_grants_nothing(host: Host) -> Non
     host.consent.on_tool_start(tool_name="tool_search", session_id="B", tool_call_id="call_0")
     host.consent.on_tool_start(tool_name="tool_search", session_id="A", tool_call_id="call_0")
     host.consent.on_post_approval_response(
-        pattern_key=f"plugin_rule:{RULE_KEY}", choice="deny", turn_id="tA", tool_call_id="call_0"
+        pattern_key=PATTERN_KEY, choice="deny", turn_id="tA", tool_call_id="call_0"
     )
     host.consent.on_tool_start(tool_name="freerun_start", session_id="A", tool_call_id="call_0")
     assert code(host.handler("", "A")) == "consent_required"
 
 
-def test_another_plugins_prompt_does_not_grant(host: Host) -> None:
+def test_another_plugins_prompt_does_not_grant_and_says_so(host: Host) -> None:
     host.other_plugin_rule = "guard"
-    assert code(host.start("s1", "c1")) == "consent_required"
+    assert error(host.start("s1", "c1")) == OTHER_PROMPT
     assert host.gate.prompts == ["other"]
+    host.consent.grant("", "s1")
     host.other_plugin_rule = None
-    host.start("s1", "c2")
-    assert host.gate.prompts == ["other", PROMPT]
+    assert host.start("s1", "c2") == "started"
 
 
 def test_dispatch_without_a_grant_is_refused(host: Host) -> None:
@@ -264,31 +257,12 @@ def test_a_session_id_alone_finds_its_conversation_after_compression(host: Host)
     host.start("s1", "c1", conversation_id="s1")
     host.consent.on_post_compaction(session_id="s2", old_session_id="s1")
     assert host.handler("", "s2") == "started"
-    host.consent.grant("", "s3")
-    host.consent.on_post_compaction(session_id="s4", old_session_id="s3")
-    assert host.handler("s3", "s4") == "started"
 
 
-@pytest.mark.parametrize("answer", ["once", "session", "always"])
-def test_a_grant_belongs_to_the_person_who_asked(
-    monkeypatch: pytest.MonkeyPatch, answer: str
-) -> None:
-    host = chat_host(monkeypatch, "alice")
-    host.gate.answer = answer
-    host.start("s1", "c1")
-    monkeypatch.setenv("HERMES_SESSION_ACTOR_ID", "bob")
-    assert code(host.handler("", "s1")) == "consent_required"
-    host.start("s1", "c2")
-    assert len(host.gate.prompts) == 2
-    assert {rule_key("alice"), rule_key("bob")} == {"freerun:alice", "freerun:bob"}
-
-
-def test_a_chat_turn_with_no_single_sender_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
-    host = chat_host(monkeypatch, "")
-    assert host.start("s1", "c1") == UNKNOWN_SENDER
-    assert error(host.handler("", "s1")) == UNKNOWN_SENDER
-    with pytest.raises(ValueError, match="several people"):
-        host.consent.grant("", "s1")
+def test_a_grant_by_session_id_moves_to_its_conversation(host: Host) -> None:
+    host.consent.grant("", "tip")
+    assert host.handler("root", "tip") == "started"
+    assert host.start("tip", "c1", conversation_id="root") == "started"
     assert host.gate.prompts == []
 
 
@@ -296,21 +270,39 @@ def test_a_chat_turn_with_no_single_sender_is_refused(monkeypatch: pytest.Monkey
     "turn",
     [
         Turn(cron=object()),
-        Turn(surface="webhook"),
-        Turn(surface="msgraph_webhook"),
-        Turn(surface="api_server"),
-        Turn(origin="kanban_wake"),
-        Turn(origin="process_notification"),
-        Turn(origin="delegation_result"),
+        Turn(surface="telegram", source=""),
+        Turn(surface="discord", source=""),
+        Turn(surface="webhook", source=""),
+        Turn(surface="api_server", source=""),
+        Turn(source="kanban"),
+        Turn(source="bot_room"),
+        Turn(source="a2a"),
+        Turn(source="tool"),
     ],
 )
-def test_unattended_turns_are_refused_even_with_a_grant(turn: Turn) -> None:
+def test_only_local_sessions_a_person_opened_can_start(turn: Turn) -> None:
     host = Host(turn=turn)
-    host.consent._grants[("s1", "")] = None
-    assert host.start("s1", "c1") == UNATTENDED
-    assert error(host.handler("", "s1")) == UNATTENDED
-    assert host.gate.prompts == []
+    host.gate.yolo = True
+    assert host.start("s1", "c1") == NOT_HERE
+    assert error(host.handler("", "s1")) == NOT_HERE
+    with pytest.raises(ValueError, match="only from a session"):
+        host.consent.grant("", "s1")
     assert host.captures == []
+
+
+@pytest.mark.parametrize(
+    "turn",
+    [
+        Turn(),
+        Turn(surface="tui", source="tui"),
+        Turn(surface="desktop", source="gui"),
+        Turn(surface="acp", source="acp"),
+        Turn(surface="cli", source="oneshot"),
+        Turn(surface="", source=""),
+    ],
+)
+def test_local_sessions_can_start(turn: Turn) -> None:
+    assert Host(turn=turn).start("s1", "c1") == "started"
 
 
 @pytest.mark.parametrize("value", ["1", "true", "YES", "on"])
@@ -318,13 +310,13 @@ def test_the_cron_marker_is_refused(
     host: Host, monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:
     monkeypatch.setenv("HERMES_CRON_SESSION", value)
-    assert host.consent.blocker() == UNATTENDED
+    assert host.consent.blocker() == NOT_HERE
 
 
 @pytest.mark.parametrize("turn", [Turn(delegated=True), Turn(fork="background_review")])
 def test_subagents_and_forks_cannot_start(turn: Turn) -> None:
     host = Host(turn=turn)
-    host.consent._grants[("s1", "")] = None
+    host.gate.yolo = True
     assert host.start("s1", "c1") == NOT_MAIN_AGENT
     assert error(host.handler("", "s1")) == NOT_MAIN_AGENT
 
@@ -341,24 +333,30 @@ def test_a_grant_needs_an_id(host: Host) -> None:
     assert code(host.handler("", "")) == "consent_required"
 
 
-def test_session_end_drops_the_grant(host: Host) -> None:
+def test_session_finalize_drops_the_grant(host: Host) -> None:
     host.start("s1", "c1")
-    host.consent.on_session_end(session_id="s1")
+    host.consent.on_session_finalize(session_id="s1")
     host.start("s1", "c2")
     assert len(host.gate.prompts) == 2
 
 
-def test_session_end_after_compression_drops_the_conversation(host: Host) -> None:
+def test_finalize_after_compression_drops_the_conversation(host: Host) -> None:
     host.start("s1", "c1", conversation_id="s1")
     host.consent.on_post_compaction(session_id="s2", old_session_id="s1")
-    host.consent.on_session_end(session_id="s2")
+    host.consent.on_session_finalize(session_id="s2")
     assert code(host.handler("s1", "s2")) == "consent_required"
 
 
-def test_reset_drops_the_old_session(host: Host) -> None:
+def test_reset_drops_the_replaced_session(host: Host) -> None:
     host.start("old", "c1")
-    host.consent.on_session_end(session_id="new", old_session_id="old")
+    host.consent.on_session_reset(session_id="new", old_session_id="old")
     assert code(host.handler("", "old")) == "consent_required"
+
+
+def test_a_reset_that_replaces_nothing_keeps_the_grant(host: Host) -> None:
+    host.start("s1", "c1")
+    host.consent.on_session_reset(session_id="s1")
+    assert host.handler("", "s1") == "started"
 
 
 @pytest.mark.parametrize(
@@ -371,7 +369,7 @@ def test_reset_drops_the_old_session(host: Host) -> None:
     ],
 )
 def test_other_calls_are_not_gated(tool_name: str, args: dict[str, object]) -> None:
-    host = Host(turn=Turn(cron=object()))
+    host = Host(turn=Turn(surface="telegram"))
     assert (
         host.consent.on_pre_tool_call(
             tool_name=tool_name, args=args, session_id="s1", tool_call_id="c1"
@@ -384,7 +382,7 @@ def test_call_without_ids_is_left_to_the_handler(host: Host) -> None:
     assert host.consent.on_pre_tool_call(tool_name="freerun_start", args={}) is None
 
 
-def test_the_local_rule_key_covers_all_of_freerun(host: Host) -> None:
+def test_the_rule_key_covers_all_of_freerun(host: Host) -> None:
     directive = host.consent.on_pre_tool_call(
         tool_name="freerun_start", args={}, session_id="s1", tool_call_id="c1"
     )
