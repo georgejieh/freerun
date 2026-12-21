@@ -89,6 +89,73 @@ pub struct ChangeBurst {
     pub peak_score: f32,
 }
 
+/// What started a user's stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopTrigger {
+    /// The stop hotkey (`hotkey`).
+    Hotkey,
+    /// Two Esc presses close together (`double_esc`).
+    DoubleEscape,
+}
+
+impl StopTrigger {
+    /// The trigger's name on the wire.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hotkey => "hotkey",
+            Self::DoubleEscape => "double_esc",
+        }
+    }
+}
+
+/// What a hotkey does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyAction {
+    /// Puts a mark labelled `hotkey` on the timeline (`mark`).
+    Mark,
+    /// Stops the recording (`stop`).
+    Stop,
+}
+
+impl HotkeyAction {
+    /// The action's name on the wire.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mark => "mark",
+            Self::Stop => "stop",
+        }
+    }
+}
+
+/// What the daemon saw of the person at the computer. Which keys were pressed and where the
+/// pointer went are never kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserEvent {
+    /// Real keyboard or mouse input started after at least a second without any
+    /// (`user_active`). Input that software injected does not count.
+    Active,
+    /// The user stopped the recording (`user_stop`).
+    Stop(StopTrigger),
+    /// A hotkey could not be registered, as when another program holds it (`hotkey_failed`).
+    HotkeyFailed {
+        /// What the hotkey would have done.
+        action: HotkeyAction,
+        /// The hotkey, as `ctrl+alt+m`.
+        keys: String,
+    },
+}
+
+impl UserEvent {
+    /// The event's kind on the wire.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Active => "user_active",
+            Self::Stop(_) => "user_stop",
+            Self::HotkeyFailed { .. } => "hotkey_failed",
+        }
+    }
+}
+
 /// What one timeline event says.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EventKind {
@@ -105,6 +172,8 @@ pub enum EventKind {
     CursorTaken(Option<String>),
     /// A burst of change spikes (`change`), at the time of its first spike.
     Change(ChangeBurst),
+    /// Something the person at the computer did, or a hotkey that failed.
+    User(UserEvent),
 }
 
 /// One event on a recording's timeline.
@@ -126,6 +195,7 @@ impl Event {
             EventKind::Action(action) => action.edge.name(),
             EventKind::CursorTaken(_) => "cursor_taken",
             EventKind::Change(_) => "change",
+            EventKind::User(event) => event.name(),
         }
     }
 
@@ -165,6 +235,7 @@ impl Event {
                 fields.insert("end_us".into(), json!(burst.end_us));
                 fields.insert("peak_score".into(), json!(round_score(burst.peak_score)));
             }
+            EventKind::User(event) => user_fields(event, &mut fields),
         }
         Value::Object(fields)
     }
@@ -186,6 +257,19 @@ fn capture_fields(kind: CaptureEventKind, fields: &mut Map<String, Value>) {
             fields.insert("windows".into(), json!(count));
         }
         CaptureEventKind::Resumed => {}
+    }
+}
+
+fn user_fields(event: &UserEvent, fields: &mut Map<String, Value>) {
+    match event {
+        UserEvent::Active => {}
+        UserEvent::Stop(trigger) => {
+            fields.insert("trigger".into(), json!(trigger.name()));
+        }
+        UserEvent::HotkeyFailed { action, keys } => {
+            fields.insert("action".into(), json!(action.name()));
+            fields.insert("keys".into(), json!(keys));
+        }
     }
 }
 

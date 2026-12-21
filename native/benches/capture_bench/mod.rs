@@ -1,8 +1,10 @@
 //! The Windows cases of the capture bench: capture alone into a counting sink, and recording,
 //! where capture feeds the encoder and the encoder the hot tier. With the argument `audio`, it
-//! measures audio capture instead.
+//! measures audio capture instead, and with `controls`, recording with the indicator shown and
+//! with excluded apps.
 
 mod audio;
+mod controls;
 mod ffplay;
 mod record;
 
@@ -67,6 +69,12 @@ pub fn main() -> ExitCode {
     }
     if std::env::args().any(|arg| arg == "audio") {
         return match audio::case(measure, cycles_per_second) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(()) => ExitCode::FAILURE,
+        };
+    }
+    if std::env::args().any(|arg| arg == "controls") {
+        return match controls::cases(measure, cycles_per_second) {
             Ok(()) => ExitCode::SUCCESS,
             Err(()) => ExitCode::FAILURE,
         };

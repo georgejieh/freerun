@@ -1,11 +1,13 @@
 //! A live recording: what it captures, its hot tier, audio rings and timeline on one clock, its
 //! decode workers, and the reports `status` and `metadata` give about it.
 
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Map, Value, json};
 
 use super::args::StartArgs;
+use super::controls::UserCommand;
 use super::workers::DecodeWorkers;
 use crate::audio::{AudioEventKind, AudioSource};
 use crate::clock::RecordingClock;
@@ -50,6 +52,15 @@ pub trait LiveMedia: Send {
     /// window; `None` keeps the area from the start.
     fn screen_area(&self) -> Option<ScreenArea> {
         None
+    }
+    /// The user's input as the platform watches it, taken once when the recording starts;
+    /// `None` when the platform does not watch it.
+    fn take_commands(&mut self) -> Option<Receiver<UserCommand>> {
+        None
+    }
+    /// The `status` fields of the indicator, hotkeys, user input and excluded apps.
+    fn controls_status(&self) -> Map<String, Value> {
+        Map::new()
     }
     /// Stops every thread and waits for them.
     fn stop(self: Box<Self>) -> Result<(), String>;
@@ -150,6 +161,15 @@ impl Recording {
             .is_some()
     }
 
+    /// The user's input as the platform watches it, once.
+    pub fn take_commands(&self) -> Option<Receiver<UserCommand>> {
+        self.media
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .and_then(|media| media.take_commands())
+    }
+
     /// Stops capture and audio. The hot tier, audio and timeline stay readable.
     pub fn stop(&self) -> Result<(), String> {
         let media = self
@@ -203,6 +223,10 @@ impl Recording {
         let encoder = media.as_ref().and_then(|media| media.encoder_status());
         let dropped = media.as_ref().map_or(0, |media| media.dropped_frames());
         let decoder = media.as_ref().and_then(|media| media.decoder());
+        let controls = media
+            .as_ref()
+            .map(|media| media.controls_status())
+            .unwrap_or_default();
         drop(media);
         let (state, cursor_taken) = {
             let timeline = self.timeline.lock();
@@ -236,6 +260,7 @@ impl Recording {
             "ring_bytes": ring_bytes,
             "in_flight_bytes": in_flight_bytes,
         })));
+        fields.extend(controls);
         fields
     }
 

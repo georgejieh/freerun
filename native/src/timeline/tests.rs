@@ -145,6 +145,51 @@ fn actions_render_their_delivery_and_cursor_taken_its_label() {
 }
 
 #[test]
+fn user_events_render_their_fields_and_never_a_key() {
+    let render = |kind: UserEvent| {
+        Event {
+            t_us: 4,
+            kind: EventKind::User(kind),
+        }
+        .to_json()
+    };
+    assert_eq!(
+        render(UserEvent::Active),
+        json!({"t_us": 4, "kind": "user_active"})
+    );
+    assert_eq!(
+        render(UserEvent::Stop(StopTrigger::DoubleEscape)),
+        json!({"t_us": 4, "kind": "user_stop", "trigger": "double_esc"})
+    );
+    assert_eq!(
+        render(UserEvent::HotkeyFailed {
+            action: HotkeyAction::Stop,
+            keys: "ctrl+alt+shift+x".into(),
+        }),
+        json!({"t_us": 4, "kind": "hotkey_failed", "action": "stop",
+               "keys": "ctrl+alt+shift+x"})
+    );
+}
+
+#[test]
+fn user_events_are_listed_in_time_order_after_the_others() {
+    let timeline = Timeline::new();
+    timeline.user(300, UserEvent::Stop(StopTrigger::Hotkey));
+    timeline.user(100, UserEvent::Active);
+    timeline.mark(100, "hotkey".into());
+    let names: Vec<(u64, &str)> = timeline
+        .lock()
+        .events_in(0, 1_000)
+        .iter()
+        .map(|event| (event.t_us, event.name()))
+        .collect();
+    assert_eq!(
+        names,
+        [(100, "mark"), (100, "user_active"), (300, "user_stop")]
+    );
+}
+
+#[test]
 fn cursor_taken_events_are_counted_and_listed_in_time_order() {
     let timeline = Timeline::new();
     timeline.cursor_taken(500, None);

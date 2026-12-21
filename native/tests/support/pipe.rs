@@ -42,6 +42,11 @@ impl Daemon {
         Self { child, dir }
     }
 
+    /// The daemon's process id.
+    pub fn process_id(&self) -> u32 {
+        self.child.id()
+    }
+
     /// A client that has passed the handshake.
     pub fn attach(&self) -> Pipe {
         let text = std::fs::read_to_string(self.dir.join("daemon.json")).expect("daemon.json");

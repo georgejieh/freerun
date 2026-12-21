@@ -42,6 +42,11 @@ impl Session {
         }));
         if let Some(recording) = live.current() {
             fields.extend(recording.status());
+        } else if let Some(stop) = live.last_user_stop() {
+            fields.insert(
+                "user_stop".into(),
+                json!({"recording_id": stop.recording_id, "trigger": stop.trigger.name()}),
+            );
         }
         Ok(fields)
     }
