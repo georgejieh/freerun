@@ -12,8 +12,8 @@ publish = false
 base64 = "0.23"
 getrandom = "0.4"
 hmac = "0.13"
-# JPEG encoding of read frames: pure Rust, MIT or Apache-2.0.
-libjpeg-turbo-rs = "0.10.2"
+# JPEG encoding of read frames: pure Rust with SIMD, (MIT or Apache-2.0) and IJG.
+jpeg-encoder = { version = "0.7", features = ["simd"] }
 serde_json = "1"
 sha2 = "0.11"
 thiserror = "2"

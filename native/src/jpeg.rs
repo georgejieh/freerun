@@ -3,8 +3,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use libjpeg_turbo_rs::Subsampling;
-use libjpeg_turbo_rs::yuv::compress_from_yuv_planes;
+use jpeg_encoder::{Encoder, ImageBuffer, JpegColorType, SamplingFactor};
 use thiserror::Error;
 
 /// JPEG quality of every frame a read returns.
@@ -69,14 +68,55 @@ pub enum JpegError {
     Encoder(String),
 }
 
-/// Encodes NV12 pictures as base64 JPEG, keeping its plane buffers between pictures.
+/// Encodes NV12 pictures as base64 JPEG.
 #[derive(Debug)]
 pub struct JpegEncoder {
     luma_full: [u8; 256],
     chroma_full: [u8; 256],
-    luma: Vec<u8>,
-    blue: Vec<u8>,
-    red: Vec<u8>,
+}
+
+/// An NV12 picture read in place by the encoder, row by row, with the stretch to full range
+/// applied as each row is taken.
+struct Nv12Rows<'a> {
+    width: u16,
+    height: u16,
+    pitch: usize,
+    luma_plane: &'a [u8],
+    chroma_plane: &'a [u8],
+    luma_full: &'a [u8; 256],
+    chroma_full: &'a [u8; 256],
+}
+
+impl ImageBuffer for Nv12Rows<'_> {
+    fn get_jpeg_color_type(&self) -> JpegColorType {
+        JpegColorType::Ycbcr
+    }
+
+    fn width(&self) -> u16 {
+        self.width
+    }
+
+    fn height(&self) -> u16 {
+        self.height
+    }
+
+    fn fill_buffers(&self, row: u16, buffers: &mut [Vec<u8>; 4]) {
+        let width = usize::from(self.width);
+        let row = usize::from(row);
+        let luma = &self.luma_plane[row * self.pitch..][..width];
+        buffers[0].extend(luma.iter().map(|&value| self.luma_full[usize::from(value)]));
+        // Each chroma sample covers a 2x2 block, so it is repeated for both pixels of a pair;
+        // the encoder averages equal samples back to the one value.
+        let chroma = &self.chroma_plane[row / 2 * self.pitch..][..width];
+        for &[blue, red] in chroma.as_chunks::<2>().0 {
+            let (blue, red) = (
+                self.chroma_full[usize::from(blue)],
+                self.chroma_full[usize::from(red)],
+            );
+            buffers[1].extend_from_slice(&[blue, blue]);
+            buffers[2].extend_from_slice(&[red, red]);
+        }
+    }
 }
 
 impl Default for JpegEncoder {
@@ -86,7 +126,7 @@ impl Default for JpegEncoder {
 }
 
 impl JpegEncoder {
-    /// An encoder with empty buffers.
+    /// An encoder.
     pub fn new() -> Self {
         // JPEG (JFIF) stores BT.601 at full range, so video-range samples are stretched:
         // luma 16..235 to 0..255 and chroma 16..240 to 0..255 around 128.
@@ -103,9 +143,6 @@ impl JpegEncoder {
         Self {
             luma_full,
             chroma_full,
-            luma: Vec::new(),
-            blue: Vec::new(),
-            red: Vec::new(),
         }
     }
 
@@ -125,38 +162,34 @@ impl JpegEncoder {
             && picture.pitch >= width
             && picture.data.len() >= picture.needed_bytes();
         if !is_valid {
-            return Err(JpegError::BadPicture {
-                width: picture.width,
-                height: picture.height,
-                pitch: picture.pitch,
-                bytes: picture.data.len(),
-            });
+            return Err(bad_picture(picture));
         }
         let (luma_plane, chroma_plane) = picture.data.split_at(picture.pitch * height);
-        self.luma.clear();
-        for row in luma_plane.chunks(picture.pitch).take(height) {
-            self.luma.extend(
-                row[..width]
-                    .iter()
-                    .map(|&value| self.luma_full[usize::from(value)]),
-            );
-        }
-        self.blue.clear();
-        self.red.clear();
-        for row in chroma_plane.chunks(picture.pitch).take(height / 2) {
-            for &[blue, red] in row[..width].as_chunks::<2>().0 {
-                self.blue.push(self.chroma_full[usize::from(blue)]);
-                self.red.push(self.chroma_full[usize::from(red)]);
-            }
-        }
-        compress_from_yuv_planes(
-            &[&self.luma, &self.blue, &self.red],
-            width,
-            height,
-            Subsampling::S420,
-            JPEG_QUALITY,
-        )
-        .map_err(|error| JpegError::Encoder(error.to_string()))
+        let rows = Nv12Rows {
+            width: u16::try_from(width).map_err(|_| bad_picture(picture))?,
+            height: u16::try_from(height).map_err(|_| bad_picture(picture))?,
+            pitch: picture.pitch,
+            luma_plane,
+            chroma_plane,
+            luma_full: &self.luma_full,
+            chroma_full: &self.chroma_full,
+        };
+        let mut jpeg = Vec::new();
+        let mut encoder = Encoder::new(&mut jpeg, JPEG_QUALITY);
+        encoder.set_sampling_factor(SamplingFactor::R_4_2_0);
+        encoder
+            .encode_image(rows)
+            .map_err(|error| JpegError::Encoder(error.to_string()))?;
+        Ok(jpeg)
+    }
+}
+
+fn bad_picture(picture: &Nv12Picture) -> JpegError {
+    JpegError::BadPicture {
+        width: picture.width,
+        height: picture.height,
+        pitch: picture.pitch,
+        bytes: picture.data.len(),
     }
 }
 
