@@ -12,7 +12,7 @@ import pytest
 from freerun.plugin import handlers, video_file
 from freerun.plugin import probe as probe_module
 from freerun.plugin.budget import Limits
-from freerun.plugin.handlers import NO_LIVE_RECORDING, FileTools
+from freerun.plugin.handlers import NOT_A_FILE, FileTools
 from freerun.plugin.probe import VideoInfo
 from freerun.plugin.process import ProcessTimeoutError
 from freerun.plugin.route import RouteTable
@@ -54,9 +54,9 @@ def test_a_thin_crop_follows_the_display_axes_of_a_rotated_video(
     assert "less than 2 px on a side of the 360x640 frame" in error_of(wide)
 
 
-def test_live_source_without_a_recording_says_what_to_pass(tools: FileTools) -> None:
-    assert error_of(tools.read({"source": "live"})) == NO_LIVE_RECORDING
-    assert error_of(tools.metadata({})) == NO_LIVE_RECORDING
+def test_file_tools_refuse_a_source_that_is_not_a_file(tools: FileTools) -> None:
+    assert error_of(tools.read({"source": "live"})) == NOT_A_FILE
+    assert error_of(tools.metadata({})) == NOT_A_FILE
 
 
 def test_relative_path_is_refused(tools: FileTools) -> None:

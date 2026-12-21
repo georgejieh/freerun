@@ -6,11 +6,10 @@ the payload. The payloads stay base64 text, the form a data URL takes them in.
 """
 
 import json
-from collections.abc import Mapping
 from dataclasses import dataclass
 
 from . import wire
-from .daemon import DaemonClient, DaemonError
+from .daemon import DaemonError
 
 CONTENT_TYPE = "application/x-freerun-read"
 
@@ -72,14 +71,14 @@ class LiveRead:
     ended_by: str | None
 
 
-def _slice(payload: bytes, entry: dict[str, object]) -> str:
+def _slice(payload: memoryview, entry: dict[str, object]) -> str:
     offset, length = entry.get("offset"), entry.get("length")
     if not isinstance(offset, int) or not isinstance(length, int) or offset < 0 or length < 0:
         raise LiveReadError(f"bad payload place {entry!r}")
     if offset + length > len(payload):
         raise LiveReadError(f"payload place {offset}+{length} is past its {len(payload)} bytes")
     try:
-        return payload[offset : offset + length].decode("ascii")
+        return str(payload[offset : offset + length], "ascii")
     except UnicodeDecodeError:
         raise LiveReadError("a payload is not base64 text") from None
 
@@ -106,7 +105,8 @@ def parse_read_blob(blob: wire.Blob) -> LiveRead:
         raise LiveReadError(f"the header is not JSON: {error}") from None
     if not isinstance(header, dict):
         raise LiveReadError("the header is not an object")
-    payload = blob.data[line_end + 1 :]
+    # A view, so each frame's text is copied once, by its decoding.
+    payload = memoryview(blob.data)[line_end + 1 :]
     frames = tuple(
         LiveFrame(
             t_us=_integer(entry, "t_us"),
@@ -147,18 +147,14 @@ def parse_read_blob(blob: wire.Blob) -> LiveRead:
     )
 
 
-def read_live(
-    client: DaemonClient, op: str, args: Mapping[str, object], *, timeout_s: float
-) -> LiveRead:
-    """The result of a `read` or `watch` of the live recording through `client`.
+def to_live_read(answer: dict[str, object] | wire.Blob, op: str) -> LiveRead:
+    """The read in freerund's answer to a `read` or `watch`.
 
-    Raises `DaemonRequestError` for an error response and `DaemonError` for an answer that is
-    not a read result.
+    Raises `DaemonError` for an answer that is not a read result.
     """
-    result = client.request(op, args, timeout_s=timeout_s)
-    if not isinstance(result, wire.Blob):
+    if not isinstance(answer, wire.Blob):
         raise DaemonError(f"freerund answered `{op}` without a read result")
     try:
-        return parse_read_blob(result)
+        return parse_read_blob(answer)
     except LiveReadError as error:
         raise DaemonError(f"freerund's `{op}` result is broken: {error}") from None

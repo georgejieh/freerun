@@ -1,7 +1,7 @@
 manifest_version: 2
 name: freerun
 version: 0.1.0 # x-release-please-version
-description: Lets the agent watch and listen to video files, and later your screen and apps.
+description: Lets the agent watch and listen to video files, your screen and your apps.
 author: George Jieh
 license: MIT
 homepage: https://github.com/georgejieh/freerun
@@ -9,6 +9,11 @@ requires_hermes: ">=1.0.4"
 provides_tools:
   - freerun_metadata
   - freerun_read
+  - freerun_start
+  - freerun_stop
+  - freerun_status
+  - freerun_mark
+  - freerun_watch
 provides_hooks:
   - pre_api_request
   - pre_tool_call
@@ -19,8 +24,12 @@ provides_hooks:
   - post_compaction
   - on_session_finalize
   - on_session_reset
+  - agent_loop_stopped
 config_schema:
   read_size: {type: int, default: 768, description: "Long edge of frames in a read, in pixels (128 to 2000)"}
   read_fps: {type: float, default: 2.0, description: "Frames per second in a read when the model does not choose"}
   max_frames_per_read: {type: int, default: 50, description: "Most frames one read returns, at most 50; a longer range is sampled more sparsely"}
   daemon_path: {type: str, description: "Path of the freerund binary the plugin starts"}
+  capture_fps: {type: int, default: 30, description: "Frames per second a recording captures (1 to 60)"}
+  screen_audio_sources: {type: list, default: [system, mic], description: "Audio a recording of a monitor takes when the agent names none: app, system, mic"}
+  window_audio_sources: {type: list, default: [app], description: "Audio a recording of a window takes when the agent names none: app, system, mic"}

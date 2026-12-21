@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from freerun.plugin import schemas
+from freerun.plugin.daemon import DaemonClient
 from freerun.plugin.registration import TOOLSET, register
 from freerun.plugin.settings import Settings
 
@@ -41,18 +42,48 @@ def test_register_registers_declared_hooks(fake_ctx: object) -> None:
     assert sorted(fake_ctx.hooks) == sorted(manifest()["provides_hooks"])
 
 
-@pytest.mark.parametrize("schema", [schemas.METADATA, schemas.READ])
-def test_every_tool_schema_is_an_object_with_required_fields(schema: dict[str, object]) -> None:
+@pytest.mark.parametrize("schema", schemas.TOOLS, ids=lambda schema: schema["name"])
+def test_every_tool_schema_is_an_object_whose_required_fields_exist(
+    schema: dict[str, object],
+) -> None:
     parameters = schema["parameters"]
     assert parameters["type"] == "object"
-    assert set(parameters["required"]) <= set(parameters["properties"])
+    assert set(parameters.get("required", [])) <= set(parameters["properties"])
     assert schema["description"]
+    for name, field in parameters["properties"].items():
+        assert field.get("description"), name
 
 
 def test_tool_schemas_match_their_names(fake_ctx: object) -> None:
     register(fake_ctx)
     for name, entry in fake_ctx.tools.items():
         assert entry["schema"]["name"] == name
+
+
+def test_registered_handlers_take_the_ids_hermes_passes_and_ask_consent(
+    fake_ctx: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requests: list[str] = []
+
+    class Client:
+        def request(self, op: str, args: object, *, timeout_s: float) -> dict[str, object]:
+            requests.append(op)
+            return {"v": 1, "id": 1, "ok": True, "recording_id": "ab", "duration_us": 1_000_000}
+
+    monkeypatch.setattr(DaemonClient, "attach", lambda settings: Client())
+    register(fake_ctx)
+    stop = fake_ctx.tools["freerun_stop"]["handler"]
+    # Hermes passes these keyword arguments to every tool handler (tools/calls.py).
+    ids = {"task_id": "t", "session_id": "s1", "conversation_id": "c1", "user_task": None}
+    assert json.loads(stop({}, **ids))["code"] == "consent_required"
+    hook_ids = {"session_id": "s1", "conversation_id": "c1", "tool_call_id": "call-1"}
+    asked = fake_ctx.hooks["pre_tool_call"](tool_name="freerun_start", args={}, **hook_ids)
+    assert asked["action"] == "approve"
+    fake_ctx.hooks["on_tool_start"](tool_name="freerun_start", **hook_ids)
+    assert json.loads(stop({}, **ids)) == {"recording_id": "ab", "duration_s": 1.0}
+    other = {**ids, "session_id": "s2", "conversation_id": "c2"}
+    assert json.loads(stop({}, **other))["code"] == "consent_required"
+    assert requests == ["stop"]
 
 
 def test_register_reads_settings(fake_ctx: object) -> None:

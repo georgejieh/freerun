@@ -63,3 +63,24 @@ def test_settings_read_a_daemon_path_as_text(caplog: pytest.LogCaptureFixture) -
         for value in ("", "  ", 5, True):
             assert Settings.from_mapping({"daemon_path": value}).daemon_path is None
     assert "daemon_path=5 is not a path" in caplog.text
+
+
+def test_live_settings_defaults() -> None:
+    settings = Settings()
+    assert settings.capture_fps == 30
+    assert settings.screen_audio_sources == ("system", "mic")
+    assert settings.window_audio_sources == ("app",)
+
+
+def test_audio_source_settings_take_lists_of_known_sources(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    settings = Settings.from_mapping(
+        {"screen_audio_sources": ["mic", "mic", "system"], "window_audio_sources": []}
+    )
+    assert settings.screen_audio_sources == ("mic", "system")
+    assert settings.window_audio_sources == ()
+    with caplog.at_level(logging.WARNING):
+        refused = Settings.from_mapping({"screen_audio_sources": ["speakers"]})
+    assert refused.screen_audio_sources == ("system", "mic")
+    assert "is not a list of app, system, mic" in caplog.text

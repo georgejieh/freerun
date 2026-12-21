@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from freerun.plugin import daemon, wire
 from freerun.plugin.daemon import DaemonClient, DaemonError, DaemonInfo, DaemonRequestError
-from freerun.plugin.live_read import CONTENT_TYPE, LiveReadError, parse_read_blob, read_live
+from freerun.plugin.live_read import CONTENT_TYPE, LiveReadError, parse_read_blob, to_live_read
 from freerun.plugin.settings import Settings
 
 Answer = Callable[[dict[str, object]], list[wire.Control | wire.Chunk]]
@@ -141,7 +141,7 @@ def client_on(pipe: FakePipe, tmp_path: Path) -> DaemonClient:
     return client
 
 
-def test_read_live_returns_the_parsed_blob_through_the_pipe(tmp_path: Path) -> None:
+def test_a_read_answer_through_the_pipe_becomes_a_live_read(tmp_path: Path) -> None:
     # A payload over one chunk, so the client joins chunks.
     big_jpeg = base64.b64encode(bytes(300_000)).decode()
     header_line, _ = read_blob_data().split(b"\n", 1)
@@ -152,7 +152,8 @@ def test_read_live_returns_the_parsed_blob_through_the_pipe(tmp_path: Path) -> N
     data = json.dumps(header).encode() + b"\n" + big_jpeg.encode()
     pipe = FakePipe(lambda request: blob_messages(int(request["id"]), data))
     client = client_on(pipe, tmp_path)
-    result = read_live(client, "read", {"since": "last_mark", "fps": 2}, timeout_s=5.0)
+    answer = client.request("read", {"since": "last_mark", "fps": 2}, timeout_s=5.0)
+    result = to_live_read(answer, "read")
     assert result.frames[0].jpeg_b64 == big_jpeg
     assert result.audio is None
     assert pipe.requests[0]["op"] == "read"
@@ -160,24 +161,24 @@ def test_read_live_returns_the_parsed_blob_through_the_pipe(tmp_path: Path) -> N
     assert "request_key" not in pipe.requests[0]
 
 
-def test_read_live_raises_the_daemon_error(tmp_path: Path) -> None:
+def test_a_read_error_answer_raises_the_daemon_error(tmp_path: Path) -> None:
     def refuse(request: dict[str, object]) -> list[wire.Control | wire.Chunk]:
         error = {"code": "not_recording", "message": "no recording is running"}
         return [wire.Control({"v": 1, "id": request["id"], "ok": False, "error": error})]
 
     client = client_on(FakePipe(refuse), tmp_path)
     with pytest.raises(DaemonRequestError) as raised:
-        read_live(client, "watch", {"seconds": 1, "fps": 2}, timeout_s=5.0)
+        client.request("watch", {"seconds": 1, "fps": 2}, timeout_s=5.0)
     assert raised.value.code == "not_recording"
 
 
-def test_read_live_refuses_a_control_answer(tmp_path: Path) -> None:
+def test_a_control_answer_to_a_read_is_refused(tmp_path: Path) -> None:
     def control(request: dict[str, object]) -> list[wire.Control | wire.Chunk]:
         return [wire.Control({"v": 1, "id": request["id"], "ok": True})]
 
     client = client_on(FakePipe(control), tmp_path)
     with pytest.raises(DaemonError, match="without a read result"):
-        read_live(client, "read", {"start_us": 0, "fps": 1}, timeout_s=5.0)
+        to_live_read(client.request("read", {"start_us": 0, "fps": 1}, timeout_s=5.0), "read")
 
 
 def test_marks_and_action_events_carry_a_request_key(tmp_path: Path) -> None:
