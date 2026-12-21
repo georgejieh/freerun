@@ -24,7 +24,7 @@ use crate::timeline::Timeline;
 const LATENCIES_KEPT: usize = 4_096;
 
 /// How a recording runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordOptions {
     /// How capture runs.
     pub capture: CaptureOptions,
@@ -157,7 +157,7 @@ impl Recorder {
             ring_refusals: AtomicU64::new(0),
             has_ended: AtomicBool::new(false),
         });
-        let capture = Capture::start(target, options.capture, clock, {
+        let capture = Capture::start(target, options.capture.clone(), clock, {
             let shared = Arc::clone(&shared);
             move |gpu: &Gpu, info: &CaptureInfo| make_sink(gpu, info, options, shared)
         })?;

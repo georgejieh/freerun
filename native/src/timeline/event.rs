@@ -182,7 +182,7 @@ fn capture_fields(kind: CaptureEventKind, fields: &mut Map<String, Value>) {
             fields.insert("width".into(), json!(size.width));
             fields.insert("height".into(), json!(size.height));
         }
-        CaptureEventKind::ExcludedWindows(count) => {
+        CaptureEventKind::ExcludedWindows(count) | CaptureEventKind::BlackedOut(count) => {
             fields.insert("windows".into(), json!(count));
         }
         CaptureEventKind::Resumed => {}

@@ -6,6 +6,7 @@ pub mod change;
 pub mod clip;
 pub mod clock;
 pub mod encoder;
+pub mod exclusion;
 pub mod h264;
 pub mod hot;
 pub mod jpeg;
