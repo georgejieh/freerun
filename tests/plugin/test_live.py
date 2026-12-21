@@ -16,7 +16,7 @@ from freerun.plugin.results import JPEG_DATA_URL_PREFIX, LIVE_UNTRUSTED_NOTE
 from freerun.plugin.route import RouteTable
 from freerun.plugin.settings import Settings
 from freerun.plugin.window_target import Window
-from live_fakes import WAV, FakeClient, LocalTurn, jpeg_b64, read_blob
+from live_fakes import WAV, FakeClient, LocalTurn, approve, jpeg_b64, read_blob
 
 CONVERSATION = "conversation-1"
 SESSION = "session-1"
@@ -51,7 +51,7 @@ class Fixture:
         self.tools = LiveTools(settings, self.routes, Limits(), self.consent, attach=attach)
 
     def grant(self) -> None:
-        self.consent.grant(CONVERSATION, SESSION)
+        approve(self.consent, CONVERSATION, SESSION)
 
     def codex(self) -> None:
         self.routes.on_pre_api_request(session_id=SESSION, provider="openai-codex")
@@ -109,16 +109,16 @@ def test_an_approved_conversation_reaches_freerund(live: Fixture, tool: str) -> 
 
 def test_a_grant_made_by_session_id_alone_moves_to_the_conversation(live: Fixture) -> None:
     granted = fixture_with({})
-    granted.consent.grant("", SESSION)
+    approve(granted.consent, "", SESSION)
     granted.tools.stop({}, **IDS)
     assert granted.client.ops() == ["stop"]
 
 
 def test_a_subagent_may_read_but_not_start() -> None:
-    child = Fixture(
-        FakeClient({"status": {"recording": False}}), Settings(), LocalTurn(delegated=True)
-    )
+    turn = LocalTurn()
+    child = Fixture(FakeClient({"status": {"recording": False}}), Settings(), turn)
     child.grant()
+    turn.delegated = True
     assert error_of(child.tools.start({}, **IDS))["error"] == NOT_MAIN_AGENT
     assert error_of(child.tools.status({}, **IDS)) == {"recording": False}
 
@@ -134,6 +134,10 @@ def test_start_records_the_screen_with_the_screen_audio_by_default(live: Fixture
         "target": "screen",
         "audio_sources": ["system", "mic"],
         "fps": 30,
+        "hotkey_mark": "ctrl+alt+m",
+        "hotkey_stop": "ctrl+alt+shift+x",
+        "stop_on_double_esc": False,
+        "excluded_apps": [],
     }
     assert result["target"] == "monitor 0 (1920x1080)"
     assert result["note"] == START_NOTE
@@ -155,11 +159,29 @@ def test_start_takes_the_audio_sources_asked_for_and_the_capture_rate_setting() 
     granted = fixture_with({}, capture_fps=90, window_audio_sources=("system",))
     granted.grant()
     granted.tools.start({"target": "window:0x10", "audio_sources": []}, **IDS)
-    assert granted.client.args_of("start") == {
+    args = granted.client.args_of("start")
+    assert {key: args[key] for key in ("target", "audio_sources", "fps")} == {
         "target": "window:0x10",
         "audio_sources": [],
         "fps": 60,
     }
+
+
+def test_start_passes_the_hotkeys_double_esc_and_excluded_apps_settings() -> None:
+    granted = fixture_with(
+        {},
+        hotkey_mark="alt+shift+f9",
+        hotkey_stop="",
+        stop_on_double_esc=True,
+        excluded_apps=("keepassxc.exe",),
+    )
+    granted.grant()
+    granted.tools.start({}, **IDS)
+    args = granted.client.args_of("start")
+    assert args["hotkey_mark"] == "alt+shift+f9"
+    assert args["hotkey_stop"] == ""
+    assert args["stop_on_double_esc"] is True
+    assert args["excluded_apps"] == ["keepassxc.exe"]
 
 
 def test_start_refuses_unknown_audio_sources_before_freerund(live: Fixture) -> None:

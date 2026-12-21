@@ -24,6 +24,7 @@ TRUE = frozenset({"1", "true", "yes", "on"})
 LOCAL_SURFACES = frozenset({"cli", "tui", "desktop", "acp"})
 PERSON_SOURCES = frozenset({"cli", "tui", "gui", "acp", "oneshot"})
 COMMAND_SURFACE = "local"
+COMMAND_PLATFORMS = LOCAL_SURFACES | PERSON_SOURCES | {COMMAND_SURFACE}
 MAX_ENTRIES = 256
 NOT_HERE = (
     "freerun records only from a session a person opened on this computer (the CLI, TUI, "
@@ -36,11 +37,22 @@ NOT_MAIN_AGENT = (
 )
 OTHER_PROMPT = (
     "Another plugin's approval prompt was shown for this call instead of freerun's, so freerun "
-    "is not approved. Do not retry; ask the user to type /freerun start."
+    "is not approved. Do not retry on your own; ask the user whether to call freerun_start "
+    "again."
 )
 CONSENT_REQUIRED = (
     "freerun has not been approved in this conversation. Call freerun_start yourself so the "
-    "user is asked, or ask the user to type /freerun start."
+    "user is asked."
+)
+COMMAND_NOT_APPROVED = (
+    "freerun is not approved in this conversation. Ask the agent to record your screen and "
+    "approve freerun's prompt; /freerun works here after that."
+)
+START_FROM_CONVERSATION = (
+    "/freerun start cannot approve recording: Hermes runs a slash command that /loop replays "
+    "the same way as one you typed, so freerun cannot tell that a person asked. Start freerun "
+    "from the conversation: ask the agent to record your screen and approve freerun's prompt. "
+    "After that, /freerun start works in this conversation."
 )
 
 
@@ -230,25 +242,24 @@ class Consent:
         """
         self._end(old_session_id)
 
-    def grant(self, conversation_id: str, session_id: str) -> None:
-        """Approve the running local conversation; `/freerun start` calls this.
+    def command_refusal(self, session_id: str, platform: str) -> str | None:
+        """Why `/freerun` may not act for the session it ran in, or None.
 
-        The gateway runs a slash command typed in a local client under the surface `local`, with
-        no launch policy bound.
+        A command runs outside any turn, so Hermes binds no launch label for it, and the
+        session's surface is `local` or empty for a local session. The command is taken as local
+        when the platform Hermes passes to command handlers is a local client's, and the session
+        must hold the grant the tools need. A command never grants: Hermes runs a command that
+        `/loop` replays exactly as one a person typed.
         """
-        command = (
-            self._turn.session_surface() == COMMAND_SURFACE
-            and not self._turn.session_source()
-            and not self._cron()
-        )
-        if not command and self.not_local():
-            raise ValueError(NOT_HERE)
+        if self._cron() or platform not in COMMAND_PLATFORMS:
+            return NOT_HERE
+        surface = self._turn.session_surface()
+        if surface and surface not in COMMAND_PLATFORMS:
+            return NOT_HERE
         with self._lock:
-            conversation = self._conversation(conversation_id, session_id)
-            if not conversation:
-                raise ValueError("a grant needs a conversation or session id")
-            self._other_prompt.pop(conversation, None)
-            remember(self._grants, conversation)
+            if session_id and self._conversation("", session_id) in self._grants:
+                return None
+        return COMMAND_NOT_APPROVED
 
     def refusal(self, conversation_id: str, session_id: str) -> str | None:
         """The tool error for a capture without approval, or None when it may start.

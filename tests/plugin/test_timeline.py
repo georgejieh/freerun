@@ -91,3 +91,29 @@ def test_actions_show_their_delivery_and_cursor_taken_gets_its_own_line() -> Non
         "ended at 1.40 s (background).",
         "Foreground input took the user's cursor and focus at: 1.00 s (computer_use click).",
     ]
+
+
+def test_user_events_and_blacked_out_windows_get_their_lines() -> None:
+    answer = {
+        "events": [
+            {"t_us": 0, "kind": "hotkey_failed", "action": "stop", "keys": "ctrl+alt+shift+x"},
+            {"t_us": 300_000, "kind": "capture_blacked_out", "windows": 2},
+            {"t_us": 1_000_000, "kind": "user_active"},
+            {"t_us": 4_000_000, "kind": "user_stop", "trigger": "double_esc"},
+        ]
+    }
+    events = parse_events(answer)
+    assert events[0] == TimelineEvent(0, "hotkey_failed", action="stop", keys="ctrl+alt+shift+x")
+    assert events[3].trigger == "double_esc"
+    assert timeline_lines(events) == [
+        "The user: stop hotkey ctrl+alt+shift+x could not be registered at 0.00 s; input after "
+        "a pause at 1.00 s; stopped the recording with two Esc presses at 4.00 s.",
+        "Capture: 2 windows of excluded apps blacked out from 0.30 s.",
+    ]
+
+
+def test_a_hotkey_stop_is_named_as_such() -> None:
+    events = (TimelineEvent(2_000_000, "user_stop", trigger="hotkey"),)
+    assert timeline_lines(events) == [
+        "The user: stopped the recording with the stop hotkey at 2.00 s."
+    ]

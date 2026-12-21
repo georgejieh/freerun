@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 import pytest
 from freerun.plugin.consent import (
+    COMMAND_NOT_APPROVED,
     CONSENT_REQUIRED,
     NOT_HERE,
     NOT_MAIN_AGENT,
@@ -226,9 +227,10 @@ def test_another_plugins_prompt_does_not_grant_and_says_so(host: Host) -> None:
     host.other_plugin_rule = "guard"
     assert error(host.start("s1", "c1")) == OTHER_PROMPT
     assert host.gate.prompts == ["other"]
-    host.consent.grant("", "s1")
+    assert error(host.handler("", "s1")) == OTHER_PROMPT
     host.other_plugin_rule = None
     assert host.start("s1", "c2") == "started"
+    assert host.gate.prompts == ["other", PROMPT]
 
 
 def test_dispatch_without_a_grant_is_refused(host: Host) -> None:
@@ -264,10 +266,10 @@ def test_a_session_id_alone_finds_its_conversation_after_compression(host: Host)
 
 
 def test_a_grant_by_session_id_moves_to_its_conversation(host: Host) -> None:
-    host.consent.grant("", "tip")
+    assert host.start("tip", "c0") == "started"
     assert host.handler("root", "tip") == "started"
     assert host.start("tip", "c1", conversation_id="root") == "started"
-    assert host.gate.prompts == []
+    assert host.gate.prompts == [PROMPT]
 
 
 @pytest.mark.parametrize(
@@ -294,8 +296,6 @@ def test_only_local_sessions_a_person_opened_can_start(turn: Turn) -> None:
     host.gate.yolo = True
     assert host.start("s1", "c1") == NOT_HERE
     assert error(host.handler("", "s1")) == NOT_HERE
-    with pytest.raises(ValueError, match="only from a session"):
-        host.consent.grant("", "s1")
     assert host.captures == []
 
 
@@ -329,31 +329,43 @@ def test_subagents_and_forks_cannot_start(turn: Turn) -> None:
     assert error(host.handler("", "s1")) == NOT_MAIN_AGENT
 
 
-def test_user_command_grants_directly(host: Host) -> None:
-    host.consent.grant("", "s1")
-    assert host.start("s1", "c1") == "started"
-    assert host.gate.prompts == []
+def test_a_command_needs_the_conversations_grant(host: Host) -> None:
+    assert host.consent.command_refusal("s1", "cli") == COMMAND_NOT_APPROVED
+    host.start("s1", "c1", conversation_id="conv")
+    assert host.consent.command_refusal("s1", "cli") is None
+    assert host.consent.command_refusal("s2", "cli") == COMMAND_NOT_APPROVED
+    assert host.consent.command_refusal("", "cli") == COMMAND_NOT_APPROVED
 
 
-def test_user_command_grants_from_the_local_command_surface() -> None:
-    host = Host(turn=Turn(surface="local", source=""))
-    host.consent.grant("", "s1")
-    host.consent._turn = Turn()
-    assert host.start("s1", "c1") == "started"
-    assert host.gate.prompts == []
+@pytest.mark.parametrize("platform", ["cli", "tui", "desktop", "acp", "local"])
+def test_a_command_from_a_local_client_acts_on_the_grant(host: Host, platform: str) -> None:
+    host.start("s1", "c1")
+    host.consent._turn = Turn(surface="local", source="")
+    assert host.consent.command_refusal("s1", platform) is None
 
 
 @pytest.mark.parametrize(
-    "turn",
+    ("platform", "turn"),
     [
-        Turn(surface="telegram", source=""),
-        Turn(surface="local", source="kanban"),
-        Turn(cron=object()),
+        ("telegram", Turn(surface="", source="")),
+        ("discord", Turn(surface="", source="")),
+        ("", Turn(surface="", source="")),
+        ("cli", Turn(surface="telegram", source="")),
+        ("cli", Turn(cron=object())),
     ],
 )
-def test_user_command_is_refused_outside_local_sessions(turn: Turn) -> None:
-    with pytest.raises(ValueError, match="only from a session"):
-        Host(turn=turn).consent.grant("", "s1")
+def test_a_command_outside_local_sessions_is_refused(host: Host, platform: str, turn: Turn) -> None:
+    host.start("s1", "c1")
+    host.consent._turn = turn
+    assert host.consent.command_refusal("s1", platform) == NOT_HERE
+
+
+def test_a_command_in_a_scheduled_job_is_refused(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host.start("s1", "c1")
+    monkeypatch.setenv("HERMES_CRON_SESSION", "1")
+    assert host.consent.command_refusal("s1", "cli") == NOT_HERE
 
 
 def test_reading_needs_the_conversations_grant(host: Host) -> None:
@@ -364,8 +376,9 @@ def test_reading_needs_the_conversations_grant(host: Host) -> None:
 
 @pytest.mark.parametrize("turn", [Turn(delegated=True), Turn(fork="background_review")])
 def test_subagents_and_forks_may_read(turn: Turn) -> None:
-    host = Host(turn=turn)
-    host.consent.grant("conv", "s1")
+    host = Host()
+    host.start("s1", "c1", conversation_id="conv")
+    host.consent._turn = turn
     assert host.consent.read_refusal("conv", "s2") is None
 
 
@@ -374,14 +387,14 @@ def test_subagents_and_forks_may_read(turn: Turn) -> None:
 )
 def test_reading_is_refused_outside_local_sessions(turn: Turn) -> None:
     host = Host()
-    host.consent.grant("conv", "s1")
+    host.start("s1", "c1", conversation_id="conv")
     host.consent._turn = turn
     assert error(host.consent.read_refusal("conv", "s1")) == NOT_HERE
 
 
 def test_a_grant_needs_an_id(host: Host) -> None:
-    with pytest.raises(ValueError, match="id"):
-        host.consent.grant("", "")
+    assert code(host.start("", "c1")) == "consent_required"
+    assert host.gate.prompts == []
     assert code(host.handler("", "")) == "consent_required"
 
 

@@ -27,7 +27,7 @@ from freerun.plugin.offers import NOT_OFFERED, ToolOffers
 from freerun.plugin.registration import register
 from freerun.plugin.route import RouteTable
 from freerun.plugin.settings import Settings
-from live_fakes import FakeClient, LocalTurn, read_blob
+from live_fakes import FakeClient, LocalTurn, approve, read_blob
 
 CONVERSATION = "conversation-1"
 SESSION = "session-1"
@@ -112,7 +112,7 @@ class Fixture:
         return self.computer_use_result
 
     def grant(self) -> None:
-        self.consent.grant(CONVERSATION, SESSION)
+        approve(self.consent, CONVERSATION, SESSION)
 
     def attach(self) -> None:
         self.live.request("status", {}, 1.0)
@@ -539,7 +539,7 @@ class GoneDaemon:
         monkeypatch.setattr(daemon, "spawn_daemon", spawn)
         monkeypatch.setattr(daemon, "ensure_daemon", install)
         self.consent = Consent(LocalTurn())
-        self.consent.grant(CONVERSATION, SESSION)
+        approve(self.consent, CONVERSATION, SESSION)
         self.routes = RouteTable()
         self.live = LiveTools(
             Settings(), self.routes, Limits(), self.consent, attach=lambda _: self.client

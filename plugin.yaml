@@ -38,3 +38,7 @@ config_schema:
   screen_audio_sources: {type: list, default: [system, mic], description: "Audio a recording of a monitor takes when the agent names none: app, system, mic"}
   window_audio_sources: {type: list, default: [app], description: "Audio a recording of a window takes when the agent names none: app, system, mic"}
   guard_screen_search: {type: bool, default: true, description: "Block a web search typed into a browser through computer_use while a web search tool is offered"}
+  hotkey_mark: {type: str, default: "ctrl+alt+m", description: "Global hotkey that marks the recording while one runs; empty turns it off. Ctrl or Alt is required; F12 is refused"}
+  hotkey_stop: {type: str, default: "ctrl+alt+shift+x", description: "Global hotkey that stops the recording while one runs; empty turns it off"}
+  stop_on_double_esc: {type: bool, default: false, description: "Stop the recording when Esc is pressed twice within 400 ms"}
+  excluded_apps: {type: list, default: [], description: "Executable file names, such as 1Password.exe, whose windows are blacked out in screen recordings and cannot be recorded"}
