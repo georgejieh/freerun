@@ -114,5 +114,5 @@ def _seconds(value: object) -> float | None:
     """A time from ffprobe's JSON, which writes N/A or nothing when there is none."""
     try:
         return float(value)
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         return None

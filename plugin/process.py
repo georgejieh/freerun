@@ -92,7 +92,7 @@ class ChildProcess:
                     self._is_over_limit = True
                     self._kill()
                     return
-        except OSError, ValueError:
+        except (OSError, ValueError):
             return
 
     def _read_stderr(self) -> None:
@@ -104,7 +104,7 @@ class ChildProcess:
                     with self._stderr_changed:
                         self._stderr += chunk
                         self._stderr_changed.notify_all()
-        except OSError, ValueError:
+        except (OSError, ValueError):
             pass
         finally:
             with self._stderr_changed:
@@ -278,7 +278,7 @@ def run(
     return job.finish(deadline_s)
 
 
-def _start(command: list[str]) -> tuple[subprocess.Popen[bytes], Job | None]:
+def _start(command: list[str]) -> "tuple[subprocess.Popen[bytes], Job | None]":
     """Start `command` with piped output, in a job object on Windows and a new session elsewhere.
 
     Returns the process and its job on Windows; elsewhere the job is None and the process group
@@ -295,7 +295,7 @@ def _start(command: list[str]) -> tuple[subprocess.Popen[bytes], Job | None]:
     return subprocess.Popen(command, start_new_session=True, **options), None
 
 
-def _kill_tree(process: subprocess.Popen[bytes], job: Job | None) -> None:
+def _kill_tree(process: subprocess.Popen[bytes], job: "Job | None") -> None:
     """Kill every process in `job`, or in the process group of `process` when it is None."""
     if job is not None:
         job.terminate()

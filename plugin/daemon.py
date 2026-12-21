@@ -78,11 +78,11 @@ class DaemonInfo:
     key: bytes
 
     @classmethod
-    def read(cls, runtime_dir: Path) -> DaemonInfo | None:
+    def read(cls, runtime_dir: Path) -> "DaemonInfo | None":
         """The info in `runtime_dir`, or None when it is missing or malformed."""
         try:
             fields = json.loads((runtime_dir / INFO_FILE).read_bytes())
-        except OSError, ValueError:
+        except (OSError, ValueError):
             return None
         if not isinstance(fields, dict):
             return None
@@ -214,7 +214,7 @@ class PendingRequest:
     """A request that has been sent; `wait` returns its response."""
 
     def __init__(
-        self, client: DaemonClient, channel: _Channel, op: str, request_id: int, deadline: float
+        self, client: "DaemonClient", channel: _Channel, op: str, request_id: int, deadline: float
     ) -> None:
         self.op = op
         self.id = request_id
@@ -258,7 +258,7 @@ class DaemonClient:
         self.spawned: list[SpawnedDaemon] = []
 
     @classmethod
-    def attach(cls, settings: Settings, *, runtime_dir: Path | None = None) -> DaemonClient:
+    def attach(cls, settings: Settings, *, runtime_dir: Path | None = None) -> "DaemonClient":
         """A client attached to the running daemon, or to one it starts.
 
         `runtime_dir` defaults to the per-user runtime folder. Raises `DaemonUnsupported` off
@@ -372,7 +372,7 @@ class DaemonClient:
         """A channel to the daemon `info` describes, or None when it is gone or is retired."""
         try:
             connection = daemon_pipe.open_pipe(info.endpoint, deadline)
-        except DaemonGone, TimeoutError:
+        except (DaemonGone, TimeoutError):
             return None
         try:
             handshake_deadline = min(deadline, time.monotonic() + HANDSHAKE_TIMEOUT_S)
@@ -383,7 +383,7 @@ class DaemonClient:
             logger.info("freerund speaks protocol %r; restarting it", hello.get("protocol"))
             retired.add(info.endpoint)
             daemon_pipe.retire(connection, f"{self._token}-retire", deadline)
-        except DaemonGone, TimeoutError, wire.WireError:
+        except (DaemonGone, TimeoutError, wire.WireError):
             connection.close()
             return None
         except BaseException:

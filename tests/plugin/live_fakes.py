@@ -5,6 +5,7 @@ import json
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TypeAlias
 
 from freerun.plugin import wire
 from freerun.plugin.daemon import DaemonError
@@ -12,7 +13,9 @@ from freerun.plugin.live_read import CONTENT_TYPE
 
 WAV = base64.b64encode(b"RIFF....WAVEfmt " + bytes(64)).decode()
 
-type Answer = dict[str, object] | wire.Blob | DaemonError | Callable[[dict[str, object]], object]
+Answer: TypeAlias = (
+    dict[str, object] | wire.Blob | DaemonError | Callable[[dict[str, object]], object]
+)
 
 
 def jpeg_b64(index: int, size: int = 32) -> str:

@@ -4,7 +4,7 @@ How to set up, check and contribute to freerun. The rules for the code are in [C
 
 ## Setup
 
-You need Python 3.14 (the version Hermes Agent runs), Git, and ffmpeg 5.1 or later on your path or bundled with Hermes. Work on the native daemon also needs Rust through `rustup` and `cargo-deny` (`cargo install cargo-deny --locked`); `native/rust-toolchain.toml` picks the toolchain, and on Windows that is the MSVC one. Reads of MJPEG and other intra-only video are faster with ffmpeg 7.0 or later, which can drop unpicked frames before decoding them; older versions decode every frame. The H.264 test fixtures, which `scripts/make_fixtures.py` names, need an ffmpeg build with libx264.
+The plugin needs Python 3.11 or later and runs on 3.11 through 3.14, the versions Hermes Agent supports. The development checks run on Python 3.14; CI also runs the tests on 3.11. You need Python 3.14, Git, and ffmpeg 5.1 or later on your path or bundled with Hermes. Work on the native daemon also needs Rust through `rustup` and `cargo-deny` (`cargo install cargo-deny --locked`); `native/rust-toolchain.toml` picks the toolchain, and on Windows that is the MSVC one. Reads of MJPEG and other intra-only video are faster with ffmpeg 7.0 or later, which can drop unpicked frames before decoding them; older versions decode every frame. The H.264 test fixtures, which `scripts/make_fixtures.py` names, need an ffmpeg build with libx264.
 
 ```bash
 python -m venv .venv

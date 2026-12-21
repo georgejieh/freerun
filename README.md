@@ -41,6 +41,7 @@ The plugin adds these tools and two skills:
 ## Requirements
 
 - Hermes Agent (tested with 1.0.4) and a model that accepts image input. Sound needs a model that also accepts audio input, such as GPT-6.3 Astra through a ChatGPT sign-in.
+- Python 3.11 or later, as Hermes Agent requires.
 - `ffmpeg` and `ffprobe` 5.1 or later on `PATH`. ffmpeg 7.0 or later reads the intra-only video that Godot records (MJPEG) fastest, because it can skip the frames a read does not pick before decoding them.
 - Windows 10 version 2004 or later first; macOS and Linux later.
 

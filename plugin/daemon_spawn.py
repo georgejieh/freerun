@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from typing import TypeAlias
 
 from .daemon_pipe import DaemonError
 
@@ -23,7 +24,7 @@ EXIT_WAIT_S = 2.0
 # Pause after a serve found the lock held, so the daemon holding it can write daemon.json.
 LOCK_HELD_PAUSE_S = 0.05
 
-type SpawnedDaemon = subprocess.Popen[bytes]
+SpawnedDaemon: TypeAlias = subprocess.Popen[bytes]
 
 
 def minimal_environment() -> dict[str, str]:

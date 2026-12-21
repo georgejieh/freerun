@@ -149,7 +149,7 @@ def start_in_job(command: list[str], **options: object) -> tuple[subprocess.Pope
                 raise OSError(f"NtResumeProcess failed with status {status & 0xFFFFFFFF:#010x}")
         finally:
             _close_handle(handle)
-    except OSError, ValueError:
+    except (OSError, ValueError):
         _discard(process)
         if job is not None:
             job.close()

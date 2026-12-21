@@ -61,8 +61,8 @@ The checks in the first section run locally and in CI. They catch mistakes a rev
 
 ## Python
 
-- Code targets Python 3.14, the version Hermes runs, and follows the Google style guide.
-- `from __future__ import annotations` is not needed on 3.14; do not add it.
+- The plugin and everything it imports run on Python 3.11 through 3.14, the versions Hermes supports, so they use no syntax or standard-library call newer than 3.11 (no `type` statements, no `except A, B:` without parentheses, no `math.sumprod`). Annotations are evaluated when the function is defined on 3.11, so an annotation that names a class not yet defined, or subscripts a type that is not generic on 3.11 such as `array.array`, is written as a string. Code follows the Google style guide.
+- `from __future__ import annotations` is not used.
 - Every signature is annotated on the `def` line. No type comments.
 - `logging.getLogger(__name__)` for diagnostics; never `print` outside scripts.
 - Exceptions: raise the narrowest built-in or a small freerun class; a tool handler turns them into a tool error the model can read and act on.
