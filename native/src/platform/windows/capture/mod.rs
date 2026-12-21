@@ -129,6 +129,11 @@ pub trait FrameSink {
     fn frame(&mut self, gpu: &Gpu, frame: ScaledFrame<'_>);
     /// Takes one capture event.
     fn event(&mut self, event: CaptureEvent);
+    /// Whether the sink can take no more frames, as when its encoder failed. Capture then ends
+    /// at the next tick; the sink reports why.
+    fn is_closed(&self) -> bool {
+        false
+    }
 }
 
 /// What a capture failed at.

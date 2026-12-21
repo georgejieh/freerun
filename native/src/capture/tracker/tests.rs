@@ -231,4 +231,5 @@ fn event_names_match_the_timeline() {
     );
     assert_eq!(PauseReason::DisplayChange.as_str(), "display_change");
     assert_eq!(EndReason::SourceFailed.as_str(), "source_failed");
+    assert_eq!(EndReason::EncoderFailed.as_str(), "encoder_failed");
 }

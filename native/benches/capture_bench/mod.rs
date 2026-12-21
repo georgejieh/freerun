@@ -1,6 +1,8 @@
-//! The Windows cases of the capture bench.
+//! The Windows cases of the capture bench: capture alone into a counting sink, and recording,
+//! where capture feeds the encoder and the encoder the hot tier.
 
 mod ffplay;
+mod record;
 
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -19,7 +21,7 @@ use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows::Win32::System::WindowsProgramming::QueryProcessCycleTime;
 
 /// Time capture runs before measuring starts.
-const WARMUP: Duration = Duration::from_secs(2);
+pub(super) const WARMUP: Duration = Duration::from_secs(2);
 const DEFAULT_SECONDS: u64 = 10;
 const SCORE_RUNS: usize = 20_000;
 
@@ -63,24 +65,26 @@ pub fn main() -> ExitCode {
     }
     score_cost();
     let mut failed = false;
-    failed |= case(
-        "monitor, duplication, still desktop",
-        CaptureTarget::Monitor(0),
-        Some(SourceMethod::Dxgi),
-        measure,
-        cycles_per_second,
-    )
-    .is_err();
+    let monitor = CaptureTarget::Monitor(0);
+    let dxgi = Some(SourceMethod::Dxgi);
+    let still = "monitor, duplication, still desktop";
+    failed |= case(still, monitor, dxgi, measure, cycles_per_second).is_err();
+    failed |= record::case(still, monitor, dxgi, false, measure, cycles_per_second).is_err();
     match ffplay::Player::full_screen() {
         Ok(player) => {
-            failed |= case(
-                "monitor, duplication, full-motion video",
-                CaptureTarget::Monitor(0),
-                Some(SourceMethod::Dxgi),
-                measure,
-                cycles_per_second,
-            )
-            .is_err();
+            let video = "monitor, duplication, full-motion video";
+            failed |= case(video, monitor, dxgi, measure, cycles_per_second).is_err();
+            for force_software in [false, true] {
+                failed |= record::case(
+                    video,
+                    monitor,
+                    dxgi,
+                    force_software,
+                    measure,
+                    cycles_per_second,
+                )
+                .is_err();
+            }
             failed |= case(
                 "monitor, graphics capture, full-motion video",
                 CaptureTarget::Monitor(0),
@@ -95,14 +99,11 @@ pub fn main() -> ExitCode {
     }
     match ffplay::Player::windowed() {
         Ok(player) => {
-            failed |= case(
-                "1280x720 window, graphics capture, full-motion video",
-                CaptureTarget::Window(player.window()),
-                None,
-                measure,
-                cycles_per_second,
-            )
-            .is_err();
+            let window = "1280x720 window, graphics capture, full-motion video";
+            let target = CaptureTarget::Window(player.window());
+            failed |= case(window, target, None, measure, cycles_per_second).is_err();
+            failed |=
+                record::case(window, target, None, false, measure, cycles_per_second).is_err();
             drop(player);
         }
         Err(error) => println!("full-motion window case left out: {error}"),
@@ -178,10 +179,7 @@ fn case(
     let cpu = process_cpu().saturating_sub(cpu_before);
     let cycles = process_cycles().saturating_sub(cycles_before);
     let wall = started.elapsed();
-    let cycle_share = cycles_per_second.map_or_else(
-        || "not measured".to_string(),
-        |rate| format!("{:.1}%", cycles as f64 / rate / wall.as_secs_f64() * 100.0),
-    );
+    let cycle_share = cycle_share(cycles, wall, cycles_per_second);
     let info = *capture.info();
     let _ = capture.stop();
     let Ok(mut seen) = seen.lock() else {
@@ -211,8 +209,16 @@ fn case(
     Ok(())
 }
 
+/// `cycles` over `wall` as a share of one core.
+pub(super) fn cycle_share(cycles: u64, wall: Duration, cycles_per_second: Option<f64>) -> String {
+    cycles_per_second.map_or_else(
+        || "not measured".to_string(),
+        |rate| format!("{:.1}%", cycles as f64 / rate / wall.as_secs_f64() * 100.0),
+    )
+}
+
 /// Cycles the threads of this process have run so far.
-fn process_cycles() -> u64 {
+pub(super) fn process_cycles() -> u64 {
     let mut cycles = 0;
     // SAFETY: the pseudo handle of the current process needs no closing; the out pointer is a
     // valid local.
@@ -241,7 +247,7 @@ fn cycle_rate() -> Option<f64> {
 
 /// User and kernel time of this process so far. Windows charges this time at clock ticks, so
 /// work in bursts shorter than a tick can go uncounted.
-fn process_cpu() -> Duration {
+pub(super) fn process_cpu() -> Duration {
     let mut creation = FILETIME::default();
     let mut exit = FILETIME::default();
     let mut kernel = FILETIME::default();

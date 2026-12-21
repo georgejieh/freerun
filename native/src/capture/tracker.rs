@@ -41,6 +41,8 @@ pub enum EndReason {
     TargetClosed,
     /// The target still exists but could not be captured again.
     SourceFailed,
+    /// The encoder failed, so captured frames could no longer be kept.
+    EncoderFailed,
 }
 
 impl EndReason {
@@ -49,6 +51,7 @@ impl EndReason {
         match self {
             Self::TargetClosed => "target_closed",
             Self::SourceFailed => "source_failed",
+            Self::EncoderFailed => "encoder_failed",
         }
     }
 }
