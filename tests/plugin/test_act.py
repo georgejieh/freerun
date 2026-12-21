@@ -2,10 +2,11 @@
 
 import json
 import sys
+from pathlib import Path
 
 import pytest
 from conftest import FakeContext
-from freerun.plugin import routes_guard, schemas
+from freerun.plugin import daemon, routes_guard, schemas
 from freerun.plugin.act import (
     NO_TOOL_PATH,
     RECORDING_CONTEXT,
@@ -19,7 +20,7 @@ from freerun.plugin.act import (
 )
 from freerun.plugin.budget import Limits
 from freerun.plugin.consent import Consent
-from freerun.plugin.daemon import DaemonClient, DaemonRequestError
+from freerun.plugin.daemon import DaemonClient, DaemonError, DaemonRequestError
 from freerun.plugin.live import LiveTools
 from freerun.plugin.live_errors import NOT_RECORDING
 from freerun.plugin.offers import NOT_OFFERED, ToolOffers
@@ -517,6 +518,62 @@ def test_the_context_never_starts_freerund() -> None:
     assert fixture.acting.on_pre_llm_call(session_id=SESSION) is None
     assert not fixture.live.is_attached()
     assert fixture.client.requests == []
+
+
+class GoneDaemon:
+    """Acting on a real client whose daemon is gone, with starting a daemon recorded."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.spawned: list[int] = []
+        self.client = DaemonClient(Settings(), tmp_path)
+
+        def spawn(*_: object) -> object:
+            self.spawned.append(1)
+            raise DaemonError("no daemon in this test")
+
+        monkeypatch.setattr(daemon, "spawn_daemon", spawn)
+        self.consent = Consent(LocalTurn())
+        self.consent.grant(CONVERSATION, SESSION)
+        self.routes = RouteTable()
+        self.live = LiveTools(
+            Settings(), self.routes, Limits(), self.consent, attach=lambda _: self.client
+        )
+        self.live._client = self.client
+        offers = ToolOffers()
+        offers.record(SESSION, WITH_COMPUTER_USE)
+        self.acting = Acting(Settings(), self.routes, self.live, self.consent, offers)
+
+
+@pytest.fixture
+def gone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> GoneDaemon:
+    return GoneDaemon(tmp_path, monkeypatch)
+
+
+def test_the_context_never_restarts_freerund_after_it_exited(gone: GoneDaemon) -> None:
+    assert gone.live.is_attached()
+    assert gone.acting.on_pre_llm_call(session_id=SESSION) is None
+    assert gone.spawned == []
+
+
+def test_a_direct_call_never_restarts_freerund_after_it_exited(gone: GoneDaemon) -> None:
+    gone.acting.on_post_tool_call(
+        tool_name="computer_use",
+        args={"action": "click", "element": 3},
+        result=CLICKED,
+        duration_ms=250,
+        status="ok",
+        **HOOK_IDS,
+    )
+    assert gone.spawned == []
+
+
+def test_a_tool_request_still_starts_freerund(gone: GoneDaemon) -> None:
+    with pytest.raises(DaemonError):
+        gone.live.request("status", {}, 1.0)
+    assert gone.spawned == [1]
+    with pytest.raises(DaemonError):
+        gone.live.request("status", {}, 1.0, may_start=False)
+    assert gone.spawned == [1]
 
 
 def test_the_context_line_needs_consent() -> None:

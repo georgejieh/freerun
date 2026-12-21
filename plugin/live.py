@@ -291,9 +291,15 @@ class LiveTools:
                 self._client = attach(self._settings)
             return self._client
 
-    def request(self, op: str, fields: dict[str, object], timeout_s: float) -> object:
-        """The answer freerund gives to `op`."""
-        return self._client_attached().request(op, fields, timeout_s=timeout_s)
+    def request(
+        self, op: str, fields: dict[str, object], timeout_s: float, *, may_start: bool = True
+    ) -> object:
+        """The answer freerund gives to `op`.
+
+        With `may_start` False a lost connection is remade only to a running freerund, and
+        `DaemonError` is raised at once when there is none; hooks use that so they never start it.
+        """
+        return self._client_attached().request(op, fields, timeout_s=timeout_s, may_start=may_start)
 
     def read_result(
         self, op: str, request: LiveRequest, session_id: str, timeout_s: float

@@ -89,6 +89,7 @@ class FakeClient:
         self.requests: list[tuple[str, dict[str, object]]] = []
         self.pending: dict[int, FakePending] = {}
         self.cancelled: list[int] = []
+        self.may_start: list[bool] = []
         self.submitted = threading.Event()
 
     def answer(self, op: str, args: dict[str, object]) -> object:
@@ -97,8 +98,14 @@ class FakeClient:
         return answer(args) if callable(answer) else answer
 
     def request(
-        self, op: str, args: dict[str, object] | None = None, *, timeout_s: float
+        self,
+        op: str,
+        args: dict[str, object] | None = None,
+        *,
+        timeout_s: float,
+        may_start: bool = True,
     ) -> object:
+        self.may_start.append(may_start)
         answer = self.answer(op, args or {})
         if isinstance(answer, Exception):
             raise answer
