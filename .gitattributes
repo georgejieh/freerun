@@ -5,3 +5,4 @@
 *.wav binary
 *.mp4 binary
 *.bin binary
+*.pcm binary

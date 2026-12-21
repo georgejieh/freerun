@@ -1,6 +1,7 @@
 //! Windows: the named-pipe endpoint and the security descriptors it and `daemon.json` use,
-//! screen and window capture, and encoding into the hot tier.
+//! screen and window capture, audio capture, and encoding into the hot tier.
 
+pub mod audio;
 pub mod capture;
 pub mod com;
 pub mod encode;

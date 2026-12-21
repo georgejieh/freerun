@@ -1,0 +1,12 @@
+{
+  "description": "16-bit little-endian mono PCM with sounds planted over a noise floor",
+  "rate_hz": 16000,
+  "onsets_s": [
+    0.5,
+    1.205,
+    1.9,
+    3.003,
+    3.5
+  ],
+  "tolerance_s": 0.02
+}
