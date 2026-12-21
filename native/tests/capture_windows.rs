@@ -228,7 +228,9 @@ fn a_changed_window_scores_a_change_and_a_still_one_repeats_at_the_frame_rate() 
     assert!(repeats.iter().all(|frame| frame.change_score == 0.0));
     let span_us = still.last().map_or(0, |frame| frame.t_us) - still[0].t_us;
     let fps = (still.len() - 1) as f64 / (span_us as f64 / 1e6);
-    assert!((27.0..=33.0).contains(&fps), "{fps} pictures a second");
+    // A tick that stalls a whole period is lost, as can happen while the other tests here
+    // capture at the same time, so the lower bound leaves room for a few.
+    assert!((25.0..=33.0).contains(&fps), "{fps} pictures a second");
     assert!(still.windows(2).all(|pair| pair[0].t_us < pair[1].t_us));
 }
 

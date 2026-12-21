@@ -44,18 +44,18 @@ impl SourceMethod {
 /// A window is captured with Windows Graphics Capture alone: it captures the window's own
 /// picture, so windows over it never reach the frame, and duplication can only capture a whole
 /// monitor. A monitor is captured with Windows Graphics Capture first and duplication second
-/// where Windows can turn off the capture border, and with duplication alone where it cannot,
-/// so no border is drawn around a whole screen. A rotated monitor uses Windows Graphics Capture
+/// where Windows has the setting that turns off the capture border, and with duplication alone
+/// where it does not, so no border is drawn around a whole screen. A rotated monitor uses Windows Graphics Capture
 /// alone, because duplication delivers its picture unrotated.
 pub fn source_methods(
     kind: TargetKind,
-    can_hide_border: bool,
+    has_border_setting: bool,
     is_rotated: bool,
 ) -> &'static [SourceMethod] {
     match kind {
         TargetKind::Window => &[SourceMethod::Wgc],
         TargetKind::Monitor if is_rotated => &[SourceMethod::Wgc],
-        TargetKind::Monitor if can_hide_border => &[SourceMethod::Wgc, SourceMethod::Dxgi],
+        TargetKind::Monitor if has_border_setting => &[SourceMethod::Wgc, SourceMethod::Dxgi],
         TargetKind::Monitor => &[SourceMethod::Dxgi],
     }
 }
@@ -99,9 +99,9 @@ mod tests {
 
     #[test]
     fn windows_use_graphics_capture_only() {
-        for can_hide_border in [false, true] {
+        for has_border_setting in [false, true] {
             assert_eq!(
-                source_methods(TargetKind::Window, can_hide_border, false),
+                source_methods(TargetKind::Window, has_border_setting, false),
                 &[SourceMethod::Wgc]
             );
         }
@@ -121,9 +121,9 @@ mod tests {
 
     #[test]
     fn rotated_monitors_use_graphics_capture_only() {
-        for can_hide_border in [false, true] {
+        for has_border_setting in [false, true] {
             assert_eq!(
-                source_methods(TargetKind::Monitor, can_hide_border, true),
+                source_methods(TargetKind::Monitor, has_border_setting, true),
                 &[SourceMethod::Wgc]
             );
         }

@@ -48,9 +48,10 @@ pub struct WgcSource {
 }
 
 impl WgcSource {
-    /// Whether this Windows can capture without drawing a border around the target
-    /// (`GraphicsCaptureSession.IsBorderRequired`, Windows 10 build 20348 and later).
-    pub fn can_hide_border() -> bool {
+    /// Whether this Windows has the setting that asks it to capture without drawing a border
+    /// around the target (`GraphicsCaptureSession.IsBorderRequired`, build 20348 and later).
+    /// Windows may still ignore the request.
+    pub fn has_border_setting() -> bool {
         ApiInformation::IsPropertyPresent(
             &HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession"),
             &HSTRING::from("IsBorderRequired"),
@@ -60,14 +61,17 @@ impl WgcSource {
 
     /// Captures `window`. Windows draws its capture border around it.
     ///
-    /// Windows refuses a window it has not composed yet with `E_INVALIDARG`, as happens for a
-    /// few hundred milliseconds after a program shows a new window, so a refusal is retried
-    /// for up to `NEW_WINDOW_WAIT` while the window exists.
+    /// On Windows 10 19045, `CreateForWindow` was seen to fail with `E_INVALIDARG` for a few
+    /// hundred milliseconds after a program showed a new window, likely until Windows had
+    /// composed it, so that refusal is retried for up to `NEW_WINDOW_WAIT` while the window
+    /// exists.
     pub fn for_window(gpu: &Gpu, window: HWND) -> windows::core::Result<Self> {
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let deadline = Instant::now() + NEW_WINDOW_WAIT;
         let item = loop {
-            // SAFETY: CreateForWindow only reads the handle; a stale handle gives an error.
+            // SAFETY: CreateForWindow only reads the handle's value. A handle Windows reused
+            // names another window; the capture loop's `WindowProbe` keeps the handle with the
+            // process id it had at start and ends capture when they no longer match.
             match unsafe { interop.CreateForWindow::<GraphicsCaptureItem>(window) } {
                 Ok(item) => break item,
                 Err(error)
@@ -84,10 +88,11 @@ impl WgcSource {
         Self::open(gpu, item, false)
     }
 
-    /// Captures `monitor`, without the capture border where `can_hide_border` allows.
+    /// Captures `monitor`, asking Windows to leave out the capture border where
+    /// `has_border_setting` says it can be asked.
     pub fn for_monitor(gpu: &Gpu, monitor: HMONITOR) -> windows::core::Result<Self> {
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        // SAFETY: CreateForMonitor only reads the handle; a stale handle gives an error.
+        // SAFETY: CreateForMonitor only reads the handle's value.
         let item = unsafe { interop.CreateForMonitor::<GraphicsCaptureItem>(monitor) }?;
         Self::open(gpu, item, true)
     }
@@ -110,9 +115,9 @@ impl WgcSource {
             pool_size,
         )?;
         let session = pool.CreateCaptureSession(&item)?;
-        if hide_border && Self::can_hide_border() {
-            // Not every build that has the property lets every program turn the border off;
-            // the border then stays, which costs nothing but its look.
+        if hide_border && Self::has_border_setting() {
+            // Windows may refuse or ignore the request; the border then stays, which costs
+            // nothing but its look.
             let _ = session.SetIsBorderRequired(false);
         }
         let is_closed = Arc::new(AtomicBool::new(false));

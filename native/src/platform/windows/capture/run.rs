@@ -151,7 +151,7 @@ impl Running {
                 // A late tick starts the schedule again instead of catching up in a burst.
                 next_tick = now + period;
             }
-            if !self.tick(&mut sink) {
+            if sink.is_closed() || !self.tick(&mut sink) {
                 break;
             }
         }

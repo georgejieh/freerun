@@ -13,17 +13,25 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_PAINT, WM_USER, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetTimer,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
+    TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 const CLASS_NAME: PCWSTR = w!("freerun-test-window");
 /// Asks the window's thread to set or clear its capture exclusion (`wparam` 1 or 0).
 const SET_EXCLUDED: u32 = WM_USER + 1;
+/// Asks the window's thread to start moving a block across the window at about 60 fps.
+const ANIMATE: u32 = WM_USER + 2;
+const ANIMATION_TIMER: usize = 1;
+const ANIMATION_MS: u32 = 15;
+/// Bytes of the window's own storage: the animation step.
+const EXTRA_BYTES: i32 = std::mem::size_of::<isize>() as i32;
+const STEP_INDEX: WINDOW_LONG_PTR_INDEX = WINDOW_LONG_PTR_INDEX(0);
 
 /// Black, as a GDI colour.
 pub const BLACK: u32 = 0x0000_0000;
@@ -118,6 +126,16 @@ impl TestWindow {
         }
     }
 
+    /// Starts moving a black block across the window and shifting its colour about 60 times a
+    /// second, so every frame differs.
+    pub fn animate(&self) {
+        // SAFETY: the handle is this test's window; the call only posts to it.
+        unsafe {
+            PostMessageW(Some(self.handle()), ANIMATE, WPARAM(0), LPARAM(0))
+                .expect("the test window takes the message");
+        }
+    }
+
     /// Sets or clears `WDA_EXCLUDEFROMCAPTURE` on the window, from its own thread.
     pub fn set_excluded(&self, is_excluded: bool) {
         // SAFETY: the handle is this test's window; the call only posts to it.
@@ -163,6 +181,7 @@ fn window_thread(spec: WindowSpec, sender: &mpsc::Sender<isize>) {
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
             lpszClassName: CLASS_NAME,
+            cbWndExtra: EXTRA_BYTES,
             ..Default::default()
         };
         // A second registration in the same process fails harmlessly.
@@ -212,12 +231,41 @@ unsafe extern "system" fn window_proc(
         match message {
             WM_ERASEBKGND => {
                 let color = GetWindowLongPtrW(window, GWLP_USERDATA) as u32;
+                let step = GetWindowLongPtrW(window, STEP_INDEX);
                 let mut rect = RECT::default();
                 let _ = GetClientRect(window, &mut rect);
+                let context = HDC(wparam.0 as *mut _);
                 let brush = CreateSolidBrush(COLORREF(color));
-                FillRect(HDC(wparam.0 as *mut _), &rect, brush);
+                FillRect(context, &rect, brush);
                 let _ = DeleteObject(HGDIOBJ(brush.0));
+                if step > 0 {
+                    let width = (rect.right - rect.left).max(1);
+                    let left = ((step * 9) % isize::try_from(width).unwrap_or(1)) as i32;
+                    let block = RECT {
+                        left,
+                        top: rect.bottom / 3,
+                        right: left + width / 6,
+                        bottom: rect.bottom * 2 / 3,
+                    };
+                    let black = CreateSolidBrush(COLORREF(BLACK));
+                    FillRect(context, &block, black);
+                    let _ = DeleteObject(HGDIOBJ(black.0));
+                }
                 LRESULT(1)
+            }
+            ANIMATE => {
+                SetWindowLongPtrW(window, STEP_INDEX, 1);
+                SetTimer(Some(window), ANIMATION_TIMER, ANIMATION_MS, None);
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                let step = GetWindowLongPtrW(window, STEP_INDEX) + 1;
+                SetWindowLongPtrW(window, STEP_INDEX, step);
+                let color = GetWindowLongPtrW(window, GWLP_USERDATA) as u32;
+                let shifted = color.wrapping_add(0x0003_0507) & 0x00ff_ffff;
+                SetWindowLongPtrW(window, GWLP_USERDATA, shifted as isize);
+                let _ = InvalidateRect(Some(window), None, true);
+                LRESULT(0)
             }
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
@@ -235,6 +283,7 @@ unsafe extern "system" fn window_proc(
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let _ = KillTimer(Some(window), ANIMATION_TIMER);
                 PostQuitMessage(0);
                 LRESULT(0)
             }

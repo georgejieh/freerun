@@ -3,6 +3,8 @@
 pub mod capture;
 pub mod change;
 pub mod clock;
+pub mod encoder;
+pub mod h264;
 pub mod hot;
 pub mod platform;
 pub mod scale;
