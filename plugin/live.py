@@ -271,6 +271,11 @@ class LiveTools:
         with self._lock:
             return self._client is not None
 
+    def has_pending(self, session_id: str) -> bool:
+        """Whether a read or watch of `session_id` is waiting on freerund."""
+        with self._lock:
+            return bool(self._pending.get(session_id))
+
     def count_cursor_taken(self, session_id: str, recording_id: str) -> None:
         """Count a foreground action of `session_id` that took the cursor in `recording_id`."""
         with self._lock:

@@ -84,3 +84,14 @@ def test_audio_source_settings_take_lists_of_known_sources(
         refused = Settings.from_mapping({"screen_audio_sources": ["speakers"]})
     assert refused.screen_audio_sources == ("system", "mic")
     assert "is not a list of app, system, mic" in caplog.text
+
+
+def test_the_screen_search_guard_is_on_by_default_and_takes_true_or_false(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    assert Settings().guard_screen_search is True
+    assert Settings.from_mapping({"guard_screen_search": False}).guard_screen_search is False
+    with caplog.at_level(logging.WARNING):
+        settings = Settings.from_mapping({"guard_screen_search": 0})
+    assert settings.guard_screen_search is True
+    assert "true or false" in caplog.text

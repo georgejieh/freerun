@@ -221,7 +221,9 @@ ACT_AND_WATCH = {
     "description": (
         "Run one computer_use action on the desktop while freerun records it, and see what the "
         "screen did: returns computer_use's result, then frames and audio from the moment the "
-        "action started until `seconds` after. Takes the arguments computer_use takes for an "
+        "action started until `seconds` after. The screen is for what only the screen can do: "
+        "prefer a direct tool (web search, files, terminal, the browser tool) when one does the "
+        "job. Takes the arguments computer_use takes for an "
         "action that acts (approval works as it does for computer_use), plus how long to watch "
         "and how to read. Needs a running recording; call freerun_start first. It does not "
         "check that computer_use's target is the recorded window. The header maps frame pixels "

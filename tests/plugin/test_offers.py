@@ -284,3 +284,24 @@ def test_a_hook_copy_with_its_catalog_cut_short_says_only_what_it_lists() -> Non
     listed = FULL_CATALOG.index("- session_search")
     offers.on_pre_api_request(session_id=SESSION, request=cut_short(FULL_CATALOG, listed))
     assert offers.tool_for(SESSION) == "tool_call"
+
+
+def test_offered_answers_for_any_tool_name_directly_or_through_the_catalog() -> None:
+    offers = ToolOffers()
+    assert offers.offered(SESSION, ["terminal", "web_search"]) == frozenset()
+    offers.record(SESSION, CHAT)
+    assert offers.offered(SESSION, ["terminal", "web_search"]) == {"terminal"}
+    assert offers.tool_for(SESSION, "terminal") == "terminal"
+    offers.record(SESSION, bridge_request(FULL_CATALOG))
+    assert offers.offered(SESSION, ["session_search", "web_search", "terminal"]) == {
+        "session_search",
+        "terminal",
+    }
+    assert offers.tool_for(SESSION, "session_search") == "tool_call"
+    assert offers.tool_for(SESSION, "web_search") is None
+
+
+def test_a_name_with_the_oauth_prefix_counts_as_offered() -> None:
+    offers = ToolOffers()
+    offers.record(SESSION, {"tools": [{"name": "mcp__web_search"}]})
+    assert offers.tool_for(SESSION, "web_search") == "web_search"

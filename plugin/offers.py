@@ -1,20 +1,22 @@
-"""Whether each session's latest model request offered computer_use.
+"""Which tools each session's latest model request offered.
 
 `freerun_act_and_watch` runs computer_use only in a session whose model was offered it, so a
-session where the user turned computer_use off cannot reach it through freerun. A request offers
-it directly, or through Hermes's Tool Search bridge when the catalog in the `tool_search`
-description lists it. Hermes builds that catalog from the session's own toolsets.
+session where the user turned computer_use off cannot reach it through freerun, and the screen
+search guard steers a search to a search tool only when the session was offered one. A request
+offers a tool directly, or through Hermes's Tool Search bridge when the catalog in the
+`tool_search` description lists it. Hermes builds that catalog from the session's own toolsets.
 
 The latest request freerun could read for a session decides: a copy cut short leaves the earlier
-answer. A catalog that summarizes the tool's group by a count, and a bridge without a catalog,
-are not evidence: Hermes may still be able to call computer_use then, but freerun does not treat
-these as offering it and refuses.
+answer. A catalog that summarizes a tool's group by a count, and a bridge without a catalog, are
+not evidence: Hermes may still be able to call the tool then, but freerun does not treat these as
+offering it, so act and watch refuses and the guard allows.
 """
 
 import json
 import re
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 
 MAX_SESSIONS = 256
 COMPUTER_USE = "computer_use"
@@ -118,6 +120,48 @@ def catalog_names(description: str) -> frozenset[str]:
     return frozenset(names)
 
 
+@dataclass(frozen=True, slots=True)
+class Offer:
+    """The tools one request offered: by name, and through the Tool Search catalog.
+
+    `catalog` is empty unless the request offered both `tool_search` and `tool_call`.
+    """
+
+    direct: frozenset[str]
+    catalog: frozenset[str]
+
+    def tool_for(self, name: str) -> str | None:
+        """The tool that reaches `name`: `name` itself, `tool_call`, or None when not offered.
+
+        A name carries an `mcp__` prefix in Anthropic's OAuth requests; either form counts.
+        """
+        names = {name, f"mcp__{name}"}
+        if not names.isdisjoint(self.direct):
+            return name
+        if not names.isdisjoint(self.catalog):
+            return TOOL_CALL
+        return None
+
+
+def request_offer(request: object) -> Offer | None:
+    """The tools a request offered, or None when it does not say.
+
+    It does not say when `offered_tools` gives None, or for a hook copy whose catalog was cut
+    short before it listed computer_use, so that copy leaves the earlier answer.
+    """
+    offered = offered_tools(request)
+    if offered is None:
+        return None
+    search = next((offered[name] for name in TOOL_SEARCH_NAMES if name in offered), None)
+    catalog: frozenset[str] = frozenset()
+    if search is not None and not TOOL_CALL_NAMES.isdisjoint(offered):
+        catalog = catalog_names(search)
+        unlisted = COMPUTER_USE_NAMES.isdisjoint(offered) and COMPUTER_USE_NAMES.isdisjoint(catalog)
+        if unlisted and CUT_SHORT.search(search):
+            return None
+    return Offer(frozenset(offered), catalog)
+
+
 def computer_use_tool(request: object) -> str | None:
     """The tool through which a request offered computer_use, `""` when it did not, or None.
 
@@ -125,17 +169,10 @@ def computer_use_tool(request: object) -> str | None:
     Search bridge and the catalog lists computer_use. None when the request does not say,
     including a hook copy whose catalog was cut short before it listed computer_use.
     """
-    offered = offered_tools(request)
-    if offered is None:
+    offer = request_offer(request)
+    if offer is None:
         return None
-    if not COMPUTER_USE_NAMES.isdisjoint(offered):
-        return COMPUTER_USE
-    search = next((offered[name] for name in TOOL_SEARCH_NAMES if name in offered), None)
-    if search is None or TOOL_CALL_NAMES.isdisjoint(offered):
-        return ""
-    if not COMPUTER_USE_NAMES.isdisjoint(catalog_names(search)):
-        return TOOL_CALL
-    return None if CUT_SHORT.search(search) else ""
+    return offer.tool_for(COMPUTER_USE) or ""
 
 
 def not_offered() -> str:
@@ -144,7 +181,7 @@ def not_offered() -> str:
 
 
 class ToolOffers:
-    """How the latest request of each session offered computer_use.
+    """Which tools the latest request of each session offered.
 
     The `pre_api_request` hook gets a copy of the request that Hermes cuts short past a size
     limit, so the `llm_execution` middleware, which sees the request as sent, records it too.
@@ -154,7 +191,7 @@ class ToolOffers:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._offered: dict[str, str] = {}
+        self._offered: dict[str, Offer] = {}
 
     def on_pre_api_request(
         self, *, session_id: str = "", request: object = None, **_: object
@@ -183,25 +220,29 @@ class ToolOffers:
         self._forget(old_session_id)
 
     def record(self, session_id: str, request: object) -> None:
-        """Note how `request` offered computer_use to `session_id`, when it says."""
-        tool = computer_use_tool(request)
-        if not session_id or tool is None:
+        """Note which tools `request` offered to `session_id`, when it says."""
+        offer = request_offer(request)
+        if not session_id or offer is None:
             return
         with self._lock:
             self._offered.pop(session_id, None)
-            self._offered[session_id] = tool
+            self._offered[session_id] = offer
             while len(self._offered) > MAX_SESSIONS:
                 del self._offered[next(iter(self._offered))]
 
-    def tool_for(self, session_id: str) -> str | None:
-        """The tool that reaches computer_use in the session, or None when it was not offered.
+    def tool_for(self, session_id: str, name: str = COMPUTER_USE) -> str | None:
+        """The tool that reaches `name` in the session, or None when it was not offered.
 
-        `computer_use` itself, or the `tool_call` bridge when the latest request offered
-        computer_use only through the Tool Search catalog.
+        `name` itself, or the `tool_call` bridge when the latest request offered `name` only
+        through the Tool Search catalog.
         """
         with self._lock:
-            tool = self._offered.get(session_id, "")
-        return tool or None
+            offer = self._offered.get(session_id)
+        return None if offer is None else offer.tool_for(name)
+
+    def offered(self, session_id: str, names: Iterable[str]) -> frozenset[str]:
+        """Those of `names` the session's latest request offered, directly or by the catalog."""
+        return frozenset(name for name in names if self.tool_for(session_id, name))
 
     def refusal(self, session_id: str) -> str | None:
         """The tool error when the session's latest request did not offer computer_use."""

@@ -10,6 +10,10 @@ license: MIT
 
 Use this when asked to check how a Godot game looks and sounds: an animation that jumps, a frame that is wrong, a sound that starts late or not at all.
 
+## Tools before the screen
+
+Reach a result the most direct way: a Hermes tool first (web search, files, terminal, the browser tool), then the program's own channel (here Godot's command line, Movie Maker and the replay script), and the screen (`computer_use`, `freerun_act_and_watch`) only for what needs it, such as a defect that shows only in the running window.
+
 ## Record a run
 
 1. The game needs the freerun addon (`godot/addons/freerun` from the freerun repository) copied into its `addons/` folder and enabled under Project Settings, Plugins. It adds the `FreerunReplay` autoload.

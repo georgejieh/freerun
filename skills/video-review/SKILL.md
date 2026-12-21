@@ -10,6 +10,10 @@ license: MIT
 
 Use this when asked to watch a recording and report what happens in it, or to find a defect such as a glitch, a stutter, a wrong frame or a sound out of sync.
 
+## Tools before the screen
+
+Reach a result the most direct way: a Hermes tool first (web search, files, terminal, the browser tool), then the program's own channel (a video file read with `freerun_read`, a player's or editor's own export), and the screen (`computer_use`, `freerun_act_and_watch`) only for what needs it, such as a video that plays only in an app.
+
 ## Steps
 
 1. Call `freerun_metadata` with the file's absolute path. Note the duration, the frame rate and whether the file has audio.
