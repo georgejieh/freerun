@@ -31,7 +31,12 @@ Each name used in more than one file means one thing in Python, Rust, the wire p
 | mark | A labelled point in time, set by the user's hotkey or by the model |
 | event | One entry on the timeline: a mark, an agent action, a change spike or an engine event |
 | timeline | The ordered list of events for a source |
-| change score | How much a frame differs from the one before, from 0.0 (same) to 1.0 (all different) |
+| change score | How much a frame differs from the one before, from 0.0 (same) to 1.0 (all different). Computed from the luma of the two frames' thumbnails: a pixel that moved less than 2 counts for nothing, one that moved 64 or more counts fully |
+| thumbnail | The 64x36 luma image of a captured frame that its change score is computed from |
+| read size | The size frames are captured at for the hot tier: the target's aspect, the long edge 768 px or the target's own when smaller, both sides even |
+| repeated frame | A frame capture hands on again because the screen has not changed since the last tick, at the tick's time with a change score of 0, so a recording advances at a steady frame rate |
+| capture method | How a target is captured: `wgc` (Windows Graphics Capture) or `dxgi` (DXGI Desktop Duplication) |
+| capture event | An event capture reports on the recording's clock: `capture_paused` with a reason (`minimised`, `secure_desktop`, `display_change`, `excluded`), `capture_resumed`, `capture_ended` with a reason (`target_closed`, `source_failed`), `capture_resized` with the target's new size, and `capture_excluded` with the number of windows on a monitor that their apps exclude from capture |
 | overlay | The click-through layer freerund draws over other windows: highlights, outlines, arrows and notes |
 | anchor | What an overlay item is attached to: a screen rectangle, a UI element or a text match |
 | companion | The loop that watches alongside the user between turns and writes notes or overlay items |
