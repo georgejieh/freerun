@@ -16,6 +16,7 @@ Early development. The design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 | Playtesting a Godot game from a recorded run (addon and skills) | Works |
 | Recording and the replay buffer (Windows): live screen and live audio (`freerun_start`, `freerun_read`, `freerun_watch`) | Works with a self-built `freerund`; the download needs a published release |
 | Acting on the computer and watching the result (`freerun_act_and_watch`, with Hermes's `computer_use`) | Implemented and tested against a stand-in `computer_use`; not yet run through real Hermes, its approval and cua-driver |
+| While recording (Windows): an indicator left out of captures, mark and stop hotkeys, the time since your last input, excluded apps blacked out, and the `/freerun` command | Works with a self-built `freerund`; tested on one Windows 10 machine |
 | Watching alongside you, overlays, voice | Not started |
 | macOS and Linux | Not started |
 
@@ -38,6 +39,7 @@ The plugin adds these tools and two skills:
 - `freerun_mark` puts a labelled mark on the recording, and `freerun_watch` returns what happens over the next seconds, or until the screen changes or a sound starts.
 - `freerun_act_and_watch` runs one action of Hermes's `computer_use` tool, such as a click or a key press, and returns its result with the frames and audio from the moment it started. It does not check that `computer_use` targets the recorded window. If the action succeeds but the read fails, it returns the action's text and the error. Actions the agent runs with `computer_use` itself are put on the recording's timeline too, and an action that takes your pointer and focus is counted, so `freerun_status` says how often that happened (successful actions delivered in the foreground, not observed pointer movement).
 - When the latest request freerun could read for a session listed `web_search`, directly or in a recognised Tool Search catalog, a check stops `computer_use` from typing a web search into a browser's address bar or a search engine's box and tells the agent to use `web_search` instead. It recognises the browser and the field from `computer_use`'s earlier results and arguments and from the current call's `app` argument, and allows anything it cannot place, so it can miss. The `guard_screen_search` setting turns it off.
+- The `/freerun` command takes `start [target]`, `stop`, `mark [label]` and `status`, so you can control a recording yourself, even while the agent is working. It acts only in a conversation where you already approved freerun: Hermes runs a command that `/loop` repeats the same way as one you type, so `/freerun start` cannot be the approval. Approve freerun from the conversation first, by asking the agent to record.
 - The `freerun:video-review` skill describes how to review a video. The `freerun:playtest` skill describes how to record and review a repeatable run of a Godot game.
 
 ## Downloading freerund
@@ -50,6 +52,30 @@ Recording on Windows needs `freerund`. When the `daemon_path` setting is not set
 - **How it is checked:** the zip's SHA-256 must match its line in `SHA256SUMS`; the zip must hold only `freerund.exe`, with no absolute path, drive letter or `..`; and GitHub must list a build provenance attestation for that SHA-256 that names `.github/workflows/release-please.yml` of this repository on `main`, a GitHub-hosted runner, and the commit the `v<version>` tag names. That check trusts GitHub's answer over TLS; it does not check the attestation's signature, so on its own it is weaker than a signature check. When the GitHub CLI (`gh`) is installed and signed in, the plugin also runs `gh attestation verify`, which checks the signature with the workflow, ref and commit constraints that version of `gh` offers, and refuses the file if it fails. Without `gh`, or with `gh` not signed in, only the API check runs. A file that fails any check is deleted, and the error names the check.
 - **Where it is cached:** `%LOCALAPPDATA%\freerun\bin\<version>\freerund.exe`, with `freerund.json` beside it recording its SHA-256. The plugin checks the binary against that record every time it starts the daemon and downloads it again if they differ. The record is a local file, so this check catches a damaged or replaced binary, not one replaced together with its record.
 - **How to avoid it:** set `daemon_path` to a `freerund.exe` you built (see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)) or downloaded and checked yourself. With `daemon_path` set, the plugin never downloads. `python scripts/verify_native.py <zip> <SHA256SUMS>` runs the same checks on a zip you downloaded.
+
+## Settings
+
+freerun reads these plugin settings from Hermes. A value it cannot use is logged and replaced by the default.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `read_size` | 768 | Long edge of frames in a read, in pixels |
+| `read_fps` | 2.0 | Frames per second in a read when the agent does not choose |
+| `max_frames_per_read` | 50 | Most frames one read returns |
+| `daemon_path` | none | The `freerund` binary to start. When it is not set, the plugin downloads and checks one, as described above |
+| `capture_fps` | 30 | Frames per second a recording captures, 1 to 60; a higher value records at 60 |
+| `screen_audio_sources`, `window_audio_sources` | `[system, mic]`, `[app]` | Audio a recording of a monitor or a window takes when the agent names none |
+| `guard_screen_search` | true | The screen search guard described above |
+| `hotkey_mark` | `ctrl+alt+m` | Hotkey that puts a mark labelled `hotkey` on the recording. Empty turns it off |
+| `hotkey_stop` | `ctrl+alt+shift+x` | Hotkey that stops the recording. Empty turns it off |
+| `stop_on_double_esc` | false | Stop the recording when Esc is pressed twice within 400 ms |
+| `excluded_apps` | `[]` | Executable file names, such as `1Password.exe`, compared without case. Their windows are blacked out in monitor recordings, and a window of theirs cannot be recorded |
+
+A hotkey is `ctrl`, `alt` and `shift` joined by `+` with one key: a letter, a digit, F1 to F24, or `space`, `enter`, `tab`, `backspace`, `esc`, `insert`, `delete`, `home`, `end`, `pageup`, `pagedown`, `left`, `up`, `right` or `down`. It needs `ctrl` or `alt`. F12 is refused, because Windows keeps it for debuggers. When both hotkeys are the same, the mark hotkey is turned off. The hotkeys are registered only while a recording runs; when another program holds one, the recording still starts, and `freerun_status` and the timeline say which hotkey failed.
+
+While a recording runs, a small red dot shows near the bottom-right corner of the recorded monitor, or of the monitor that holds the recorded window; it is an amber ring while capture is paused. It never takes focus, the pointer passes through it, and Windows leaves it out of captures. Where Windows refuses that, captures show it, and `freerun_status` says so.
+
+Excluded apps have limits: a window that opens or is restored from minimised can show for up to 250 ms before it is blacked out; a window's whole rectangle is blacked out even where other windows cover it; windows of a process freerund cannot query, such as some protected or elevated processes, are not found; and a window recording does not black out other apps' windows, because it captures only its own window.
 
 ## Requirements
 

@@ -72,6 +72,9 @@ pub enum CaptureEventKind {
     /// (`capture_excluded`). Where they are, the recording shows what lies behind them, or
     /// black.
     ExcludedWindows(u32),
+    /// The number of windows of excluded apps blacked out on the target monitor changed
+    /// (`capture_blacked_out`).
+    BlackedOut(u32),
 }
 
 impl CaptureEventKind {
@@ -83,6 +86,7 @@ impl CaptureEventKind {
             Self::Ended(_) => "capture_ended",
             Self::Resized(_) => "capture_resized",
             Self::ExcludedWindows(_) => "capture_excluded",
+            Self::BlackedOut(_) => "capture_blacked_out",
         }
     }
 }
@@ -115,6 +119,8 @@ pub struct Observation {
     pub content_size: Option<Size>,
     /// Windows on the target monitor excluded from capture, when they were counted this tick.
     pub excluded_windows: Option<u32>,
+    /// Windows of excluded apps blacked out on the target monitor, when counted this tick.
+    pub blacked_out_windows: Option<u32>,
 }
 
 /// What the capture loop does after an observation.
@@ -143,6 +149,7 @@ pub struct CaptureTracker {
     reported_size: Option<Size>,
     pending_size: Option<(Size, u64)>,
     excluded_windows: u32,
+    blacked_out_windows: u32,
 }
 
 impl Default for CaptureTracker {
@@ -159,6 +166,7 @@ impl CaptureTracker {
             reported_size: None,
             pending_size: None,
             excluded_windows: 0,
+            blacked_out_windows: 0,
         }
     }
 
@@ -191,6 +199,12 @@ impl CaptureTracker {
         {
             self.excluded_windows = count;
             push(CaptureEventKind::ExcludedWindows(count));
+        }
+        if let Some(count) = observation.blacked_out_windows
+            && count != self.blacked_out_windows
+        {
+            self.blacked_out_windows = count;
+            push(CaptureEventKind::BlackedOut(count));
         }
         match (self.state, pause_reason(observation)) {
             (State::Paused(current), Some(reason)) => {

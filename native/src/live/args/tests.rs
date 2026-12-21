@@ -28,6 +28,10 @@ fn start_defaults_to_the_screen_without_audio() {
     assert_eq!(start.target, TargetSpec::Screen);
     assert!(start.audio_sources.is_empty());
     assert_eq!(start.fps, 30);
+    assert_eq!(start.controls, crate::live::controls::Controls::default());
+    let start = parse_start(&fields(json!({"hotkey_stop": "ctrl+alt+shift+x"}))).unwrap();
+    assert!(start.controls.stop.is_some());
+    assert!(parse_start(&fields(json!({"hotkey_stop": "ctrl+f12"}))).is_err());
     let start = parse_start(&fields(
         json!({"audio_sources": ["mic", "system", "mic"], "fps": 15}),
     ))

@@ -1,4 +1,4 @@
-"""Registration of freerun's tools and hooks with Hermes."""
+"""Registration of freerun's tools, hooks, command and skills with Hermes."""
 
 import dataclasses
 from pathlib import Path
@@ -6,6 +6,7 @@ from pathlib import Path
 from . import schemas
 from .act import Acting
 from .budget import Limits
+from .command import ARGS_HINT, DESCRIPTION, NAME, FreerunCommand
 from .consent import Consent
 from .live import LiveTools
 from .offers import ToolOffers
@@ -60,5 +61,13 @@ def register(ctx: object) -> None:
     ctx.register_hook("on_session_reset", offers.on_session_reset)
     ctx.register_hook("on_session_reset", guard.on_session_reset)
     ctx.register_hook("agent_loop_stopped", tools.on_agent_loop_stopped)
+    # A stop must reach freerund while the agent's turn runs, so the command runs at once.
+    ctx.register_command(
+        NAME,
+        FreerunCommand(tools, consent),
+        description=DESCRIPTION,
+        args_hint=ARGS_HINT,
+        busy_policy="dispatch",
+    )
     for skill_md in sorted(SKILLS_DIR.glob("*/SKILL.md")):
         ctx.register_skill(skill_md.parent.name, skill_md)

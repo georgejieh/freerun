@@ -183,6 +183,29 @@ fn excluded_windows_on_a_monitor_are_reported_when_their_count_changes() {
 }
 
 #[test]
+fn blacked_out_windows_are_reported_when_their_count_changes() {
+    let mut tracker = CaptureTracker::new();
+    let counted = |count| Observation {
+        blacked_out_windows: Some(count),
+        ..live()
+    };
+    assert_eq!(step(&mut tracker, 10, counted(0)).1, vec![]);
+    assert_eq!(
+        step(&mut tracker, 20, counted(1)),
+        (Verdict::Capture, vec![CaptureEventKind::BlackedOut(1)])
+    );
+    assert_eq!(step(&mut tracker, 30, counted(1)).1, vec![]);
+    assert_eq!(
+        step(&mut tracker, 40, counted(0)).1,
+        vec![CaptureEventKind::BlackedOut(0)]
+    );
+    assert_eq!(
+        CaptureEventKind::BlackedOut(0).name(),
+        "capture_blacked_out"
+    );
+}
+
+#[test]
 fn a_resize_is_reported_once_it_settles() {
     let mut tracker = CaptureTracker::new();
     let sized = |width, height| Observation {

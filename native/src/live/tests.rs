@@ -15,14 +15,16 @@ use crate::audio::AudioSource;
 use crate::clock::RecordingClock;
 use crate::encoder::EncoderStatus;
 use crate::hot::HotRing;
+use crate::live::controls::UserCommand;
 use crate::server::stop::StopSignal;
-use crate::timeline::Timeline;
+use crate::timeline::{HotkeyAction, StopTrigger, Timeline};
 
 fn pattern_args() -> StartArgs {
     StartArgs {
         target: TargetSpec::TestPattern,
         audio_sources: vec![AudioSource::System],
         fps: 30,
+        controls: controls::Controls::default(),
     }
 }
 
@@ -63,6 +65,10 @@ impl LiveMedia for Silent {
 }
 
 fn silent_recording() -> Recording {
+    recording_of(Box::new(Silent))
+}
+
+fn recording_of(media: Box<dyn LiveMedia>) -> Recording {
     let factory: DecoderFactory =
         Arc::new(|| Ok(Box::new(pattern::PatternDecoder::default()) as Box<_>));
     Recording::new(RecordingParts {
@@ -80,9 +86,116 @@ fn silent_recording() -> Recording {
         ring: Arc::new(Mutex::new(HotRing::new(1 << 20))),
         pcm: Vec::new(),
         workers: DecodeWorkers::start(1, factory).unwrap(),
-        media: Box::new(Silent),
+        media,
     })
     .unwrap()
+}
+
+/// Capture that never delivers, with user input sent by the test.
+struct Commanded {
+    commands: Option<std::sync::mpsc::Receiver<UserCommand>>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LiveMedia for Commanded {
+    fn encoder_status(&self) -> Option<EncoderStatus> {
+        None
+    }
+
+    fn dropped_frames(&self) -> u64 {
+        0
+    }
+
+    fn take_commands(&mut self) -> Option<std::sync::mpsc::Receiver<UserCommand>> {
+        self.commands.take()
+    }
+
+    fn stop(self: Box<Self>) -> Result<(), String> {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+}
+
+/// A backend whose one recording takes its user input from the test.
+struct CommandedBackend(Mutex<Option<Commanded>>);
+
+impl Backend for CommandedBackend {
+    fn start(&self, _args: &StartArgs) -> Result<Recording, Failure> {
+        let media = self.0.lock().unwrap().take().unwrap();
+        Ok(recording_of(Box::new(media)))
+    }
+}
+
+#[test]
+fn user_commands_mark_note_activity_and_stop_the_recording() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let live = Live::new(Box::new(CommandedBackend(Mutex::new(Some(Commanded {
+        commands: Some(receiver),
+        stopped: Arc::clone(&stopped),
+    })))));
+    let screen = StartArgs {
+        target: TargetSpec::Screen,
+        ..pattern_args()
+    };
+    let recording = live.start(&screen).unwrap();
+    sender.send(UserCommand::Active { t_us: 100 }).unwrap();
+    sender.send(UserCommand::Mark { t_us: 200 }).unwrap();
+    sender
+        .send(UserCommand::HotkeyFailed {
+            action: HotkeyAction::Mark,
+            keys: "ctrl+alt+m".into(),
+            t_us: 250,
+        })
+        .unwrap();
+    sender
+        .send(UserCommand::Stop {
+            trigger: StopTrigger::Hotkey,
+            t_us: 300,
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while live.current().is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        live.current().is_none(),
+        "the stop command forgets the recording"
+    );
+    assert!(stopped.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(
+        live.last_user_stop(),
+        Some(controls::UserStop {
+            recording_id: recording.id.clone(),
+            trigger: StopTrigger::Hotkey,
+        })
+    );
+    let names: Vec<(u64, &str)> = recording
+        .timeline
+        .lock()
+        .events_in(0, 1_000)
+        .iter()
+        .map(|event| (event.t_us, event.name()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (100, "user_active"),
+            (200, "mark"),
+            (250, "hotkey_failed"),
+            (300, "user_stop")
+        ]
+    );
+    assert_eq!(
+        recording
+            .timeline
+            .lock()
+            .last_mark()
+            .map(|(_, label)| label.as_str()),
+        Some(controls::HOTKEY_MARK_LABEL)
+    );
+    assert_eq!(live.stop().unwrap_err().code, ErrorCode::NotRecording);
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! Scaling on the GPU with `ID3D11VideoProcessor`: each captured picture becomes an NV12 picture
 //! of the read size for the encoder, fitted with black around it, and a 64x36 BGRA thumbnail
-//! that the CPU reads for the change score. No shader is involved.
+//! that the CPU reads for the change score. No shader is involved. The windows of excluded apps
+//! are cleared to black in both after scaling, before the encoder or the change score sees them.
 
 use std::mem::ManuallyDrop;
 
@@ -13,8 +14,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
-    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorOutputView,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11DeviceContext1, ID3D11Texture2D, ID3D11VideoContext,
+    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_RATIONAL};
 use windows::core::Interface;
@@ -69,6 +71,7 @@ struct Processors {
 pub struct Scaler {
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
+    context: ID3D11DeviceContext1,
     output_size: Size,
     thumbnail_target: ID3D11Texture2D,
     thumbnail_staging: ID3D11Texture2D,
@@ -81,6 +84,7 @@ impl Scaler {
         Ok(Self {
             video_device: gpu.device().cast()?,
             video_context: gpu.context().cast()?,
+            context: gpu.context().cast()?,
             output_size,
             thumbnail_target: gpu.render_target(THUMB_SIZE, DXGI_FORMAT_B8G8R8A8_UNORM)?,
             thumbnail_staging: gpu.staging(THUMB_SIZE, DXGI_FORMAT_B8G8R8A8_UNORM)?,
@@ -89,8 +93,8 @@ impl Scaler {
     }
 
     /// Scales the top-left `content` of `source` into the NV12 texture `slots[slot]`, fitted with
-    /// black around it, and into the thumbnail. The work is queued on the GPU; `read_thumbnail`
-    /// waits for it.
+    /// black around it, and into the thumbnail, then clears `blackout`, rectangles of the
+    /// content, to black in both. The work is queued on the GPU; `read_thumbnail` waits for it.
     pub fn scale(
         &mut self,
         gpu: &Gpu,
@@ -98,6 +102,7 @@ impl Scaler {
         content: Size,
         slots: &[ID3D11Texture2D],
         slot: usize,
+        blackout: &[Rect],
     ) -> Result<(), CaptureError> {
         let source_size = texture_size(source);
         let content = Size::new(
@@ -117,14 +122,7 @@ impl Scaler {
         let Some(slot_view) = processors.slot_views.get(slot) else {
             return Err(CaptureError::NoSlot(slot));
         };
-        let whole = |size: Size| {
-            rect(Rect {
-                left: 0,
-                top: 0,
-                width: size.width,
-                height: size.height,
-            })
-        };
+        let whole = |size: Size| rect(whole_rect(size));
         let source_rect = whole(content);
         let picture = Placement {
             target: rect(fit_rect(content, self.output_size)),
@@ -148,6 +146,10 @@ impl Scaler {
             &thumbnail,
             &processors.thumbnail_view,
         )?;
+        if !blackout.is_empty() {
+            self.clear(slot_view, content, blackout);
+            self.clear_thumbnail(&processors.thumbnail_view, content, blackout);
+        }
         // SAFETY: both textures are live, of the same size and format, and not mapped.
         unsafe {
             gpu.context()
@@ -320,6 +322,15 @@ impl Scaler {
     }
 }
 
+fn whole_rect(size: Size) -> Rect {
+    Rect {
+        left: 0,
+        top: 0,
+        width: size.width,
+        height: size.height,
+    }
+}
+
 fn rect(rect: Rect) -> RECT {
     let to_i32 = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
     RECT {
@@ -329,3 +340,7 @@ fn rect(rect: Rect) -> RECT {
         bottom: to_i32(rect.top.saturating_add(rect.height)),
     }
 }
+
+mod clear;
+#[cfg(test)]
+mod tests;

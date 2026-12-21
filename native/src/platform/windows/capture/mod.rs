@@ -7,6 +7,7 @@
 //! delivered nothing new since the last tick, the screen did not change, and the last picture is
 //! handed over again, so the recording advances at a steady rate.
 
+mod blackout;
 mod dxgi;
 mod pointer;
 mod pool;
@@ -31,6 +32,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 
+pub use blackout::{RESCAN_INTERVAL, process_image_name, window_image_name};
 pub use pool::{POOL_SLOTS, SlotLease};
 
 use super::gpu::Gpu;
@@ -38,6 +40,7 @@ use super::timer::StopSignal;
 use crate::capture::{CaptureEvent, SourceMethod};
 use crate::change::{ChangeError, Thumbnail};
 use crate::clock::RecordingClock;
+use crate::exclusion::ExcludedApps;
 use crate::scale::{READ_LONG_EDGE, ScaleError, Size};
 use crate::screen::{AreaKind, ScreenArea};
 
@@ -54,7 +57,7 @@ pub enum CaptureTarget {
 }
 
 /// How a capture runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureOptions {
     /// Pictures per second.
     pub fps: u32,
@@ -62,6 +65,8 @@ pub struct CaptureOptions {
     pub long_edge: u32,
     /// The only method to use, or `None` for the target's methods in order.
     pub method: Option<SourceMethod>,
+    /// The apps whose windows a monitor capture blacks out.
+    pub excluded_apps: Arc<ExcludedApps>,
 }
 
 impl Default for CaptureOptions {
@@ -70,6 +75,7 @@ impl Default for CaptureOptions {
             fps: DEFAULT_FPS,
             long_edge: READ_LONG_EDGE,
             method: None,
+            excluded_apps: Arc::default(),
         }
     }
 }
@@ -96,6 +102,10 @@ pub struct CaptureCounters {
     pub repeated: AtomicU64,
     /// Pictures dropped because every NV12 slot was held.
     pub dropped: AtomicU64,
+    /// Pictures handed over with windows of excluded apps blacked out.
+    pub blacked_out: AtomicU64,
+    /// Windows of excluded apps blacked out in the newest picture.
+    pub blacked_out_windows: AtomicU64,
 }
 
 impl CaptureCounters {

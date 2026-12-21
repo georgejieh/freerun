@@ -101,6 +101,7 @@ class FakeContext:
         self.hooks: dict[str, list[Callable[..., object]]] = {}
         self.middleware: dict[str, list[Callable[..., object]]] = {}
         self.skills: dict[str, Path] = {}
+        self.commands: dict[str, dict[str, object]] = {}
         self.callable_tools: dict[str, Callable[..., object]] = {}
         self.called: list[tuple[str, dict[str, object], dict[str, object]]] = []
         self.approvals: list[tuple[str, dict[str, object]]] = []
@@ -145,6 +146,9 @@ class FakeContext:
 
     def register_skill(self, name: str, path: Path) -> None:
         self.skills[name] = path
+
+    def register_command(self, name: str, handler: Callable[..., object], **entry: object) -> None:
+        self.commands[name] = {"handler": handler, **entry}
 
     def session_surface(self) -> str:
         return "cli"

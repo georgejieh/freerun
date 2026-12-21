@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TypeAlias
 
 from freerun.plugin import wire
+from freerun.plugin.consent import Consent
 from freerun.plugin.daemon import DaemonError
 from freerun.plugin.live_read import CONTENT_TYPE
 
@@ -16,6 +17,15 @@ WAV = base64.b64encode(b"RIFF....WAVEfmt " + bytes(64)).decode()
 Answer: TypeAlias = (
     dict[str, object] | wire.Blob | DaemonError | Callable[[dict[str, object]], object]
 )
+
+
+def approve(consent: Consent, conversation_id: str, session_id: str) -> None:
+    """Approve freerun in a conversation the way Hermes does: a start, its prompt, then the call."""
+    ids = {"session_id": session_id, "conversation_id": conversation_id, "tool_call_id": "approve"}
+    directive = consent.on_pre_tool_call(tool_name="freerun_start", args={}, **ids)
+    assert directive is not None and directive["action"] == "approve", directive
+    consent.on_tool_start(tool_name="freerun_start", **ids)
+    consent.on_post_tool_call(tool_name="freerun_start", **ids)
 
 
 def jpeg_b64(index: int, size: int = 32) -> str:

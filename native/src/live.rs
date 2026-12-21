@@ -7,6 +7,7 @@
 //! recording's workers and return JPEGs and a WAV clip in one blob.
 
 pub mod args;
+pub mod controls;
 pub mod pattern;
 pub mod read;
 pub mod recording;
@@ -16,6 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use self::args::{StartArgs, TargetSpec};
+use self::controls::{StopSlot, UserStop};
 use self::recording::{Backend, Recording};
 use crate::server::response::{ErrorCode, Failure};
 
@@ -35,7 +37,8 @@ impl Drop for ReadSlot {
 /// The daemon's recording, if any, and its read slots.
 pub struct Live {
     backend: Box<dyn Backend>,
-    recording: Mutex<Option<Arc<Recording>>>,
+    recording: Arc<Mutex<Option<Arc<Recording>>>>,
+    last_user_stop: Arc<Mutex<Option<UserStop>>>,
     reads: Arc<AtomicUsize>,
 }
 
@@ -63,7 +66,8 @@ impl Live {
     pub fn new(backend: Box<dyn Backend>) -> Self {
         Self {
             backend,
-            recording: Mutex::new(None),
+            recording: Arc::new(Mutex::new(None)),
+            last_user_stop: Arc::new(Mutex::new(None)),
             reads: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -86,8 +90,18 @@ impl Live {
         })
     }
 
+    /// The recording a user stopped last, with a hotkey or two Esc presses, until the next
+    /// start.
+    pub fn last_user_stop(&self) -> Option<UserStop> {
+        self.last_user_stop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Starts a recording, or answers `busy` while one runs. The lock is held while it starts,
-    /// so two starts never race.
+    /// so two starts never race. When the platform watches the user's input, a controls thread
+    /// turns it into marks, events and stops.
     pub fn start(&self, args: &StartArgs) -> Result<Arc<Recording>, Failure> {
         let mut held = self
             .recording
@@ -107,6 +121,29 @@ impl Live {
             _ => self.backend.start(args)?,
         });
         *held = Some(Arc::clone(&recording));
+        *self
+            .last_user_stop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        if let Some(commands) = recording.take_commands() {
+            let slot = StopSlot {
+                recording: Arc::clone(&self.recording),
+                last_user_stop: Arc::clone(&self.last_user_stop),
+            };
+            let weak = Arc::downgrade(&recording);
+            let spawned = std::thread::Builder::new()
+                .name("freerund-controls".into())
+                .spawn(move || controls::run(commands, weak, slot));
+            if let Err(error) = spawned {
+                *held = None;
+                drop(held);
+                let _ = recording.stop();
+                return Err(Failure::new(
+                    ErrorCode::Internal,
+                    format!("the controls thread did not start: {error}"),
+                ));
+            }
+        }
         Ok(recording)
     }
 
@@ -149,7 +186,7 @@ impl Drop for Live {
     fn drop(&mut self) {
         let recording = self
             .recording
-            .get_mut()
+            .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(recording) = recording {

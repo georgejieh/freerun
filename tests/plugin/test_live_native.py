@@ -22,7 +22,7 @@ from freerun.plugin.live_errors import NOT_RECORDING_READ
 from freerun.plugin.offers import ToolOffers
 from freerun.plugin.route import RouteTable
 from freerun.plugin.settings import Settings
-from live_fakes import LocalTurn
+from live_fakes import LocalTurn, approve
 
 pytestmark = pytest.mark.native
 
@@ -44,7 +44,7 @@ def tools(native_settings: Settings, tmp_path: Path) -> Iterator[LiveTools]:
         return client
 
     consent = Consent(LocalTurn())
-    consent.grant(CONVERSATION, SESSION)
+    approve(consent, CONVERSATION, SESSION)
     routes = RouteTable()
     routes.on_pre_api_request(session_id=SESSION, provider="openai-codex")
     yield LiveTools(native_settings, routes, Limits(), consent, attach=attach)

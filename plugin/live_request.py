@@ -1,4 +1,4 @@
-"""Reads and watches of the live recording, checked from the model's tool arguments.
+"""Live reads and watches from the model's arguments, and the settings a start passes on.
 
 The model gives times in seconds from the start of the recording; freerund takes microseconds on
 the recording clock, which starts at 0 with the recording, so a time converts by its unit alone.
@@ -160,3 +160,13 @@ def parse_watch(args: Mapping[str, object], settings: Settings, route: Route) ->
     fields["seconds"] = seconds
     fields["until_event"] = flag(args, "until_event", default=False)
     return LiveRequest(fields, needs_start=False, has_frames=has_frames, notes=tuple(notes))
+
+
+def start_controls(settings: Settings) -> dict[str, object]:
+    """The hotkeys, double Esc stop and excluded apps `start` passes to freerund."""
+    return {
+        "hotkey_mark": settings.hotkey_mark,
+        "hotkey_stop": settings.hotkey_stop,
+        "stop_on_double_esc": settings.stop_on_double_esc,
+        "excluded_apps": list(settings.excluded_apps),
+    }

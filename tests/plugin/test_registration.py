@@ -42,6 +42,17 @@ def test_register_registers_declared_hooks(fake_ctx: object) -> None:
     assert sorted(fake_ctx.hooks) == sorted(manifest()["provides_hooks"])
 
 
+def test_register_registers_the_freerun_command_to_run_during_a_turn(fake_ctx: object) -> None:
+    register(fake_ctx)
+    entry = fake_ctx.commands["freerun"]
+    assert entry["busy_policy"] == "dispatch"
+    assert entry["args_hint"].startswith("start")
+    reply = entry["handler"](
+        "start", source=None, session_id="s1", session_key="s1", platform="cli"
+    )
+    assert "start freerun from the conversation" in reply.lower()
+
+
 def test_register_registers_declared_middleware(fake_ctx: object) -> None:
     register(fake_ctx)
     assert sorted(fake_ctx.middleware) == sorted(manifest()["provides_middleware"])

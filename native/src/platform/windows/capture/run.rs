@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
+use super::blackout::Blackout;
 use super::pool::SlotPool;
 use super::probe;
 use super::scaler::Scaler;
@@ -93,6 +94,8 @@ struct Running {
     lost_since: Option<Instant>,
     next_reopen: Instant,
     next_excluded_check: Instant,
+    /// The windows of excluded apps, on a monitor target with apps to exclude.
+    blackout: Option<Blackout>,
 }
 
 impl Running {
@@ -106,6 +109,10 @@ impl Running {
             return Err(CaptureError::InvalidFps(options.fps));
         }
         let (target, gpu, source, method) = Target::open(target, options.method)?;
+        let blackout = match &target {
+            Target::Monitor { rect, .. } => Blackout::new(options.excluded_apps, *rect),
+            Target::Window(_) => None,
+        };
         let source_size = source.size();
         let read_size = read_size(source_size, options.long_edge)?;
         let now = Instant::now();
@@ -138,6 +145,7 @@ impl Running {
             lost_since: None,
             next_reopen: now,
             next_excluded_check: now,
+            blackout,
         })
     }
 
@@ -234,6 +242,11 @@ impl Running {
                 }
             }
         }
+        if let Some(count) = self.blackout.as_ref().map(Blackout::window_count) {
+            observation.blacked_out_windows = Some(count);
+            let windows = &self.counters.blacked_out_windows;
+            windows.store(u64::from(count), std::sync::atomic::Ordering::Relaxed);
+        }
         if self.source.is_none() && !observation.is_target_gone {
             if is_secure_desktop {
                 // The source cannot open while the secure desktop shows; that time does not
@@ -282,13 +295,21 @@ impl Running {
             CaptureCounters::add(&self.counters.dropped);
             return Ok(());
         };
+        let blackout = self
+            .blackout
+            .as_mut()
+            .map_or(&[][..], |out| out.rects(frame.content));
         self.scaler.scale(
             &self.gpu,
             &frame.texture,
             frame.content,
             self.pool.textures(),
             slot,
+            blackout,
         )?;
+        if !blackout.is_empty() {
+            CaptureCounters::add(&self.counters.blacked_out);
+        }
         std::mem::swap(&mut self.previous, &mut self.thumbnail);
         self.scaler.read_thumbnail(&self.gpu, &mut self.thumbnail)?;
         let age_us = u64::try_from((taken_hns - frame.present_hns).max(0) / 10).unwrap_or(0);
@@ -346,6 +367,18 @@ impl Running {
             // SAFETY: both textures are live NV12 textures of the same size; neither is mapped.
             unsafe { self.gpu.context().CopyResource(texture, last_texture) };
         }
+        let content = self.content_size.unwrap_or(self.info.source_size);
+        // Windows to black out may have moved or opened since the picture was taken.
+        let blackout = self
+            .blackout
+            .as_mut()
+            .map_or(&[][..], |out| out.rects(content));
+        if !blackout.is_empty() {
+            if self.scaler.clear_slot(slot, content, blackout).is_err() {
+                return;
+            }
+            CaptureCounters::add(&self.counters.blacked_out);
+        }
         let t_us = self.next_t_us(tick_us);
         self.last_slot = Some(slot);
         CaptureCounters::add(&self.counters.repeated);
@@ -360,7 +393,7 @@ impl Running {
                 texture,
                 lease,
                 size: self.info.read_size,
-                source_size: self.content_size.unwrap_or(self.info.source_size),
+                source_size: content,
                 change_score: 0.0,
                 is_repeat: true,
                 is_restart: false,

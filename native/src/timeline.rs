@@ -14,7 +14,8 @@ use crate::capture::{CaptureEvent, CaptureEventKind, PauseReason};
 mod event;
 
 pub use event::{
-    Action, ActionEdge, ChangeBurst, Delivery, DeliveryMode, Event, EventKind, round_score,
+    Action, ActionEdge, ChangeBurst, Delivery, DeliveryMode, Event, EventKind, HotkeyAction,
+    StopTrigger, UserEvent, round_score,
 };
 
 /// Longest mark or action label, in characters.
@@ -47,6 +48,7 @@ pub struct TimelineState {
     marks: VecDeque<(u64, String)>,
     actions: VecDeque<(u64, Action)>,
     cursor_taken: VecDeque<(u64, Option<String>)>,
+    user: VecDeque<(u64, UserEvent)>,
     bursts: VecDeque<ChangeBurst>,
     newest_unit_us: Option<u64>,
     /// Counts every report, so a waiter can tell that something arrived.
@@ -144,7 +146,7 @@ impl TimelineState {
     }
 
     /// Every event in `[start_us, end_us)`, in time order; events at the same time keep the
-    /// order capture, audio, marks, actions, `cursor_taken`, changes.
+    /// order capture, audio, marks, actions, `cursor_taken`, changes, user events.
     pub fn events_in(&self, start_us: u64, end_us: u64) -> Vec<Event> {
         let range = start_us..end_us;
         let mut events: Vec<Event> = Vec::new();
@@ -200,6 +202,15 @@ impl TimelineState {
                 .map(|burst| Event {
                     t_us: burst.start_us,
                     kind: EventKind::Change(*burst),
+                }),
+        );
+        events.extend(
+            self.user
+                .iter()
+                .filter(|(t_us, _)| range.contains(t_us))
+                .map(|(t_us, event)| Event {
+                    t_us: *t_us,
+                    kind: EventKind::User(event.clone()),
                 }),
         );
         events.sort_by_key(|event| event.t_us);
@@ -326,6 +337,11 @@ impl Timeline {
     /// Adds a `cursor_taken` event at `t_us`, kept in time order.
     pub fn cursor_taken(&self, t_us: u64, label: Option<String>) {
         self.report(|state| insert_in_order(&mut state.cursor_taken, t_us, label));
+    }
+
+    /// Adds a user event at `t_us`, kept in time order.
+    pub fn user(&self, t_us: u64, event: UserEvent) {
+        self.report(|state| insert_in_order(&mut state.user, t_us, event));
     }
 
     /// Wakes every waiter, as when a request they serve is stopped.

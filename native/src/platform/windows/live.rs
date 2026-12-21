@@ -1,26 +1,31 @@
 //! Live recordings on Windows: a `Recorder` and an `AudioCapture` on one clock and one
 //! timeline, with decode workers on the system's H.264 decoder.
 
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
 
 use super::audio::{AudioCapture, AudioOptions, window_process_id};
-use super::capture::{CaptureOptions, CaptureTarget, monitor_area, window_area};
+use super::capture::{CaptureOptions, CaptureTarget, monitor_area, window_area, window_image_name};
+use super::controls::UserControls;
 use super::decode::{DecodeMode, MediaDecoder};
+use super::indicator::Place;
 use super::record::{RecordOptions, Recorder};
 use crate::audio::AudioSource;
 use crate::clock::RecordingClock;
 use crate::encoder::EncoderStatus;
 use crate::hot::PcmRing;
 use crate::live::args::{StartArgs, TargetSpec};
+use crate::live::controls::UserCommand;
 use crate::live::recording::{Backend, LiveMedia, Recording, RecordingInfo, RecordingParts};
 use crate::live::workers::{DecodeWorkers, DecoderFactory, FrameDecoder, WORKERS};
 use crate::scale::Size;
 use crate::screen::ScreenArea;
 use crate::server::response::{ErrorCode, Failure};
 use crate::timeline::Timeline;
+use serde_json::{Map, Value};
 
 /// Most characters of a window title a target description shows.
 const MAX_TITLE_CHARS: usize = 80;
@@ -35,9 +40,11 @@ impl Backend for WindowsBackend {
         let capture_failed = |error: String| Failure::new(ErrorCode::CaptureFailed, error);
         let clock = RecordingClock::start();
         let timeline = Arc::new(Timeline::new());
+        let excluded_apps = Arc::new(args.controls.excluded_apps.clone());
         let options = RecordOptions {
             capture: CaptureOptions {
                 fps: args.fps,
+                excluded_apps: Arc::clone(&excluded_apps),
                 ..CaptureOptions::default()
             },
             ..RecordOptions::default()
@@ -62,6 +69,23 @@ impl Backend for WindowsBackend {
             CaptureTarget::Monitor(index) => (monitor_area(index).ok(), None),
             CaptureTarget::Window(handle) => (window_area(handle), Some(handle)),
         };
+        let place = match (window, screen) {
+            (Some(handle), _) => Place::Window(handle),
+            (None, Some(area)) => Place::Monitor(RECT {
+                left: area.x,
+                top: area.y,
+                right: area.x.saturating_add_unsigned(area.width),
+                bottom: area.y.saturating_add_unsigned(area.height),
+            }),
+            (None, None) => Place::Monitor(RECT::default()),
+        };
+        let controls = UserControls::start(
+            &args.controls,
+            place,
+            clock.clone(),
+            Arc::clone(&timeline),
+            excluded_apps,
+        );
         Recording::new(RecordingParts {
             info: RecordingInfo {
                 target: describe(target, info.source_size),
@@ -82,6 +106,7 @@ impl Backend for WindowsBackend {
                 audio,
                 decoder_mode,
                 window,
+                controls,
             }),
         })
     }
@@ -92,7 +117,19 @@ fn capture_target(args: &StartArgs) -> Result<(CaptureTarget, Option<u32>), Fail
     let target = match args.target {
         TargetSpec::Screen => CaptureTarget::Monitor(0),
         TargetSpec::Monitor(index) => CaptureTarget::Monitor(index),
-        TargetSpec::Window(handle) => CaptureTarget::Window(handle),
+        TargetSpec::Window(handle) => {
+            if let Some(name) = window_image_name(handle)
+                .filter(|name| args.controls.excluded_apps.contains_image(name))
+            {
+                return Err(Failure::new(
+                    ErrorCode::BadRequest,
+                    format!(
+                        "window {handle:#x} belongs to {name}, which `excluded_apps` leaves out                          of recordings; record another window or the screen"
+                    ),
+                ));
+            }
+            CaptureTarget::Window(handle)
+        }
         TargetSpec::TestPattern => {
             return Err(Failure::new(
                 ErrorCode::BadRequest,
@@ -165,6 +202,7 @@ struct WindowsMedia {
     decoder_mode: Arc<OnceLock<DecodeMode>>,
     /// The captured window's handle, whose frame is looked up on each report since it moves.
     window: Option<isize>,
+    controls: UserControls,
 }
 
 impl LiveMedia for WindowsMedia {
@@ -189,10 +227,22 @@ impl LiveMedia for WindowsMedia {
         self.window.and_then(window_area)
     }
 
+    fn take_commands(&mut self) -> Option<Receiver<UserCommand>> {
+        self.controls.take_commands()
+    }
+
+    fn controls_status(&self) -> Map<String, Value> {
+        self.controls.status(self.recorder.capture_counters())
+    }
+
     fn stop(self: Box<Self>) -> Result<(), String> {
         let WindowsMedia {
-            recorder, audio, ..
+            recorder,
+            audio,
+            controls,
+            ..
         } = *self;
+        controls.stop();
         if let Some(audio) = audio {
             audio.stop();
         }

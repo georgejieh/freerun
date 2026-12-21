@@ -2,6 +2,7 @@
 
 use serde_json::{Map, Value};
 
+use super::controls::{Controls, parse_controls};
 use crate::audio::AudioSource;
 use crate::server::response::{ErrorCode, Failure};
 use crate::timeline::{ActionEdge, Delivery, DeliveryMode, MAX_LABEL_CHARS};
@@ -42,6 +43,8 @@ pub struct StartArgs {
     pub audio_sources: Vec<AudioSource>,
     /// Capture rate in pictures per second.
     pub fps: u32,
+    /// Hotkeys, the double Esc stop and excluded apps.
+    pub controls: Controls,
 }
 
 /// Where a read's range starts.
@@ -226,6 +229,7 @@ pub fn parse_start(fields: &Map<String, Value>) -> Result<StartArgs, Failure> {
         target,
         audio_sources,
         fps,
+        controls: parse_controls(fields)?,
     })
 }
 

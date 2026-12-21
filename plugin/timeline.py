@@ -10,8 +10,16 @@ from dataclasses import dataclass
 # Most events of one kind a line lists; the rest are counted.
 MAX_LISTED = 20
 CAPTURE_KINDS = frozenset(
-    {"capture_paused", "capture_resumed", "capture_ended", "capture_resized", "capture_excluded"}
+    {
+        "capture_paused",
+        "capture_resumed",
+        "capture_ended",
+        "capture_resized",
+        "capture_excluded",
+        "capture_blacked_out",
+    }
 )
+USER_KINDS = frozenset({"user_active", "user_stop", "hotkey_failed"})
 AUDIO_STATE_KINDS = frozenset(
     {"audio_lost", "audio_reopened", "audio_discontinuity", "audio_ended"}
 )
@@ -24,8 +32,9 @@ class TimelineEvent:
     Which fields are set depends on `kind`: `label` for a mark, an action event or
     `cursor_taken`, `delivery` and `bring_to_front` for an action event whose delivery is known,
     `source` and `reason` for an audio event, `reason` for a capture pause or end, `end_us` and
-    `peak_score` for a change burst, `width` and `height` for `capture_resized`, and `windows`
-    for `capture_excluded`.
+    `peak_score` for a change burst, `width` and `height` for `capture_resized`, `windows`
+    for `capture_excluded` and `capture_blacked_out`, `trigger` for `user_stop`, and `action`
+    and `keys` for `hotkey_failed`.
     """
 
     t_us: int
@@ -40,6 +49,9 @@ class TimelineEvent:
     windows: int | None = None
     delivery: str | None = None
     bring_to_front: bool | None = None
+    trigger: str | None = None
+    action: str | None = None
+    keys: str | None = None
 
 
 def _optional_int(entry: Mapping[str, object], name: str) -> int | None:
@@ -82,6 +94,9 @@ def parse_events(answer: Mapping[str, object]) -> tuple[TimelineEvent, ...]:
                 windows=_optional_int(entry, "windows"),
                 delivery=_optional_text(entry, "delivery"),
                 bring_to_front=bring_to_front if isinstance(bring_to_front, bool) else None,
+                trigger=_optional_text(entry, "trigger"),
+                action=_optional_text(entry, "action"),
+                keys=_optional_text(entry, "keys"),
             )
         )
     return tuple(events)
@@ -145,8 +160,23 @@ def capture_item(event: TimelineEvent) -> str:
             return f"ended at {at}{reason}"
         case "capture_resized":
             return f"resized to {event.width}x{event.height} at {at}"
+        case "capture_blacked_out":
+            return f"{event.windows} windows of excluded apps blacked out from {at}"
         case _:
             return f"{event.windows} windows excluded by their apps at {at}"
+
+
+def user_item(event: TimelineEvent) -> str:
+    """A user event in the list of what the user did."""
+    at = seconds(event.t_us)
+    match event.kind:
+        case "user_active":
+            return f"input after a pause at {at}"
+        case "user_stop":
+            how = "two Esc presses" if event.trigger == "double_esc" else "the stop hotkey"
+            return f"stopped the recording with {how} at {at}"
+        case _:
+            return f"{event.action} hotkey {event.keys} could not be registered at {at}"
 
 
 def audio_item(event: TimelineEvent) -> str:
@@ -160,14 +190,15 @@ def timeline_lines(events: Sequence[TimelineEvent]) -> list[str]:
     """The header lines for `events`, one per kind present.
 
     The lines come in this order: marks, agent actions, foreground input that took the user's
-    cursor, screen changes, sounds starting, capture, then audio sources. Event kinds freerun
-    does not know are left out.
+    cursor, the user's own input and hotkeys, screen changes, sounds starting, capture, then
+    audio sources. Event kinds freerun does not know are left out.
     """
     marks = [mark_item(event) for event in events if event.kind == "mark"]
     actions = [
         action_item(event) for event in events if event.kind in {"action_start", "action_end"}
     ]
     taken = [cursor_taken_item(event) for event in events if event.kind == "cursor_taken"]
+    user = [user_item(event) for event in events if event.kind in USER_KINDS]
     changes = [change_item(event) for event in events if event.kind == "change"]
     onsets = [seconds(event.t_us) for event in events if event.kind == "audio_onset"]
     capture = [capture_item(event) for event in events if event.kind in CAPTURE_KINDS]
@@ -179,6 +210,8 @@ def timeline_lines(events: Sequence[TimelineEvent]) -> list[str]:
         lines.append(listed("Agent actions", actions))
     if taken:
         lines.append(listed("Foreground input took the user's cursor and focus at", taken))
+    if user:
+        lines.append(listed("The user", user))
     if changes:
         lines.append(listed("Screen changes", changes))
     if onsets:

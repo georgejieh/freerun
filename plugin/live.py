@@ -12,7 +12,14 @@ from .daemon import DaemonClient, DaemonError, DaemonGone, PendingRequest
 from .handlers import FileTools, error_result
 from .live_errors import daemon_failure
 from .live_read import LiveRead, to_live_read
-from .live_request import DEFAULT_SPAN_US, LiveRequest, audio_sources, parse_live_read, parse_watch
+from .live_request import (
+    DEFAULT_SPAN_US,
+    LiveRequest,
+    audio_sources,
+    parse_live_read,
+    parse_watch,
+    start_controls,
+)
 from .live_result import live_envelope, seconds_fields
 from .route import RouteTable
 from .settings import Settings
@@ -94,6 +101,10 @@ class LiveTools:
         refused = self._consent.refusal(conversation_id or "", session_id or "")
         if refused is not None:
             return refused
+        return self.start_recording(args)
+
+    def start_recording(self, args: Mapping[str, object]) -> str:
+        """`start` once consent is settled: the tool result as JSON."""
         try:
             target, is_window = resolve_target(args.get("target") or "screen")
             sources = audio_sources(args.get("audio_sources"))
@@ -109,6 +120,7 @@ class LiveTools:
             "target": target,
             "audio_sources": sources,
             "fps": min(self._settings.capture_fps, MAX_CAPTURE_FPS),
+            **start_controls(self._settings),
         }
         try:
             started = report(self.request("start", fields, START_TIMEOUT_S))
@@ -128,6 +140,10 @@ class LiveTools:
         refused = self._consent.refusal(conversation_id or "", session_id or "")
         if refused is not None:
             return refused
+        return self.stop_recording()
+
+    def stop_recording(self) -> str:
+        """`stop` once consent is settled: the tool result as JSON."""
         try:
             return json.dumps(report(self.request("stop", {}, CONTROL_TIMEOUT_S)))
         except FAILURES as error:
@@ -147,11 +163,16 @@ class LiveTools:
         cursor. `cursor_taken_in_session` counts those of this session in the current
         recording, kept in this process: it resets with a new recording or a Hermes restart.
         Both count successful actions classified as foreground, not observed pointer movement.
+        The indicator, hotkeys, `user_idle_ms` and excluded apps come from freerund as they are.
         """
         session_id = session_id or ""
         refused = self._consent.read_refusal(conversation_id or "", session_id)
         if refused is not None:
             return refused
+        return self.recording_status(session_id)
+
+    def recording_status(self, session_id: str) -> str:
+        """`status` once consent is settled: the tool result as JSON."""
         try:
             status = report(self.request("status", {}, CONTROL_TIMEOUT_S))
         except FAILURES as error:
@@ -175,7 +196,10 @@ class LiveTools:
         refused = self._consent.refusal(conversation_id or "", session_id or "")
         if refused is not None:
             return refused
-        label = args.get("label", "")
+        return self.put_mark(args.get("label", ""))
+
+    def put_mark(self, label: object) -> str:
+        """`mark` once consent is settled: the tool result as JSON."""
         if not isinstance(label, str) or len(label) > MAX_LABEL_CHARS:
             return error_result(f"label must be text of at most {MAX_LABEL_CHARS} characters")
         try:
