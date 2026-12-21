@@ -1,5 +1,6 @@
 //! Recording cases: capture joined to the encoder, filling the hot tier.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -8,6 +9,7 @@ use freerund::clock::RecordingClock;
 use freerund::platform::windows::capture::{CaptureOptions, CaptureTarget};
 use freerund::platform::windows::encode::EncodeOptions;
 use freerund::platform::windows::record::{RecordOptions, Recorder};
+use freerund::timeline::Timeline;
 
 use super::{WARMUP, cycle_share, process_cpu, process_cycles};
 
@@ -28,7 +30,12 @@ pub(super) fn case(
         encode: EncodeOptions { force_software },
         ..RecordOptions::default()
     };
-    let recorder = match Recorder::start(target, options, RecordingClock::start()) {
+    let recorder = match Recorder::start(
+        target,
+        options,
+        RecordingClock::start(),
+        Arc::new(Timeline::new()),
+    ) {
         Ok(recorder) => recorder,
         Err(error) => {
             println!("{name}: recording did not start: {error}");

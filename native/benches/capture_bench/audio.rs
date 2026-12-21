@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use freerund::audio::AudioSource;
 use freerund::clock::RecordingClock;
 use freerund::platform::windows::audio::{AudioCapture, AudioOptions};
+use freerund::timeline::Timeline;
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
@@ -116,13 +117,14 @@ pub(super) fn case(measure: Duration, cycles_per_second: Option<f64>) -> Result<
     std::thread::sleep(WARMUP);
     let (baseline, baseline_cpu) = share(measure, cycles_per_second);
     let options = AudioOptions::new(&AudioSource::ALL, Some(std::process::id()));
-    let capture = match AudioCapture::start(options, RecordingClock::start()) {
-        Ok(capture) => capture,
-        Err(error) => {
-            println!("audio: capture did not start: {error}");
-            return Err(());
-        }
-    };
+    let capture =
+        match AudioCapture::start(options, RecordingClock::start(), Arc::new(Timeline::new())) {
+            Ok(capture) => capture,
+            Err(error) => {
+                println!("audio: capture did not start: {error}");
+                return Err(());
+            }
+        };
     std::thread::sleep(WARMUP);
     let (capturing, capturing_cpu) = share(measure, cycles_per_second);
     let held_s: Vec<String> = AudioSource::ALL

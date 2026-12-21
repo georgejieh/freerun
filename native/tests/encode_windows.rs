@@ -9,7 +9,7 @@ mod support;
 
 use std::process::Command;
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use freerund::clock::RecordingClock;
@@ -20,6 +20,7 @@ use freerund::h264::inspect;
 use freerund::platform::windows::capture::CaptureTarget;
 use freerund::platform::windows::encode::EncodeOptions;
 use freerund::platform::windows::record::{RecordOptions, Recorder};
+use freerund::timeline::Timeline;
 use support::window::TestWindow;
 
 /// Time each recording runs.
@@ -56,6 +57,7 @@ fn record(window: &TestWindow, encode: EncodeOptions) -> Recorder {
             ..RecordOptions::default()
         },
         RecordingClock::start(),
+        Arc::new(Timeline::new()),
     )
     .expect("recording starts")
 }

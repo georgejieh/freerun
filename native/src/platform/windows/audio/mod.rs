@@ -25,6 +25,7 @@ use crate::audio::{AudioEvent, AudioSource};
 use crate::clock::RecordingClock;
 use crate::encoder::HOT_SECONDS;
 use crate::hot::{PcmError, PcmRing};
+use crate::timeline::Timeline;
 
 pub use stream::WasapiStream;
 
@@ -134,16 +135,20 @@ type Rings = Vec<(AudioSource, Arc<Mutex<PcmRing>>)>;
 /// Running audio capture. Dropping it stops the audio thread.
 pub struct AudioCapture {
     rings: Rings,
-    events: Arc<Mutex<Vec<AudioEvent>>>,
+    timeline: Arc<Timeline>,
     stop: Arc<StopSignal>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl AudioCapture {
     /// Opens every source of `options` and starts reading them on a new thread, stamping audio
-    /// with `clock`. Returns once all are open; a source that does not open fails the start,
-    /// and no other source is opened in its place.
-    pub fn start(options: AudioOptions, clock: RecordingClock) -> Result<Self, AudioError> {
+    /// with `clock` and reporting events and progress to `timeline`. Returns once all are open;
+    /// a source that does not open fails the start, and no other source is opened in its place.
+    pub fn start(
+        options: AudioOptions,
+        clock: RecordingClock,
+        timeline: Arc<Timeline>,
+    ) -> Result<Self, AudioError> {
         if options.audio_sources.is_empty() {
             return Err(AudioError::NoSources);
         }
@@ -151,19 +156,18 @@ impl AudioCapture {
             return Err(AudioError::NoAppTarget);
         }
         let stop = Arc::new(StopSignal::new()?);
-        let events = Arc::new(Mutex::new(Vec::new()));
         let (started_sender, started) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("freerund-audio".into())
             .spawn({
                 let stop = Arc::clone(&stop);
-                let events = Arc::clone(&events);
-                move || thread::audio_thread(&options, &clock, &stop, &events, &started_sender)
+                let timeline = Arc::clone(&timeline);
+                move || thread::audio_thread(&options, &clock, &stop, &timeline, &started_sender)
             })?;
         match started.recv() {
             Ok(Ok(rings)) => Ok(Self {
                 rings,
-                events,
+                timeline,
                 stop,
                 thread: Some(thread),
             }),
@@ -194,12 +198,9 @@ impl AudioCapture {
             .map(|(_, ring)| ring)
     }
 
-    /// The audio events so far.
+    /// The audio events so far, as the timeline keeps them.
     pub fn events(&self) -> Vec<AudioEvent> {
-        self.events
-            .lock()
-            .map(|events| events.clone())
-            .unwrap_or_default()
+        self.timeline.lock().audio_events().copied().collect()
     }
 
     /// Whether the audio thread has ended by itself.

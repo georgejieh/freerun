@@ -10,4 +10,5 @@ pub mod hot;
 pub mod platform;
 pub mod scale;
 pub mod server;
+pub mod timeline;
 pub mod wire;
