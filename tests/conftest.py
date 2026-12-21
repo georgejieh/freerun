@@ -15,6 +15,7 @@ package.__path__ = [str(ROOT)]
 sys.modules.setdefault("freerun", package)
 
 from freerun.plugin.probe import find_tool  # noqa: E402
+from freerun.plugin.settings import Settings  # noqa: E402
 from make_fixtures import make_all  # noqa: E402
 
 
@@ -43,6 +44,28 @@ def ffprobe() -> str:
 def media(ffmpeg: str) -> dict[str, Path]:
     """Every media fixture by file name, built on first use."""
     return make_all(FIXTURE_DIR, ffmpeg)
+
+
+def debug_binary() -> Path:
+    """Where `cargo build` in native/ writes the daemon."""
+    target = Path(os.environ.get("CARGO_TARGET_DIR") or "target")
+    if not target.is_absolute():
+        target = ROOT / "native" / target
+    return target / "debug" / ("freerund.exe" if sys.platform == "win32" else "freerund")
+
+
+@pytest.fixture
+def native_settings() -> Settings:
+    """Settings that run the debug build of freerund; skips off Windows and without the build."""
+    if sys.platform != "win32":
+        pytest.skip("freerund serves on Windows only so far")
+    path = debug_binary()
+    if not path.is_file():
+        message = f"{path} is not built; run `cargo build` in native/"
+        if os.environ.get("CI"):
+            pytest.fail(message)
+        pytest.skip(message)
+    return Settings(daemon_path=str(path))
 
 
 class FakeContext:

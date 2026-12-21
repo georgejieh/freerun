@@ -1,0 +1,68 @@
+"""The tool errors for what freerund answers or fails to answer, worded for the model."""
+
+import json
+import logging
+
+from .consent import CONSENT_REQUIRED
+from .daemon import DaemonError, DaemonGone, DaemonRequestError, DaemonUnsupported
+from .live_result import in_seconds
+
+logger = logging.getLogger(__name__)
+
+READ_OPS = frozenset({"read", "watch", "metadata"})
+NOT_RECORDING = "No recording is running. Call freerun_start to start one."
+NOT_RECORDING_READ = (
+    "No recording is running. Call freerun_start to start one, or pass the absolute path of a "
+    "video file as `source`."
+)
+FULL_RESOLUTION = (
+    "A crop, or a size other than the stored frame size, needs the full-resolution tier, which "
+    "this build does not keep. Read again without `crop` and `size`."
+)
+OFF_WINDOWS = (
+    "freerun records the screen on Windows only so far. Pass the absolute path of a video file as "
+    "`source` to read a file."
+)
+
+
+def tool_error(message: str, code: str) -> str:
+    """A tool error the model can read and act on, with freerund's error code."""
+    return json.dumps({"error": message, "code": code})
+
+
+def daemon_failure(error: DaemonError | TimeoutError, op: str) -> str:
+    """The tool error for `error`, met while running freerund's `op`."""
+    if isinstance(error, DaemonRequestError):
+        return tool_error(request_error_message(error, op), error.code)
+    if isinstance(error, DaemonUnsupported):
+        return tool_error(OFF_WINDOWS, "unsupported")
+    if isinstance(error, TimeoutError):
+        return tool_error(f"freerund did not answer `{op}` in time; try again.", "timeout")
+    logger.warning("freerun %s failed: %s", op, error)
+    if isinstance(error, DaemonGone):
+        return tool_error(f"{error}; try again.", "daemon_gone")
+    return tool_error(str(error), "daemon_failed")
+
+
+def request_error_message(error: DaemonRequestError, op: str) -> str:
+    """What the model reads for freerund's error answer to `op`."""
+    message = in_seconds(error.message)
+    if error.code == "not_recording":
+        return NOT_RECORDING_READ if op in READ_OPS else NOT_RECORDING
+    if error.code == "unsupported" and op in {"read", "watch"}:
+        return FULL_RESOLUTION
+    if error.code == "busy" and op == "start":
+        return (
+            f"A recording is already running ({message}). Call freerun_status to see it, or "
+            "freerun_stop to end it before starting another."
+        )
+    templates = {
+        "busy": "freerund is busy: {message}. Try again when the running read or watch ends.",
+        "out_of_range": (
+            "{message}. Call freerun_metadata to see which seconds the replay buffer holds."
+        ),
+        "cancelled": "The {op} was cancelled before it returned anything.",
+        "capture_failed": "Capture could not start: {message}",
+        "consent_required": CONSENT_REQUIRED,
+    }
+    return templates.get(error.code, "{message}").format(message=message, op=op)

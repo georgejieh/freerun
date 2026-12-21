@@ -38,6 +38,11 @@ Each name used in more than one file means one thing in Python, Rust, the wire p
 | read slot | One of the 2 reads or watches that may run at once across a daemon. A request that finds both taken answers `busy` |
 | watch | A read of what happens from the time of the request for `seconds`. With `until_event` it ends 1 s after the first change burst or audio onset, and `ended_by` says why it ended: `end`, `change`, `audio_onset` or `cancelled` |
 | test pattern | The `test_pattern` target of debug builds: a recording with no capture device whose colour steps every second and whose audio sources hold a tone in odd seconds, for tests through the pipe |
+| `LiveRequest` | A live `read` or `watch` as the plugin sends it: its wire arguments, whether its start still has to be found, whether frames are wanted, and its notes |
+| `TimelineEvent` | One event of an `events` answer, parsed by the plugin: its time, kind and the fields of that kind |
+| `capture_fps` | The setting for the frame rate `freerun_start` asks a recording to capture at, 30 by default |
+| `screen_audio_sources`, `window_audio_sources` | The settings for the audio sources `freerun_start` records when the model names none: `system` and `mic` for a monitor, `app` for a window, by default |
+| live tools | `freerun_start`, `freerun_stop`, `freerun_status`, `freerun_mark`, `freerun_watch`, and `freerun_read` and `freerun_metadata` without a file. `LiveTools` in `plugin/live.py` holds their handlers |
 | `started_unix_ms` | When a recording started, in milliseconds since the Unix epoch, in `start` and `metadata` |
 | mark | A labelled point in time, set by the user's hotkey or by the model |
 | event | One entry on the timeline: a capture event, an audio event, a mark, an action event or a change burst. `events` lists them in time order |

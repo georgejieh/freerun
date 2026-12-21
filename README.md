@@ -8,13 +8,13 @@ Uses include playtesting a game you are building, reviewing a music video, follo
 
 ## Status
 
-Early development. The design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Watching video files works today; the rest is not started.
+Early development. The design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Watching video files works today. Recording the screen works on Windows with a `freerund` you build from `native/` and name in the `daemon_path` setting; there is no download of it yet.
 
 | Part | State |
 | --- | --- |
 | Watching video files (`freerun_metadata`, `freerun_read`) | Works |
 | Playtesting a Godot game from a recorded run (addon and skills) | Works |
-| Recording and the replay buffer (Windows): live screen and live audio | Not started |
+| Recording and the replay buffer (Windows): live screen and live audio (`freerun_start`, `freerun_read`, `freerun_watch`) | Works with a self-built `freerund` |
 | Acting on the computer and watching the result | Not started |
 | Watching alongside you, overlays, voice | Not started |
 | macOS and Linux | Not started |
@@ -30,10 +30,12 @@ hermes plugins enable freerun
 
 To work on the plugin, link a checkout into a separate development Hermes home instead. [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) describes `scripts/dev_link.py`.
 
-The plugin adds two tools and two skills:
+The plugin adds these tools and two skills:
 
-- `freerun_metadata` returns the duration, size, frame rate and audio presence of a video file.
-- `freerun_read` returns frames and audio from a range of a video file, at the frame rate, size and crop the agent chooses. A read returns at most 50 frames.
+- `freerun_metadata` returns the duration, size, frame rate and audio presence of a video file, or describes the live recording.
+- `freerun_read` returns frames and audio from a range of a video file, at the frame rate, size and crop the agent chooses, or from a range of the live recording. A read returns at most 50 frames.
+- `freerun_start` starts recording the screen, a monitor or a window with its sound, after you approve it once in the conversation. `freerun_stop` stops it and `freerun_status` reports on it.
+- `freerun_mark` puts a labelled mark on the recording, and `freerun_watch` returns what happens over the next seconds, or until the screen changes or a sound starts.
 - The `freerun:video-review` skill describes how to review a video. The `freerun:playtest` skill describes how to record and review a repeatable run of a Godot game.
 
 ## Requirements

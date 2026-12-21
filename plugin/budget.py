@@ -30,6 +30,15 @@ class Limits:
     max_audio_s: float = 240.0
 
 
+def route_audio_note(route: Route) -> str | None:
+    """Why media on `route` leave the audio out, or None when they carry it."""
+    if route == "codex":
+        return None
+    if route == "unknown":
+        return "audio left out: the model endpoint of this session is not known yet"
+    return "audio left out: the current model takes no audio in tool results"
+
+
 def frame_b64_bytes(size: int) -> int:
     """Expected base64 size of one JPEG frame at long edge `size`."""
     return int(JPEG_BYTES_AT_768 * (size / REFERENCE_SIZE) ** 2 * BASE64_GROWTH)
@@ -63,12 +72,10 @@ def fit_request(
     """`request` reduced to fit `route` and `limits`: audio first, then frame rate, then size."""
     notes: list[str] = []
     span_s = request.end_s - request.start_s
-    if request.has_audio and route != "codex":
+    audio_note = route_audio_note(route)
+    if request.has_audio and audio_note is not None:
         request = dataclasses.replace(request, has_audio=False)
-        if route == "unknown":
-            notes.append("audio left out: the model endpoint of this session is not known yet")
-        else:
-            notes.append("audio left out: the current model takes no audio in tool results")
+        notes.append(audio_note)
     if request.has_audio and span_s > limits.max_audio_s:
         request = dataclasses.replace(request, has_audio=False)
         notes.append(f"audio left out: the range is longer than {limits.max_audio_s:g} s")

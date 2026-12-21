@@ -29,7 +29,7 @@ from freerun.plugin.daemon import (
     DaemonRequestError,
     DaemonUnsupported,
 )
-from freerun.plugin.live_read import parse_read_blob, read_live
+from freerun.plugin.live_read import parse_read_blob, to_live_read
 from freerun.plugin.settings import Settings
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -42,28 +42,6 @@ def start_test_pattern(client: DaemonClient) -> None:
         "start", {"target": "test_pattern", "audio_sources": ["system"]}, timeout_s=WAIT_S
     )
     assert started["ok"] is True
-
-
-def debug_binary() -> Path:
-    """Where `cargo build` in native/ writes the daemon."""
-    target = Path(os.environ.get("CARGO_TARGET_DIR") or "target")
-    if not target.is_absolute():
-        target = ROOT / "native" / target
-    return target / "debug" / ("freerund.exe" if sys.platform == "win32" else "freerund")
-
-
-@pytest.fixture
-def native_settings() -> Settings:
-    """Settings that run the debug build of freerund."""
-    if sys.platform != "win32":
-        pytest.skip("freerund serves on Windows only so far")
-    path = debug_binary()
-    if not path.is_file():
-        message = f"{path} is not built; run `cargo build` in native/"
-        if os.environ.get("CI"):
-            pytest.fail(message)
-        pytest.skip(message)
-    return Settings(daemon_path=str(path))
 
 
 class Daemons:
@@ -278,12 +256,13 @@ def test_recording_ops_need_a_recording_and_reads_return_frames(daemons: Daemons
     assert raised.value.code == "not_recording"
     start_test_pattern(client)
     with pytest.raises(DaemonRequestError) as raised:
-        read_live(client, "read", {"since": "last_mark", "fps": 2}, timeout_s=WAIT_S)
+        client.request("read", {"since": "last_mark", "fps": 2}, timeout_s=WAIT_S)
     assert raised.value.code == "out_of_range"
     time.sleep(0.2)
     mark = client.request("mark", {"label": "go"}, timeout_s=WAIT_S)
     time.sleep(1.0)
-    result = read_live(client, "read", {"since": "last_mark", "fps": 2}, timeout_s=WAIT_S)
+    answer = client.request("read", {"since": "last_mark", "fps": 2}, timeout_s=WAIT_S)
+    result = to_live_read(answer, "read")
     assert result.start_us == mark["t_us"]
     assert len(result.frames) >= 2
     assert all(base64.b64decode(frame.jpeg_b64)[:2] == b"\xff\xd8" for frame in result.frames)

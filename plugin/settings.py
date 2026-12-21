@@ -8,18 +8,26 @@ from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
 
+AUDIO_SOURCES = ("app", "system", "mic")
+
 
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Every setting with its default. `read_size` is a long edge in pixels.
 
     `daemon_path` is the freerund binary to run; None leaves the choice to the plugin.
+    `capture_fps` is the frame rate a recording captures at, 1 to 60. `screen_audio_sources` and
+    `window_audio_sources` are the audio sources `freerun_start` records when the model names
+    none, for a monitor and for a window; an empty list records no audio.
     """
 
     read_size: int = 768
     read_fps: float = 2.0
     max_frames_per_read: int = 50
     daemon_path: str | None = None
+    capture_fps: int = 30
+    screen_audio_sources: tuple[str, ...] = ("system", "mic")
+    window_audio_sources: tuple[str, ...] = ("app",)
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object]) -> Settings:
@@ -30,16 +38,11 @@ class Settings:
                 continue
             value = coerce(raw[field.name], field.default)
             if value is None:
-                wanted = (
-                    "path"
-                    if field.default is None
-                    else f"positive finite {type(field.default).__name__}"
-                )
                 logger.warning(
                     "freerun setting %s=%r is not a %s; using %r",
                     field.name,
                     raw[field.name],
-                    wanted,
+                    wanted(field.default),
                     field.default,
                 )
                 continue
@@ -47,15 +50,35 @@ class Settings:
         return cls(**values)
 
 
+def wanted(default: object) -> str:
+    """What a setting with `default` takes, in words."""
+    if default is None:
+        return "path"
+    if isinstance(default, tuple):
+        return f"list of {', '.join(AUDIO_SOURCES)}"
+    return f"positive finite {type(default).__name__}"
+
+
 def coerce(value: object, default: object) -> object | None:
     """`value` as the type of `default`, else None.
 
-    A setting whose default is None is a path and takes non-empty text. Any other setting takes
-    a positive finite number; True and False are not numbers, and an integer too large for a
-    float is not finite.
+    A setting whose default is None is a path and takes non-empty text. A setting whose default
+    is a tuple takes a list of audio source names, each once, and may be empty. Any other setting
+    takes a positive finite number.
     """
     if default is None:
         return value if isinstance(value, str) and value.strip() else None
+    if isinstance(default, tuple):
+        is_names = isinstance(value, list | tuple) and all(name in AUDIO_SOURCES for name in value)
+        return tuple(dict.fromkeys(value)) if is_names else None
+    return positive_number(value, default)
+
+
+def positive_number(value: object, default: object) -> object | None:
+    """`value` as a positive finite number of the type of `default`, else None.
+
+    True and False are not numbers, and an integer too large for a float is not finite.
+    """
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
     try:

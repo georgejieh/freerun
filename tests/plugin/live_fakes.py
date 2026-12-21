@@ -1,0 +1,150 @@
+"""Read blobs as freerund writes them, and stand-ins for the freerund client and a local turn."""
+
+import base64
+import json
+import threading
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+
+from freerun.plugin import wire
+from freerun.plugin.daemon import DaemonError
+from freerun.plugin.live_read import CONTENT_TYPE
+
+WAV = base64.b64encode(b"RIFF....WAVEfmt " + bytes(64)).decode()
+
+type Answer = dict[str, object] | wire.Blob | DaemonError | Callable[[dict[str, object]], object]
+
+
+def jpeg_b64(index: int, size: int = 32) -> str:
+    """A stand-in base64 JPEG of about `size` bytes, different for each `index`."""
+    return base64.b64encode(b"\xff\xd8" + index.to_bytes(4, "little") + bytes(size)).decode()
+
+
+def read_blob(
+    frame_times_us: Sequence[int] = (1_000_000, 1_500_000),
+    *,
+    start_us: int = 1_000_000,
+    end_us: int = 2_000_000,
+    has_audio: bool = True,
+    jpeg_bytes: int = 32,
+    **header: object,
+) -> wire.Blob:
+    """A read result with a frame at each of `frame_times_us`, and a clip unless `has_audio`.
+
+    `header` adds or replaces header fields.
+    """
+    jpegs = [jpeg_b64(index, jpeg_bytes) for index in range(len(frame_times_us))]
+    frames, offset = [], 0
+    for index, (t_us, jpeg) in enumerate(zip(frame_times_us, jpegs, strict=True)):
+        frames.append(
+            {"t_us": t_us, "change_score": 0.5, "keyframe": index == 0, "offset": offset,
+             "length": len(jpeg)}
+        )  # fmt: skip
+        offset += len(jpeg)
+    audio = (
+        {"offset": offset, "length": len(WAV), "start_us": start_us, "end_us": end_us}
+        if has_audio
+        else None
+    )
+    fields = {
+        "recording_id": "0123456789abcdef", "start_us": start_us, "end_us": end_us, "fps": 2.0,
+        "size": {"width": 768, "height": 432}, "frames": frames, "skipped": [], "audio": audio,
+        "audio_onsets_us": [], "notes": [], "cancelled": False, **header,
+    }  # fmt: skip
+    payload = "".join(jpegs) + (WAV if has_audio else "")
+    data = json.dumps(fields).encode() + b"\n" + payload.encode()
+    return wire.Blob(id=1, content_type=CONTENT_TYPE, data=data, is_stopped=False)
+
+
+class FakePending:
+    """A sent request whose answer `wait` returns, once `release` is called when held."""
+
+    def __init__(self, request_id: int, op: str, answer: object, *, is_held: bool) -> None:
+        self.id = request_id
+        self.op = op
+        self.answer = answer
+        self.released = threading.Event()
+        if not is_held:
+            self.released.set()
+
+    def wait(self) -> object:
+        assert self.released.wait(10), f"`{self.op}` was never released"
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+class FakeClient:
+    """Answers each op from `answers` and records every request.
+
+    A request whose op is in `held` waits until `cancel` names it.
+    """
+
+    def __init__(self, answers: dict[str, Answer], held: frozenset[str] = frozenset()) -> None:
+        self.answers = answers
+        self.held = held
+        self.requests: list[tuple[str, dict[str, object]]] = []
+        self.pending: dict[int, FakePending] = {}
+        self.cancelled: list[int] = []
+        self.submitted = threading.Event()
+
+    def answer(self, op: str, args: dict[str, object]) -> object:
+        self.requests.append((op, dict(args)))
+        answer = self.answers.get(op, {"v": 1, "id": 1, "ok": True})
+        return answer(args) if callable(answer) else answer
+
+    def request(
+        self, op: str, args: dict[str, object] | None = None, *, timeout_s: float
+    ) -> object:
+        answer = self.answer(op, args or {})
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def submit(
+        self, op: str, args: dict[str, object] | None = None, *, timeout_s: float
+    ) -> FakePending:
+        pending = FakePending(
+            len(self.requests) + 1, op, self.answer(op, args or {}), is_held=op in self.held
+        )
+        self.pending[pending.id] = pending
+        self.submitted.set()
+        return pending
+
+    def cancel(self, request_id: int, *, timeout_s: float = 2.0) -> bool:
+        self.cancelled.append(request_id)
+        pending = self.pending.get(request_id)
+        if pending is not None:
+            pending.released.set()
+        return pending is not None
+
+    def ops(self) -> list[str]:
+        return [op for op, _ in self.requests]
+
+    def args_of(self, op: str) -> dict[str, object]:
+        return next(args for name, args in self.requests if name == op)
+
+
+@dataclass
+class LocalTurn:
+    """A turn of a local CLI session, in the main agent unless `delegated`."""
+
+    delegated: bool = False
+
+    def session_surface(self) -> str:
+        return "cli"
+
+    def session_source(self) -> str:
+        return "cli"
+
+    def turn_origin(self) -> str | None:
+        return None
+
+    def in_delegated_child(self) -> bool:
+        return self.delegated
+
+    def fork_origin(self) -> str:
+        return ""
+
+    def current_cron_execution(self) -> object:
+        return None

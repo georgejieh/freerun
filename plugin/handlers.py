@@ -16,9 +16,7 @@ from .video_file import READ_TIMEOUT_S, file_span, read_video_file
 
 logger = logging.getLogger(__name__)
 
-NO_LIVE_RECORDING = (
-    "No live recording is running. Pass the absolute path of a video file as `source`."
-)
+NOT_A_FILE = "source must be the absolute path of a video file"
 # Failures a read can meet: bad arguments and unreadable files raise ValueError, a child process
 # that cannot start raises OSError, and one that runs past its deadline raises
 # ProcessTimeoutError, a ValueError.
@@ -90,7 +88,7 @@ def video_path(args: dict[str, object]) -> Path:
     """The existing video file named by `args["source"]`."""
     source = args.get("source")
     if not isinstance(source, str) or source in {"", "live"}:
-        raise ValueError(NO_LIVE_RECORDING)
+        raise ValueError(NOT_A_FILE)
     path = Path(source).expanduser()
     if not path.is_absolute():
         raise ValueError(f"source must be an absolute path, got {source!r}")

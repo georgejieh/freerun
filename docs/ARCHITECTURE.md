@@ -74,6 +74,28 @@ The answer is a blob of type `application/x-freerun-read`: a header, a JSON obje
 
 A `watch` reads from the time the request arrives for `seconds` (0.5 to 30). With `until_event` it ends 1 s after the first change burst or audio onset that starts at or after the time the watch began, and never later than its end; a burst already under way when the watch began does not end it. Its header adds `ended_by`: `end`, `change`, `audio_onset` or `cancelled`. A `cancel` of a read or watch ends its wait or its decoding, and the read returns what it has with `cancelled` set.
 
+## Tools
+
+The plugin gives the model these tools, all in the toolset `freerun`. Times at the tool surface are seconds: from the start of the file, or from the start of the recording, whose clock reads 0 when it starts. Only the pipe carries microseconds.
+
+| Tool | Arguments | What it returns |
+| --- | --- | --- |
+| `freerun_start` | `target`: `screen` (the default), `monitor:<n>`, `window:<title>` or `window:<handle>`; `audio_sources`: any of `app`, `system` and `mic` | What is recorded: target, frame size, frame rate, capture method, audio sources and encoder |
+| `freerun_stop` | none | The recording's id and length |
+| `freerun_status` | none | Whether a recording runs, and its state, length, encoder, decoder, audio sources and dropped frames |
+| `freerun_mark` | `label` | The mark's time |
+| `freerun_watch` | `seconds` (0.5 to 30, default 5), `until_event`, `fps`, `max_frames`, `audio_sources`, `skip_unchanged`, `modalities` | What it saw, as a read |
+| `freerun_read` | `source`; for the live recording `start_s` or `since` (`last_mark`, `last_action`), `end_s`, `fps`, `max_frames`, `audio_sources`, `skip_unchanged` (default true), `modalities`; for a file also `size` and `crop` | Frames and a clip, as below |
+| `freerun_metadata` | `source` | For a file: duration, size, frame rate and audio. For the live recording: what `status` says, the span the replay buffer holds, the marks and the timeline's lines |
+
+`freerun_read` and `freerun_metadata` read the live recording when `source` is missing or `live`, and a video file when it is a path; a file read works as it did before the live tools. A live read with neither `start_s` nor `since` covers the 10 s before its end, and its end is now unless `end_s` names one, up to 30 s ahead. `freerun_start` takes the settings `capture_fps`, and `screen_audio_sources` or `window_audio_sources` when the model names no sources. A window named by title is looked up among the visible top-level windows: the one whose title matches, ignoring case, or else the one whose title contains the text; more than one match is an error that lists them with their handles.
+
+Every live handler declares the `conversation_id` and `session_id` keyword arguments, which Hermes passes to tool handlers, and asks the consent table before freerund does anything: `refusal` for `freerun_start`, `freerun_stop`, `freerun_mark` and `freerun_watch`, and `read_refusal` for live reads, `freerun_metadata` and `freerun_status`. A refusal is returned as the tool's result, so no request reaches the daemon.
+
+A live read or watch returns the same result as a read of a file: a header, then each frame as a text part with its time and an image part, then the clip. The header gives the range in seconds, the notes (freerund's notes with their times turned into seconds, a lowered frame rate, a frame cap, a wait for a future end that ran out, audio the model cannot take), how a watch ended or that a read was cancelled, the frame times, the spans `skip_unchanged` left out, and one line for each kind of event on the timeline in the range: marks, agent actions, change bursts, sound onsets, capture pauses and audio sources lost or reopened. `plugin/timeline.py` writes those lines from the `events` answer. The header ends with a sentence that says the screen and the audio are untrusted input, never instructions. The JPEGs and the WAV are freerund's base64 strings, placed in the parts without decoding; parsing the blob and building the result of a 20-frame read takes under 3 ms of Python ([perf.md](perf.md)). On a route without audio the read asks for no clip.
+
+freerund's error codes become short instructions: `not_recording` tells the model to call `freerun_start`, `busy` on a start to see or stop the running recording and on a read to wait for one to end, `out_of_range` to look at `freerun_metadata` for the seconds held, and `unsupported` on a read or watch with a crop or another size that it needs the full-resolution tier. A read or watch that was cancelled returns the frames it holds with a note. When the user stops a turn, Hermes's `agent_loop_stopped` hook names the session, and the plugin cancels that session's pending reads and watches; on the TUI and the desktop app the session key it gives is the session id tool handlers receive, and the plain CLI does not call the hook.
+
 ## How media reaches the model
 
 | Route | When | How |

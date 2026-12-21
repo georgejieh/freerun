@@ -6,7 +6,7 @@ from pathlib import Path
 from . import schemas
 from .budget import Limits
 from .consent import Consent
-from .handlers import FileTools
+from .live import LiveTools
 from .route import RouteTable
 from .settings import Settings
 
@@ -19,13 +19,21 @@ def register(ctx: object) -> None:
     raw = {field.name: ctx.get_config(field.name) for field in dataclasses.fields(Settings)}
     settings = Settings.from_mapping(raw)
     routes = RouteTable()
-    tools = FileTools(settings, routes, Limits())
-    ctx.register_tool(
-        name="freerun_metadata", toolset=TOOLSET, schema=schemas.METADATA, handler=tools.metadata
-    )
-    ctx.register_tool(name="freerun_read", toolset=TOOLSET, schema=schemas.READ, handler=tools.read)
-    ctx.register_hook("pre_api_request", routes.on_pre_api_request)
     consent = Consent(ctx)
+    tools = LiveTools(settings, routes, Limits(), consent)
+    handlers = {
+        "freerun_metadata": tools.metadata,
+        "freerun_read": tools.read,
+        "freerun_start": tools.start,
+        "freerun_stop": tools.stop,
+        "freerun_status": tools.status,
+        "freerun_mark": tools.mark,
+        "freerun_watch": tools.watch,
+    }
+    for schema in schemas.TOOLS:
+        name = str(schema["name"])
+        ctx.register_tool(name=name, toolset=TOOLSET, schema=schema, handler=handlers[name])
+    ctx.register_hook("pre_api_request", routes.on_pre_api_request)
     ctx.register_hook("pre_tool_call", consent.on_pre_tool_call)
     ctx.register_hook("pre_approval_request", consent.on_pre_approval_request)
     ctx.register_hook("post_approval_response", consent.on_post_approval_response)
@@ -34,5 +42,6 @@ def register(ctx: object) -> None:
     ctx.register_hook("post_compaction", consent.on_post_compaction)
     ctx.register_hook("on_session_finalize", consent.on_session_finalize)
     ctx.register_hook("on_session_reset", consent.on_session_reset)
+    ctx.register_hook("agent_loop_stopped", tools.on_agent_loop_stopped)
     for skill_md in sorted(SKILLS_DIR.glob("*/SKILL.md")):
         ctx.register_skill(skill_md.parent.name, skill_md)
