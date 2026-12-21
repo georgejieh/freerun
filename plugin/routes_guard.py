@@ -1,34 +1,44 @@
 """The guard that sends a web search typed into a browser through the screen to a search tool.
 
 The `pre_tool_call` hook blocks a computer_use `type` or `set_value` whose text is a web search
-going into a browser while the session's latest model request offered a web search tool, and its
-message names that tool. Hermes returns the message to the model as the call's result.
+going into a browser while the session's latest model request that freerun could read listed a
+web search tool, directly or in a recognised Tool Search catalog, and its message names that
+tool. Hermes returns the message to the model as the call's result.
 
-computer_use's arguments do not name the window or field that typed text goes to: input goes to
-the target of the last capture or `focus_app`, into the field that has focus. So the
-`post_tool_call` hook keeps, per session, what computer_use's own results showed: the target's app
-and window title from the last capture (or the app of the last `focus_app`), that capture's
-elements, and the field the last action gave focus to. These stay in the plugin process and are
-kept whether or not freerun records.
+computer_use's arguments include `app`, `pid`, `window_id` and `element`, but an app or window id
+does not retarget ordinary input: it goes to the target of the last capture or `focus_app`, into
+the field that has focus. `set_value` with `element` N sets that element directly. So the
+`post_tool_call` hook keeps, per session, what computer_use's own results and arguments showed:
+the target's app and window title from the last capture (or the app of the last `focus_app`),
+that capture's elements, and the field the last action gave focus to, from an element click or a
+key. The check reads the current call's `app` argument as well as that memory. These stay in the
+plugin process and are kept whether or not freerun records.
 
 A target is a browser when its app name or bundle id is a known browser's, or its window title
-ends with a known browser's name. Text goes into the address bar after a click on, or `set_value`
-of, an element labelled as one (such as "Address and search bar" or "Search or enter address"),
-or after a key that focuses it (ctrl+l, alt+d, f6, cmd+l, ctrl+t, cmd+t). Text goes into a search
-engine's search box after a click on an element whose label or role says search, on a page whose
-title starts with a search engine's name or ends with its results marker. A search is text that is
-not a URL: in the address bar it must also hold a space, since one word may be a site name the
-browser completes.
+ends with a known browser's name. Text goes into the address bar after a click on an element
+labelled as one (such as "Address and search bar" or "Search or enter address"), after a key
+that focuses it (ctrl+l, alt+d, f6, cmd+l, ctrl+t, cmd+t, written exactly so), or with
+`set_value` of such an element. Text goes into a search engine's search box after a click on an
+element whose label or role says search, or with `set_value` of one, on a page the title shows
+to be a search engine's: its first part equals a listed engine's name (or ends in " at
+DuckDuckGo"), or a later part equals a results marker. The current `set_value` with `element` N
+is classified from the captured element N but does not change the remembered focus. A search is
+any text that is not a URL or a host name: in the address bar it must also hold whitespace, since
+one word may be a site name the browser completes.
 
-Everything else is allowed, including: typing after a click by coordinates, whose element is not
-known; a target or field no capture showed; a page's own search box on a site that is not a
-search engine; a one-word query in the address bar; text pasted or dragged in; a browser driven
-through another tool. pre_tool_call sees computer_use once per action: Hermes's agent loop unwraps
-the `tool_call` bridge before the hook and then runs the call with the hook skipped, and
-`handle_function_call` unwraps a `tool_call` it is given before running the hook for the inner
-call, which is the path `freerun_act_and_watch` takes. The guard looks only at calls named
-computer_use, so neither the bridge call nor the `freerun_act_and_watch` call around an action is
-checked a second time.
+Everything else is allowed, so the guard can miss, but a miss is possible, not certain: a focus
+shortcut works whatever the language of the labels, and an app not in the list can still match by
+its window title. It allows, among other things: typing after a click by coordinates, whose
+element is not known; an element the capture did not return; a target or field no capture showed;
+a page's own search box on a site that is not a search engine; a one-word query in the address
+bar; text pasted or dragged in; a browser driven through another tool. The remembered focus can be
+stale: only the app name is compared when a capture arrives, not the window. The guard classifies
+strings, not intent, so text is judged as written. pre_tool_call sees computer_use once per
+action: Hermes's agent loop unwraps the `tool_call` bridge before the hook and then runs the call
+with the hook skipped, and `handle_function_call` unwraps a `tool_call` it is given before running
+the hook for the inner call, which is the path `freerun_act_and_watch` takes. The guard looks only
+at calls named computer_use, so neither the bridge call nor the `freerun_act_and_watch` call
+around an action is checked a second time.
 """
 
 import re

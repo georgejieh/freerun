@@ -28,7 +28,7 @@ Run them from the repository root.
 | `python scripts/dev_link.py --home DIR` | Links this checkout into the Hermes home `DIR` as the plugin `freerun`; `--remove` takes the link away. Without `--home` it uses `HERMES_HOME`, and without either it stops |
 | `python scripts/make_wire_golden.py` | Writes the wire protocol cases in `tests/fixtures/wire/`, which the Python and Rust tests both read. Run it after changing a case; a second run changes nothing |
 | `python scripts/bench_read.py` | Times `freerun_read` on a 1080p file for the file-read row of [perf.md](perf.md) |
-| `python scripts/eval_tool_routes.py` | Runs jobs a direct Hermes tool can do through `hermes -z` with freerun recording and counts the `computer_use` calls in their sessions; the target is zero. It runs a real model and spends tokens, so CI does not run it; `--dry-run` prints the commands. `-z` approves every tool call the model makes, terminal commands included, so run it only on a machine where that is acceptable |
+| `python scripts/eval_tool_routes.py` | Runs jobs a direct Hermes tool can do through `hermes -z` with freerun recording and counts the `computer_use` calls in their sessions; the target is zero. The count is of calls, not of whether the job succeeded. It runs a real model and spends tokens, so CI does not run it; `--dry-run` prints the commands. `-z` bypasses approval prompts, terminal-command prompts included, while plugin blocks and hard refusals still apply, so run it only on a machine where that is acceptable. A job whose session holds no `freerun_start` call, or that has no session, is reported as not measured and the script exits non-zero |
 
 ## Linking into a development Hermes home
 

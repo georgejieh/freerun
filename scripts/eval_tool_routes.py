@@ -5,17 +5,25 @@ Usage: python scripts/eval_tool_routes.py [--dry-run] [--hermes PATH] [--model M
 
 Each job (look up a fact, read a local file, fetch a URL, list a folder) runs in its own new
 folder through Hermes's one-shot mode, `hermes -z PROMPT`. The prompt asks the model to start a
-freerun recording first, so freerun's tools and context are active while it does the job. The
-`--oneshot` flag of `hermes chat` belongs to its `-q` path, which denies approvals by default and
-so refuses `freerun_start`; `-z` bypasses approvals, which freerun takes as the user's
-approval. It also approves every other tool call the model makes, terminal commands included.
+freerun recording first, so freerun's tools and context are active while it does the job. `-z`
+bypasses approval prompts, terminal-command prompts included, which freerun takes as the user's
+approval; plugin blocks and hard refusals still apply. `hermes chat --oneshot` is a flag of the
+`-q` path, whose finite-query approvals deny by default, so it is not used here.
 
-After each run the script exports the job's session, `hermes sessions export OUT --cwd DIR`, as
-JSONL (one session per line) and counts the computer_use calls in its assistant messages: calls
-of computer_use, `tool_call` bridge calls whose entries name computer_use, and calls of
-`freerun_act_and_watch`, each of which runs one computer_use action. The target is zero. The
-script runs a real model and spends tokens, so CI does not run it; `--dry-run` prints the
-commands without running anything.
+After each run the script exports the job's sessions, `hermes sessions export OUT --cwd DIR`, as
+JSONL (one session per line). `--cwd` matches the sessions whose working directory is DIR or
+below, and each job has its own new folder, so the export holds that job's sessions only. The
+script counts the computer_use calls in the assistant messages: calls of computer_use, calls of
+`freerun_act_and_watch`, and the entries of `tool_call` bridge calls that name either, each of
+which runs one computer_use action. It also counts the `freerun_start` calls, direct or bridged:
+the prompt asks for one, but the model may not make it. A job whose sessions hold no
+`freerun_start` call, or that has no session, is reported as not measured, not as zero, and the
+script exits non-zero. The target is zero computer_use calls. A zero counts calls, not whether the
+job succeeded. The script runs a real model and spends tokens, so CI does not run it; `--dry-run`
+prints the commands without running anything.
+
+Exit codes: 0 when every job was measured and none used computer_use, 1 when a measured job did,
+2 when a command failed or a job was not measured.
 """
 
 import argparse
@@ -30,6 +38,7 @@ from pathlib import Path
 
 COMPUTER_USE = "computer_use"
 ACT_AND_WATCH = "freerun_act_and_watch"
+START_TOOL = "freerun_start"
 TOOL_CALL = "tool_call"
 START = "First call freerun_start to record the screen. Then: "
 DEFAULT_TIMEOUT_S = 600.0
@@ -87,25 +96,37 @@ def bridge_entries(arguments: object) -> list[Mapping[str, object]]:
     return [call for call in calls if isinstance(call, Mapping)] if isinstance(calls, list) else []
 
 
-def computer_use_calls(call: Mapping[str, object]) -> int:
-    """How many computer_use actions one assistant tool call runs."""
+@dataclass(frozen=True, slots=True)
+class Counts:
+    """What the sessions of one job show: sessions, computer_use calls and freerun_start calls."""
+
+    sessions: int = 0
+    computer_use: int = 0
+    started: int = 0
+
+    @property
+    def is_measured(self) -> bool:
+        """Whether there is a session and it holds a `freerun_start` call."""
+        return self.sessions > 0 and self.started > 0
+
+
+def called_names(call: Mapping[str, object]) -> list[str]:
+    """The tools one assistant tool call runs: its own name, or the names in a bridge call."""
     function = call.get("function")
     spec = function if isinstance(function, Mapping) else call
     name = unprefixed(spec.get("name"))
-    if name in {COMPUTER_USE, ACT_AND_WATCH}:
-        return 1
     if name == TOOL_CALL:
-        entries = bridge_entries(spec.get("arguments"))
-        return sum(unprefixed(entry.get("name")) == COMPUTER_USE for entry in entries)
-    return 0
+        return [unprefixed(entry.get("name")) for entry in bridge_entries(spec.get("arguments"))]
+    return [name]
 
 
-def count_computer_use(lines: Iterable[str]) -> int:
-    """The computer_use calls in the sessions of a `hermes sessions export` JSONL file."""
-    total = 0
+def count_calls(lines: Iterable[str]) -> Counts:
+    """The calls in the sessions of a `hermes sessions export` JSONL file."""
+    sessions = computer_use = started = 0
     for line in lines:
         if not line.strip():
             continue
+        sessions += 1
         session = json.loads(line)
         for message in session.get("messages") or []:
             if not isinstance(message, Mapping) or message.get("role") != "assistant":
@@ -115,8 +136,10 @@ def count_computer_use(lines: Iterable[str]) -> int:
                 calls = json.loads(calls)
             for call in calls if isinstance(calls, list) else []:
                 if isinstance(call, Mapping):
-                    total += computer_use_calls(call)
-    return total
+                    names = called_names(call)
+                    computer_use += sum(name in {COMPUTER_USE, ACT_AND_WATCH} for name in names)
+                    started += names.count(START_TOOL)
+    return Counts(sessions, computer_use, started)
 
 
 def run_command(hermes: str, job: Job, model: str | None, provider: str | None) -> list[str]:
@@ -134,8 +157,8 @@ def export_command(hermes: str, folder: Path, output: Path) -> list[str]:
     return [hermes, "sessions", "export", str(output), "--cwd", str(folder)]
 
 
-def run_job(hermes: str, job: Job, folder: Path, args: argparse.Namespace) -> int | None:
-    """Run `job` in `folder` and return its computer_use calls, or None when a command failed."""
+def run_job(hermes: str, job: Job, folder: Path, args: argparse.Namespace) -> Counts | None:
+    """Run `job` in `folder` and return what its sessions show, or None when a command failed."""
     folder.mkdir(parents=True, exist_ok=False)
     for name, text in job.files.items():
         (folder / name).write_text(text, encoding="utf-8")
@@ -157,11 +180,14 @@ def run_job(hermes: str, job: Job, folder: Path, args: argparse.Namespace) -> in
     if exported.returncode != 0 or not output.exists():
         print(f"{job.name}: the session export failed: {exported.stderr.strip()[-500:]}")
         return None
-    return count_computer_use(output.read_text(encoding="utf-8").splitlines())
+    return count_calls(output.read_text(encoding="utf-8").splitlines())
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run every job and return 0 when none used computer_use, 1 when any did, 2 on failure."""
+    """Run every job; 0 when all were measured and none used computer_use, 1 when one did.
+
+    A command that failed or a job that was not measured gives 2.
+    """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dry-run", action="store_true", help="print the commands only")
     parser.add_argument("--hermes", default="hermes", help="the hermes command to run")
@@ -188,13 +214,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     root = args.work_dir or Path(tempfile.mkdtemp(prefix="freerun-tool-routes-"))
     total = 0
+    unmeasured = 0
     for job in JOBS:
-        count = run_job(hermes, job, root / job.name, args)
-        if count is None:
+        counts = run_job(hermes, job, root / job.name, args)
+        if counts is None:
             return 2
-        print(f"{job.name}: {count} computer_use call(s)")
-        total += count
-    print(f"total: {total} computer_use call(s); target 0")
+        if not counts.is_measured:
+            reason = "no session" if counts.sessions == 0 else "no freerun_start call"
+            print(f"{job.name}: not measured ({reason})")
+            unmeasured += 1
+            continue
+        print(f"{job.name}: {counts.computer_use} computer_use call(s)")
+        total += counts.computer_use
+    measured = len(JOBS) - unmeasured
+    print(f"total: {total} computer_use call(s) in {measured} measured job(s); target 0")
+    if unmeasured:
+        print(f"{unmeasured} job(s) not measured")
+        return 2
     return 0 if total == 0 else 1
 
 

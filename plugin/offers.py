@@ -2,9 +2,10 @@
 
 `freerun_act_and_watch` runs computer_use only in a session whose model was offered it, so a
 session where the user turned computer_use off cannot reach it through freerun, and the screen
-search guard steers a search to a search tool only when the session was offered one. A request
-offers a tool directly, or through Hermes's Tool Search bridge when the catalog in the
-`tool_search` description lists it. Hermes builds that catalog from the session's own toolsets.
+search guard steers a search to a search tool only when the session's latest request offered
+one. A request offers a tool directly, or through Hermes's Tool Search bridge when the catalog in
+the `tool_search` description lists it. Hermes builds that catalog from the session's own
+toolsets.
 
 The latest request freerun could read for a session decides: a copy cut short leaves the earlier
 answer. A catalog that summarizes a tool's group by a count, and a bridge without a catalog, are

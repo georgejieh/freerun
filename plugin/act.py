@@ -238,7 +238,8 @@ class Acting:
     """`freerun_act_and_watch`, and the hooks that keep the model's actions on the timeline.
 
     `call` runs a tool as the model's own calls run, `hermes_tool_call` when None. The hooks
-    never start freerund: they do nothing until this process has attached to it.
+    never start or restart freerund: they do nothing until this process has attached to it, and
+    they ask it only when it is running.
     """
 
     def __init__(  # noqa: PLR0913
