@@ -63,7 +63,7 @@ freerun reads these plugin settings from Hermes. A value it cannot use is logged
 | `read_fps` | 2.0 | Frames per second in a read when the agent does not choose |
 | `max_frames_per_read` | 50 | Most frames one read returns |
 | `daemon_path` | none | The `freerund` binary to start. When it is not set, the plugin downloads and checks one, as described above |
-| `capture_fps` | 30 | Frames per second a recording captures, 1 to 60 |
+| `capture_fps` | 30 | Frames per second a recording captures, 1 to 60; a higher value records at 60 |
 | `screen_audio_sources`, `window_audio_sources` | `[system, mic]`, `[app]` | Audio a recording of a monitor or a window takes when the agent names none |
 | `guard_screen_search` | true | The screen search guard described above |
 | `hotkey_mark` | `ctrl+alt+m` | Hotkey that puts a mark labelled `hotkey` on the recording. Empty turns it off |
@@ -75,7 +75,7 @@ A hotkey is `ctrl`, `alt` and `shift` joined by `+` with one key: a letter, a di
 
 While a recording runs, a small red dot shows near the bottom-right corner of the recorded monitor, or of the monitor that holds the recorded window; it is an amber ring while capture is paused. It never takes focus, the pointer passes through it, and Windows leaves it out of captures. Where Windows refuses that, captures show it, and `freerun_status` says so.
 
-Excluded apps have limits: a window that opens or moves can show for up to 250 ms before it is blacked out; a window's whole rectangle is blacked out even where other windows cover it; windows of a process freerund cannot query, such as some protected or elevated processes, are not found; and a window recording does not black out other apps' windows, because it captures only its own window.
+Excluded apps have limits: a window that opens or is restored from minimised can show for up to 250 ms before it is blacked out; a window's whole rectangle is blacked out even where other windows cover it; windows of a process freerund cannot query, such as some protected or elevated processes, are not found; and a window recording does not black out other apps' windows, because it captures only its own window.
 
 ## Requirements
 
