@@ -32,7 +32,7 @@ def register(ctx: object) -> None:
     ctx.register_hook("on_tool_start", consent.on_tool_start)
     ctx.register_hook("post_tool_call", consent.on_post_tool_call)
     ctx.register_hook("post_compaction", consent.on_post_compaction)
-    ctx.register_hook("on_session_finalize", consent.on_session_end)
-    ctx.register_hook("on_session_reset", consent.on_session_end)
+    ctx.register_hook("on_session_finalize", consent.on_session_finalize)
+    ctx.register_hook("on_session_reset", consent.on_session_reset)
     for skill_md in sorted(SKILLS_DIR.glob("*/SKILL.md")):
         ctx.register_skill(skill_md.parent.name, skill_md)

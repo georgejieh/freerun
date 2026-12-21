@@ -66,10 +66,10 @@ class FakeContext:
     def register_skill(self, name: str, path: Path) -> None:
         self.skills[name] = path
 
-    def turn_origin(self) -> str | None:
-        return None
-
     def session_surface(self) -> str:
+        return "cli"
+
+    def session_source(self) -> str:
         return "cli"
 
     def in_delegated_child(self) -> bool:

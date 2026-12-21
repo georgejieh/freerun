@@ -1,4 +1,4 @@
-"""One approval per conversation and person before freerun watches and listens."""
+"""One approval per local conversation before freerun watches and listens."""
 
 import json
 import os
@@ -13,6 +13,7 @@ except ImportError:
     session_env = os.environ.get
 
 RULE_KEY = "freerun"
+PATTERN_KEY = f"plugin_rule:{RULE_KEY}"
 PROMPT = (
     "Let freerun watch your screen and windows and listen to app audio, system audio and the "
     "microphone? This one approval covers recording, background listening and the companion "
@@ -21,37 +22,35 @@ PROMPT = (
 YES = frozenset({"once", "session", "always"})
 TRUE = frozenset({"1", "true", "yes", "on"})
 LOCAL_SURFACES = frozenset({"", "cli", "tui", "desktop", "acp"})
-UNATTENDED_SURFACES = frozenset({"webhook", "msgraph_webhook", "api_server"})
-UNATTENDED_TURNS = frozenset({"process_notification", "delegation_result", "kanban_wake"})
+PERSON_SOURCES = frozenset({"", "cli", "tui", "gui", "acp", "oneshot"})
 MAX_ENTRIES = 256
-UNATTENDED = (
-    "freerun does not record when no one is there to approve it (scheduled jobs, webhooks, API "
-    "sessions, turns Hermes started itself). Ask the user to start freerun from a chat."
+NOT_HERE = (
+    "freerun records only from a session a person opened on this computer (the CLI, TUI, "
+    "desktop app or an editor), never from a messaging chat, API, scheduled job or a session "
+    "Hermes started itself. Ask the user to start freerun from there."
 )
 NOT_MAIN_AGENT = (
     "freerun records only for the main agent of a conversation. Return to the main agent and "
     "start freerun there; a subagent may still read the recording."
 )
-UNKNOWN_SENDER = (
-    "freerun cannot tell who sent this turn, because several people's messages are in it. "
-    "Ask for freerun again in a message of your own."
+OTHER_PROMPT = (
+    "Another plugin's approval prompt was shown for this call instead of freerun's, so freerun "
+    "is not approved. Do not retry; ask the user to type /freerun start."
 )
 CONSENT_REQUIRED = (
     "freerun has not been approved in this conversation. Call freerun_start yourself so the "
     "user is asked, or ask the user to type /freerun start."
 )
 
-Holder = tuple[str, str]
-
 
 class Turn(Protocol):
     """What Hermes's plugin context says about the running turn; it answers under host isolation."""
 
-    def turn_origin(self) -> str | None:
-        """Which Hermes producer started the turn, or None for a person's turn."""
-
     def session_surface(self) -> str:
         """The client or messaging platform of the session."""
+
+    def session_source(self) -> str:
+        """The label the session was created with; Hermes's own sessions carry their own label."""
 
     def in_delegated_child(self) -> bool:
         """True in a `delegate_task` child."""
@@ -65,19 +64,13 @@ class Turn(Protocol):
 
 @dataclass(slots=True)
 class Request:
-    """A start waiting for Hermes's approval: who asked, and which prompts the user saw."""
+    """A start waiting for Hermes's approval, and which prompts the user saw for it."""
 
     tool_name: str
-    holder: Holder
+    conversation: str
     turn_id: str
-    pattern_key: str
     saw_own: bool = False
     saw_other: bool = False
-
-
-def rule_key(person: str) -> str:
-    """Hermes's rule key for an approval: per person in a chat, so saved answers stay theirs."""
-    return f"{RULE_KEY}:{person}" if person else RULE_KEY
 
 
 def starts_capture(tool_name: str, args: Mapping[str, object]) -> bool:
@@ -87,28 +80,23 @@ def starts_capture(tool_name: str, args: Mapping[str, object]) -> bool:
     return tool_name == "freerun_companion" and args.get("op") == "start"
 
 
-def actor() -> str:
-    """The id of the person whose message the running turn answers, `""` when unknown."""
-    return str(session_env("HERMES_SESSION_ACTOR_ID", "") or "")
-
-
 class Consent:
-    """Which people approved freerun in which conversations.
+    """Which local conversations approved freerun.
 
-    `pre_tool_call` asks Hermes for approval on a person's first start in a conversation. The
-    grant is recorded in `on_tool_start`, which Hermes calls only for a call it allowed, unless
-    the user was shown another plugin's prompt for that call and not freerun's. When Hermes's
-    own settings approve without asking (YOLO, approvals off, a saved answer), that setting
-    stands for the user's answer. A grant belongs to the person whose message asked; Hermes
-    decides who may answer the prompt. A call that skips the hooks, such as one through
-    `ctx.dispatch_tool`, finds no grant and is refused by `refusal`. Hermes calls hooks and
-    tools from several threads, so every access holds the lock.
+    `pre_tool_call` asks Hermes for approval on a conversation's first start. The grant is
+    recorded in `on_tool_start`, which Hermes calls only for a call it allowed, unless the user
+    was shown another plugin's prompt for that call and not freerun's. When Hermes's own
+    settings approve without asking (YOLO, approvals off, a saved answer), that setting stands
+    for the user's answer. A call that skips the hooks, such as one through `ctx.dispatch_tool`,
+    finds no grant and is refused by `refusal`. Hermes calls hooks and tools from several
+    threads, so every access holds the lock.
     """
 
     def __init__(self, turn: Turn) -> None:
         self._turn = turn
         self._lock = threading.Lock()
-        self._grants: dict[Holder, None] = {}
+        self._grants: dict[str, None] = {}
+        self._other_prompt: dict[str, None] = {}
         self._requests: dict[tuple[str, str], Request] = {}
         self._conversations: dict[str, str] = {}
 
@@ -116,27 +104,14 @@ class Consent:
         """Why no capture may start in the running turn, whatever was approved, or None."""
         cron = str(session_env("HERMES_CRON_SESSION", "") or "").strip().lower() in TRUE
         if cron or self._turn.current_cron_execution() is not None:
-            return UNATTENDED
-        surface = self._turn.session_surface()
-        if surface in UNATTENDED_SURFACES or self._turn.turn_origin() in UNATTENDED_TURNS:
-            return UNATTENDED
+            return NOT_HERE
+        if self._turn.session_surface() not in LOCAL_SURFACES:
+            return NOT_HERE
+        if self._turn.session_source() not in PERSON_SOURCES:
+            return NOT_HERE
         if self._turn.in_delegated_child() or self._turn.fork_origin():
             return NOT_MAIN_AGENT
-        if surface not in LOCAL_SURFACES and not actor():
-            return UNKNOWN_SENDER
         return None
-
-    def holder(self, conversation_id: str, session_id: str) -> Holder | None:
-        """The conversation and person a grant in the running turn belongs to, or None.
-
-        `conversation_id` survives the session id Hermes replaces when it compresses a
-        conversation; a session id alone is mapped to its conversation when that is known.
-        """
-        with self._lock:
-            conversation = conversation_id or self._conversations.get(session_id, session_id)
-        if not conversation:
-            return None
-        return conversation, actor()
 
     def on_pre_tool_call(
         self,
@@ -148,24 +123,20 @@ class Consent:
         tool_call_id: str = "",
         **ids: object,
     ) -> dict[str, str] | None:
-        """Ask for approval on a start by a person without a grant in this conversation."""
+        """Ask for approval on a start in a conversation without a grant."""
         if not starts_capture(tool_name, args or {}):
             return None
         blocked = self.blocker()
         if blocked is not None:
             return {"action": "block", "message": blocked}
-        owner = self.holder(conversation_id, session_id)
-        if owner is None or not tool_call_id:
-            return None
-        key = rule_key(owner[1])
         with self._lock:
-            self._remember(session_id, owner[0])
-            if owner in self._grants:
+            conversation = self._conversation(conversation_id, session_id)
+            if not conversation or not tool_call_id or conversation in self._grants:
                 return None
-            request = Request(tool_name, owner, str(ids.get("turn_id") or ""), f"plugin_rule:{key}")
-            self._requests[session_id, tool_call_id] = request
-            trim(self._requests)
-        return {"action": "approve", "message": PROMPT, "rule_key": key}
+            turn_id = str(ids.get("turn_id") or "")
+            request = Request(tool_name, conversation, turn_id)
+            remember(self._requests, (session_id, tool_call_id), request)
+        return {"action": "approve", "message": PROMPT, "rule_key": RULE_KEY}
 
     def on_pre_approval_request(
         self, *, pattern_key: str = "", turn_id: str = "", tool_call_id: str = "", **ids: object
@@ -175,7 +146,7 @@ class Consent:
             request = self._find(turn_id, tool_call_id, str(ids.get("session_id") or ""))
             if request is None:
                 return
-            if pattern_key == request.pattern_key:
+            if pattern_key == PATTERN_KEY:
                 request.saw_own = True
             else:
                 request.saw_other = True
@@ -190,12 +161,10 @@ class Consent:
         **ids: object,
     ) -> None:
         """Drop a pending start the user did not approve."""
-        if choice in YES:
+        if choice in YES or pattern_key != PATTERN_KEY:
             return
         with self._lock:
             request = self._find(turn_id, tool_call_id, str(ids.get("session_id") or ""))
-            if request is None or pattern_key != request.pattern_key:
-                return
             for key in [key for key, value in self._requests.items() if value is request]:
                 del self._requests[key]
 
@@ -209,10 +178,10 @@ class Consent:
                 return
             del self._requests[session_id, tool_call_id]
             if request.saw_other and not request.saw_own:
+                remember(self._other_prompt, request.conversation)
                 return
-            self._grants.pop(request.holder, None)
-            self._grants[request.holder] = None
-            trim(self._grants)
+            self._other_prompt.pop(request.conversation, None)
+            remember(self._grants, request.conversation)
 
     def on_post_tool_call(
         self, *, session_id: str = "", tool_call_id: str = "", **_: object
@@ -228,33 +197,32 @@ class Consent:
         if not session_id or not old_session_id:
             return
         with self._lock:
-            self._remember(session_id, self._conversations.get(old_session_id, old_session_id))
+            conversation = self._conversations.get(old_session_id, old_session_id)
+            remember(self._conversations, session_id, conversation)
 
-    def on_session_end(
-        self, *, session_id: str = "", old_session_id: str = "", **_: object
-    ) -> None:
-        """Drop the grants of a conversation whose session was closed or reset."""
-        ended = old_session_id or session_id
-        with self._lock:
-            conversation = self._conversations.pop(ended, ended)
-            for owner in [owner for owner in self._grants if owner[0] == conversation]:
-                del self._grants[owner]
-            for key in [key for key in self._requests if key[0] == ended]:
-                del self._requests[key]
+    def on_session_finalize(self, *, session_id: str = "", **_: object) -> None:
+        """Drop the grant of a conversation whose session was closed."""
+        self._end(session_id)
+
+    def on_session_reset(self, *, old_session_id: str = "", **_: object) -> None:
+        """Drop the grant of the session a reset replaced.
+
+        A reset that names no replaced session, such as the TUI rebuilding its agent, leaves the
+        conversation as it was.
+        """
+        self._end(old_session_id)
 
     def grant(self, conversation_id: str, session_id: str) -> None:
-        """Approve the conversation for the running turn's person; `/freerun start` calls this."""
+        """Approve the running local conversation; `/freerun start` calls this."""
         blocked = self.blocker()
         if blocked is not None:
             raise ValueError(blocked)
-        owner = self.holder(conversation_id, session_id)
-        if owner is None:
-            raise ValueError("a grant needs a conversation or session id")
         with self._lock:
-            self._remember(session_id, owner[0])
-            self._grants.pop(owner, None)
-            self._grants[owner] = None
-            trim(self._grants)
+            conversation = self._conversation(conversation_id, session_id)
+            if not conversation:
+                raise ValueError("a grant needs a conversation or session id")
+            self._other_prompt.pop(conversation, None)
+            remember(self._grants, conversation)
 
     def refusal(self, conversation_id: str, session_id: str) -> str | None:
         """The tool error for a capture without approval, or None when it may start.
@@ -265,18 +233,40 @@ class Consent:
         blocked = self.blocker()
         if blocked is not None:
             return refusal_error(blocked)
-        owner = self.holder(conversation_id, session_id)
         with self._lock:
-            if owner is not None and owner in self._grants:
+            conversation = self._conversation(conversation_id, session_id)
+            if conversation in self._grants:
                 return None
+            if conversation in self._other_prompt:
+                return refusal_error(OTHER_PROMPT)
         return refusal_error(CONSENT_REQUIRED)
 
-    def _remember(self, session_id: str, conversation: str) -> None:
-        """Map `session_id` to its conversation; the caller holds the lock."""
+    def _conversation(self, conversation_id: str, session_id: str) -> str:
+        """The conversation of the ids, learning it for `session_id`; the caller holds the lock.
+
+        A grant made with a session id alone, before its conversation id was known, moves to the
+        conversation.
+        """
+        if not conversation_id:
+            return self._conversations.get(session_id, session_id)
         if session_id:
-            self._conversations.pop(session_id, None)
-            self._conversations[session_id] = conversation
-            trim(self._conversations)
+            known = self._conversations.get(session_id, session_id)
+            if known != conversation_id and known in self._grants:
+                del self._grants[known]
+                remember(self._grants, conversation_id)
+            remember(self._conversations, session_id, conversation_id)
+        return conversation_id
+
+    def _end(self, session_id: str) -> None:
+        """Drop the grant and pending starts of the conversation `session_id` belongs to."""
+        if not session_id:
+            return
+        with self._lock:
+            conversation = self._conversations.pop(session_id, session_id)
+            self._grants.pop(conversation, None)
+            self._other_prompt.pop(conversation, None)
+            for key in [key for key in self._requests if key[0] == session_id]:
+                del self._requests[key]
 
     def _find(self, turn_id: str, tool_call_id: str, session_id: str) -> Request | None:
         """The pending start an approval hook is about; the caller holds the lock."""
@@ -290,8 +280,10 @@ class Consent:
         return None
 
 
-def trim(table: dict[object, object]) -> None:
-    """Keep the `MAX_ENTRIES` most recent entries of `table`."""
+def remember(table: dict[object, object], key: object, value: object = None) -> None:
+    """Set `key` as the newest entry of `table`, keeping the `MAX_ENTRIES` newest."""
+    table.pop(key, None)
+    table[key] = value
     while len(table) > MAX_ENTRIES:
         del table[next(iter(table))]
 
