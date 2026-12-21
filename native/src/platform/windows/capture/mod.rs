@@ -8,6 +8,7 @@
 //! handed over again, so the recording advances at a steady rate.
 
 mod dxgi;
+mod pointer;
 mod pool;
 mod probe;
 mod run;
