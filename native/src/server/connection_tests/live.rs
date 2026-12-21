@@ -1,0 +1,260 @@
+//! The recording ops through a connection, on the `test_pattern` target.
+
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::{Map, Value, json};
+
+use super::{TestClient, error_code};
+use crate::wire::{Blob, BlobAssembler, Output, decode};
+
+/// A client attached to a daemon that records the test pattern with `system` audio.
+fn recording() -> TestClient {
+    let client = TestClient::attached();
+    let start = client.request(
+        1,
+        "start",
+        json!({"target": "test_pattern", "audio_sources": ["system"], "fps": 30}),
+    );
+    assert_eq!(start["ok"], true, "{start:?}");
+    assert_eq!(start["recording_id"].as_str().unwrap().len(), 16);
+    assert_eq!(start["size"], json!({"width": 768, "height": 432}));
+    client
+}
+
+/// The blob of request `id` and the control messages that came while it streamed.
+fn blob(client: &TestClient, id: u32) -> (Blob, Vec<Map<String, Value>>) {
+    let mut assembler = BlobAssembler::new();
+    let mut controls = Vec::new();
+    loop {
+        let message = decode(&client.next().unwrap()).unwrap();
+        match assembler.feed(message).unwrap() {
+            Some(Output::Blob(blob)) => {
+                assert_eq!(blob.id, id);
+                return (blob, controls);
+            }
+            Some(Output::Control(control)) => {
+                let fields = control.fields().clone();
+                assert!(fields["ok"] != false || fields["id"] != id, "{fields:?}");
+                controls.push(fields);
+            }
+            Some(Output::BlobError(error)) => panic!("{error:?}"),
+            None => {}
+        }
+    }
+}
+
+/// The header and payload of a read blob.
+fn split(blob: &Blob) -> (Map<String, Value>, &[u8]) {
+    let line_end = blob.data.iter().position(|&byte| byte == b'\n').unwrap();
+    let header: Value = serde_json::from_slice(&blob.data[..line_end]).unwrap();
+    (
+        header.as_object().cloned().unwrap(),
+        &blob.data[line_end + 1..],
+    )
+}
+
+fn now_us(client: &TestClient) -> u64 {
+    client.request(90, "status", json!({}))["duration_us"]
+        .as_u64()
+        .unwrap()
+}
+
+#[test]
+fn a_read_returns_frames_and_audio_and_a_future_end_waits() {
+    let client = recording();
+    std::thread::sleep(Duration::from_millis(1_300));
+    let end_us = now_us(&client) + 700_000;
+    let asked = Instant::now();
+    client.send_json(json!({
+        "v": 1, "id": 2, "op": "read", "start_us": 0, "end_us": end_us, "fps": 4,
+    }));
+    let (blob, _) = blob(&client, 2);
+    assert!(
+        asked.elapsed() >= Duration::from_millis(600),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(blob.content_type, "application/x-freerun-read");
+    let (header, payload) = split(&blob);
+    let frames = header["frames"].as_array().unwrap();
+    let times: Vec<u64> = frames
+        .iter()
+        .map(|frame| frame["t_us"].as_u64().unwrap())
+        .collect();
+    assert!(times.len() >= 7 && times.len() <= 9, "{times:?}");
+    assert!(
+        times.windows(2).all(|pair| pair[1] - pair[0] >= 200_000),
+        "{times:?}"
+    );
+    assert!(*times.last().unwrap() < end_us);
+    for frame in frames {
+        let offset = frame["offset"].as_u64().unwrap() as usize;
+        let length = frame["length"].as_u64().unwrap() as usize;
+        let jpeg = STANDARD.decode(&payload[offset..offset + length]).unwrap();
+        assert_eq!(&jpeg[..2], [0xff, 0xd8]);
+    }
+    let audio = &header["audio"];
+    let offset = audio["offset"].as_u64().unwrap() as usize;
+    let wav = STANDARD
+        .decode(&payload[offset..offset + audio["length"].as_u64().unwrap() as usize])
+        .unwrap();
+    assert_eq!(&wav[..4], b"RIFF");
+    assert_eq!(wav.len() - 44, (end_us as usize * 16_000 / 1_000_000) * 2);
+    assert_eq!(header["audio_onsets_us"], json!([1_000_000]));
+    assert_eq!(header["cancelled"], false);
+}
+
+#[test]
+fn marks_events_and_since_work_together() {
+    let client = recording();
+    std::thread::sleep(Duration::from_millis(300));
+    let mark = client.request(2, "mark", json!({"label": "go"}));
+    assert_eq!(mark["label"], "go");
+    let mark_us = mark["t_us"].as_u64().unwrap();
+    let action = client.request(3, "event", json!({"kind": "action_start", "t_us": 100_000}));
+    assert_eq!(action["kind"], "action_start");
+    let future = client.request(
+        4,
+        "event",
+        json!({"kind": "action_end", "t_us": u64::MAX / 2}),
+    );
+    assert_eq!(error_code(&future), "bad_request");
+    std::thread::sleep(Duration::from_millis(1_100));
+    let events = client.request(5, "events", json!({}));
+    let kinds: Vec<&str> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["kind"].as_str().unwrap())
+        .collect();
+    assert!(
+        kinds.contains(&"mark") && kinds.contains(&"action_start"),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&"change") && kinds.contains(&"audio_onset"),
+        "{kinds:?}"
+    );
+    assert_eq!(events["truncated"], false);
+    let metadata = client.request(6, "metadata", json!({}));
+    assert_eq!(metadata["marks"], json!([{"t_us": mark_us, "label": "go"}]));
+    assert_eq!(metadata["has_audio"], true);
+    assert!(metadata["started_unix_ms"].as_u64().unwrap() > 1_600_000_000_000);
+
+    client.send_json(json!({"v": 1, "id": 7, "op": "read", "since": "last_action", "fps": 2}));
+    let (since_action, _) = blob(&client, 7);
+    assert_eq!(split(&since_action).0["start_us"], 100_000);
+    client.send_json(json!({"v": 1, "id": 8, "op": "read", "since": "last_mark", "fps": 2}));
+    let (since_mark, _) = blob(&client, 8);
+    assert_eq!(split(&since_mark).0["start_us"], mark_us);
+
+    let stop = client.request(9, "stop", json!({}));
+    assert_eq!(stop["ok"], true);
+    assert_eq!(
+        error_code(&client.request(10, "metadata", json!({}))),
+        "not_recording"
+    );
+}
+
+#[test]
+fn a_second_start_is_busy_and_a_repeated_key_gets_the_first_result() {
+    let client = recording();
+    let again = client.request(2, "start", json!({"target": "test_pattern"}));
+    assert_eq!(error_code(&again), "busy");
+    let first = client.request(3, "mark", json!({"request_key": "mark-1"}));
+    std::thread::sleep(Duration::from_millis(20));
+    let second = client.request(4, "mark", json!({"request_key": "mark-1"}));
+    assert_eq!(second["id"], 4);
+    assert_eq!(second["t_us"], first["t_us"]);
+}
+
+#[test]
+fn a_cancelled_watch_returns_promptly_with_what_it_saw() {
+    let client = recording();
+    let asked = Instant::now();
+    client.send_json(json!({"v": 1, "id": 2, "op": "watch", "seconds": 10, "fps": 2}));
+    std::thread::sleep(Duration::from_millis(1_200));
+    let status = client.request(3, "status", json!({}));
+    assert_eq!(
+        (status["pending"].as_u64(), status["reads"].as_u64()),
+        (Some(1), Some(1))
+    );
+    assert_eq!(status["recording"], true);
+    client.send_json(json!({"v": 1, "id": 4, "op": "cancel", "request_id": 2}));
+    let (watch, controls) = blob(&client, 2);
+    assert!(
+        asked.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert!(!watch.is_stopped);
+    let (header, _) = split(&watch);
+    assert_eq!(header["cancelled"], true);
+    assert_eq!(header["ended_by"], "cancelled");
+    assert!(!header["frames"].as_array().unwrap().is_empty());
+    assert!(header["end_us"].as_u64().unwrap() < header["start_us"].as_u64().unwrap() + 3_000_000);
+    let cancel = controls
+        .into_iter()
+        .find(|fields| fields["id"] == 4)
+        .unwrap_or_else(|| client.next_fields());
+    assert_eq!(cancel["found"], true);
+}
+
+#[test]
+fn a_watch_until_an_event_ends_after_the_next_change() {
+    let client = recording();
+    let asked = Instant::now();
+    client.send_json(json!({
+        "v": 1, "id": 2, "op": "watch", "seconds": 5, "fps": 2, "until_event": true,
+    }));
+    let (watch, _) = blob(&client, 2);
+    assert!(
+        asked.elapsed() < Duration::from_millis(3_500),
+        "{:?}",
+        asked.elapsed()
+    );
+    let (header, _) = split(&watch);
+    let ended_by = header["ended_by"].as_str().unwrap();
+    assert!(
+        ended_by == "change" || ended_by == "audio_onset",
+        "{header:?}"
+    );
+    assert_eq!(header["event"]["kind"], ended_by);
+}
+
+#[test]
+fn reads_past_the_limit_are_busy_and_bad_arguments_are_refused() {
+    let client = recording();
+    let far = client.request(
+        2,
+        "read",
+        json!({"start_us": 0, "end_us": 60_000_000, "fps": 1}),
+    );
+    assert_eq!(error_code(&far), "bad_request");
+    let no_mic = client.request(
+        3,
+        "read",
+        json!({"start_us": 0, "fps": 1, "audio_sources": ["mic"]}),
+    );
+    assert_eq!(error_code(&no_mic), "bad_request");
+    let no_mark = client.request(4, "read", json!({"since": "last_mark", "fps": 1}));
+    assert_eq!(error_code(&no_mark), "out_of_range");
+    for id in [5, 6] {
+        client.send_json(json!({"v": 1, "id": id, "op": "watch", "seconds": 2, "fps": 1}));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let third = client.request(7, "read", json!({"start_us": 0, "fps": 1}));
+    assert_eq!(error_code(&third), "busy");
+    for seconds in [json!(0.4), json!(31), json!("5"), Value::Null] {
+        let reply = client.request(8, "watch", json!({"seconds": seconds, "fps": 1}));
+        assert_eq!(error_code(&reply), "bad_request");
+    }
+    let crop = client.request(
+        9,
+        "read",
+        json!({"start_us": 0, "fps": 1, "crop": [0, 0, 1, 1]}),
+    );
+    assert_eq!(error_code(&crop), "unsupported");
+}

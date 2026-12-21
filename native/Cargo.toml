@@ -9,8 +9,11 @@ repository = "https://github.com/georgejieh/freerun"
 publish = false
 
 [dependencies]
+base64 = "0.23"
 getrandom = "0.4"
 hmac = "0.13"
+# JPEG encoding of read frames: pure Rust, MIT or Apache-2.0.
+libjpeg-turbo-rs = "0.10.2"
 serde_json = "1"
 sha2 = "0.11"
 thiserror = "2"
@@ -52,6 +55,10 @@ windows = { version = "0.62.2", features = [
 ] }
 # The `implement` macro that COM callbacks are written with names this crate directly.
 windows-core = "0.62.2"
+
+[dev-dependencies]
+# Decodes the JPEGs reads return, in tests.
+zune-jpeg = "0.5"
 
 [target.'cfg(windows)'.dev-dependencies]
 # Process cycle times for the capture bench.

@@ -1,0 +1,188 @@
+//! Live recording in the daemon: the one recording a daemon runs, and the reads and watches of
+//! it.
+//!
+//! A `start` asks the platform's backend for a `Recording`: capture and encoder threads that
+//! fill a hot tier, audio threads that fill one ring per source, all on one recording clock and
+//! reporting to one timeline. Reads pick units from the hot tier, decode them on the
+//! recording's workers and return JPEGs and a WAV clip in one blob.
+
+pub mod args;
+pub mod pattern;
+pub mod read;
+pub mod recording;
+pub mod workers;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use self::args::{StartArgs, TargetSpec};
+use self::recording::{Backend, Recording};
+use crate::server::response::{ErrorCode, Failure};
+
+/// Reads and watches that may run at once, across every client of the daemon.
+pub const MAX_READS: usize = 2;
+
+/// A held read slot, given back when dropped.
+#[derive(Debug)]
+pub struct ReadSlot(Arc<AtomicUsize>);
+
+impl Drop for ReadSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The daemon's recording, if any, and its read slots.
+pub struct Live {
+    backend: Box<dyn Backend>,
+    recording: Mutex<Option<Arc<Recording>>>,
+    reads: Arc<AtomicUsize>,
+}
+
+impl std::fmt::Debug for Live {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Live")
+            .field(
+                "recording",
+                &self.current().map(|recording| recording.id.clone()),
+            )
+            .field("reads", &self.reads.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Live {
+    fn default() -> Self {
+        Self::new(platform_backend())
+    }
+}
+
+impl Live {
+    /// Live recording through `backend`.
+    pub fn new(backend: Box<dyn Backend>) -> Self {
+        Self {
+            backend,
+            recording: Mutex::new(None),
+            reads: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// The running recording.
+    pub fn current(&self) -> Option<Arc<Recording>> {
+        self.recording
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The running recording, or `not_recording`.
+    pub fn require(&self) -> Result<Arc<Recording>, Failure> {
+        self.current().ok_or_else(|| {
+            Failure::new(
+                ErrorCode::NotRecording,
+                "no recording is running; `start` one",
+            )
+        })
+    }
+
+    /// Starts a recording, or answers `busy` while one runs. The lock is held while it starts,
+    /// so two starts never race.
+    pub fn start(&self, args: &StartArgs) -> Result<Arc<Recording>, Failure> {
+        let mut held = self
+            .recording
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(recording) = held.as_ref() {
+            return Err(Failure::new(
+                ErrorCode::Busy,
+                format!(
+                    "recording {} is running; one daemon runs one recording",
+                    recording.id
+                ),
+            ));
+        }
+        let recording = Arc::new(match args.target {
+            TargetSpec::TestPattern => pattern::PatternBackend.start(args)?,
+            _ => self.backend.start(args)?,
+        });
+        *held = Some(Arc::clone(&recording));
+        Ok(recording)
+    }
+
+    /// Stops the running recording and forgets it. Reads that hold it finish with what it
+    /// holds.
+    pub fn stop(&self) -> Result<Arc<Recording>, Failure> {
+        let recording = self
+            .recording
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| Failure::new(ErrorCode::NotRecording, "no recording is running"))?;
+        recording
+            .stop()
+            .map_err(|error| Failure::new(ErrorCode::Internal, error))?;
+        Ok(recording)
+    }
+
+    /// Takes a read slot, or answers `busy` when `MAX_READS` are taken.
+    pub fn read_slot(&self) -> Result<ReadSlot, Failure> {
+        let taken = self.reads.fetch_add(1, Ordering::AcqRel);
+        let slot = ReadSlot(Arc::clone(&self.reads));
+        if taken >= MAX_READS {
+            drop(slot);
+            return Err(Failure::new(
+                ErrorCode::Busy,
+                format!("{MAX_READS} reads are running; try again when one ends"),
+            ));
+        }
+        Ok(slot)
+    }
+
+    /// Reads and watches running.
+    pub fn reads_running(&self) -> usize {
+        self.reads.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let recording = self
+            .recording
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(recording) = recording {
+            // The daemon is exiting; there is nobody to report a failed stop to.
+            let _ = recording.stop();
+        }
+    }
+}
+
+/// The backend of this platform.
+#[cfg(windows)]
+pub fn platform_backend() -> Box<dyn Backend> {
+    Box::new(crate::platform::windows::live::WindowsBackend)
+}
+
+/// The backend of this platform, which cannot record.
+#[cfg(not(windows))]
+pub fn platform_backend() -> Box<dyn Backend> {
+    Box::new(Unsupported)
+}
+
+/// A backend that cannot record.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Unsupported;
+
+impl Backend for Unsupported {
+    fn start(&self, _args: &StartArgs) -> Result<Recording, Failure> {
+        Err(Failure::new(
+            ErrorCode::Unsupported,
+            "freerund records on Windows only so far",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests;

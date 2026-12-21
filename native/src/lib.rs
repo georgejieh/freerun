@@ -3,10 +3,13 @@
 pub mod audio;
 pub mod capture;
 pub mod change;
+pub mod clip;
 pub mod clock;
 pub mod encoder;
 pub mod h264;
 pub mod hot;
+pub mod jpeg;
+pub mod live;
 pub mod platform;
 pub mod scale;
 pub mod server;

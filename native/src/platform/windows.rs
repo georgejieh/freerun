@@ -4,8 +4,10 @@
 pub mod audio;
 pub mod capture;
 pub mod com;
+pub mod decode;
 pub mod encode;
 pub mod gpu;
+pub mod live;
 pub mod pipe;
 pub mod record;
 pub mod security;

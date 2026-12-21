@@ -1,0 +1,295 @@
+//! A live recording: what it captures, its hot tier, audio rings and timeline on one clock, its
+//! decode workers, and the reports `status` and `metadata` give about it.
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use serde_json::{Map, Value, json};
+
+use super::args::StartArgs;
+use super::workers::DecodeWorkers;
+use crate::audio::{AudioEventKind, AudioSource};
+use crate::clock::RecordingClock;
+use crate::encoder::EncoderStatus;
+use crate::hot::{HotRing, PcmRing};
+use crate::scale::Size;
+use crate::server::handshake::{random_bytes, to_hex};
+use crate::server::response::{ErrorCode, Failure};
+use crate::timeline::{CaptureState, Timeline};
+
+/// What a recording captures, fixed when it starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingInfo {
+    /// The target in words, such as `monitor 0 (1920x1080)`.
+    pub target: String,
+    /// Size of the frames in the hot tier: the read size.
+    pub size: Size,
+    /// Size of the target's picture when capture started.
+    pub source_size: Size,
+    /// Capture rate in pictures per second.
+    pub fps: u32,
+    /// How capture takes pictures: `wgc`, `dxgi` or `test_pattern`.
+    pub method: &'static str,
+    /// The audio sources captured, each in its own ring.
+    pub audio_sources: Vec<AudioSource>,
+}
+
+/// The capture, encoder and audio threads of a recording, as the platform runs them.
+pub trait LiveMedia: Send {
+    /// The encoder in use, once it has started.
+    fn encoder_status(&self) -> Option<EncoderStatus>;
+    /// Pictures capture dropped and access units the hot tier refused.
+    fn dropped_frames(&self) -> u64;
+    /// Where reads decode, once a decoder has started: `dxva` or `software`.
+    fn decoder(&self) -> Option<&'static str> {
+        None
+    }
+    /// Stops every thread and waits for them.
+    fn stop(self: Box<Self>) -> Result<(), String>;
+}
+
+/// Starts recordings on this platform.
+pub trait Backend: Send + Sync {
+    /// Starts capturing what `args` asks for. A failure carries the protocol error code:
+    /// `capture_failed`, `unsupported` or `bad_request`.
+    fn start(&self, args: &StartArgs) -> Result<Recording, Failure>;
+}
+
+/// The parts a backend starts a recording from.
+pub struct RecordingParts {
+    /// What it captures.
+    pub info: RecordingInfo,
+    /// Its clock, shared by capture and audio.
+    pub clock: RecordingClock,
+    /// Its timeline, which capture and audio report to.
+    pub timeline: Arc<Timeline>,
+    /// Its hot tier.
+    pub ring: Arc<Mutex<HotRing>>,
+    /// The ring of each audio source it captures.
+    pub pcm: Vec<(AudioSource, Arc<Mutex<PcmRing>>)>,
+    /// Its decode workers.
+    pub workers: DecodeWorkers,
+    /// Its running threads.
+    pub media: Box<dyn LiveMedia>,
+}
+
+/// One running or stopped recording. Reads hold it shared, so stopping it leaves their data in
+/// place until they finish.
+pub struct Recording {
+    /// Random id, 16 hex digits.
+    pub id: String,
+    /// Identifies the hot tier to the decode workers.
+    pub stream: u64,
+    /// What it captures.
+    pub info: RecordingInfo,
+    /// When it started, in milliseconds since the Unix epoch.
+    pub started_unix_ms: u64,
+    /// Its clock.
+    pub clock: RecordingClock,
+    /// Its timeline.
+    pub timeline: Arc<Timeline>,
+    /// Its hot tier.
+    pub ring: Arc<Mutex<HotRing>>,
+    /// The ring of each audio source, in the order they opened.
+    pub pcm: Vec<(AudioSource, Arc<Mutex<PcmRing>>)>,
+    /// Its decode workers.
+    pub workers: DecodeWorkers,
+    media: Mutex<Option<Box<dyn LiveMedia>>>,
+}
+
+impl std::fmt::Debug for Recording {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Recording")
+            .field("id", &self.id)
+            .field("info", &self.info)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Recording {
+    /// A recording made of `parts`, with a fresh random id.
+    pub fn new(parts: RecordingParts) -> Result<Self, Failure> {
+        let id_bytes: [u8; 8] = random_bytes().map_err(|error| {
+            Failure::new(
+                ErrorCode::Internal,
+                format!("no random recording id: {error}"),
+            )
+        })?;
+        let started_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_millis() as u64)
+            .unwrap_or(0)
+            .saturating_sub(parts.clock.now_us() / 1_000);
+        Ok(Self {
+            id: to_hex(&id_bytes),
+            stream: u64::from_le_bytes(id_bytes),
+            info: parts.info,
+            started_unix_ms,
+            clock: parts.clock,
+            timeline: parts.timeline,
+            ring: parts.ring,
+            pcm: parts.pcm,
+            workers: parts.workers,
+            media: Mutex::new(Some(parts.media)),
+        })
+    }
+
+    /// Whether `stop` has not yet run.
+    pub fn is_running(&self) -> bool {
+        self.media
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Stops capture and audio. The hot tier, audio and timeline stay readable.
+    pub fn stop(&self) -> Result<(), String> {
+        let media = self
+            .media
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        media.map_or(Ok(()), LiveMedia::stop)
+    }
+
+    /// The ring of `audio_source`, if the recording captures it.
+    pub fn pcm_ring(&self, audio_source: AudioSource) -> Option<&Arc<Mutex<PcmRing>>> {
+        self.pcm
+            .iter()
+            .find(|(held, _)| *held == audio_source)
+            .map(|(_, ring)| ring)
+    }
+
+    /// The oldest and newest capture times the hot tier holds.
+    pub fn video_span(&self) -> Option<(u64, u64)> {
+        self.ring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .span()
+    }
+
+    /// The `status` fields of a recording.
+    pub fn status(&self) -> Map<String, Value> {
+        let media = self.media.lock().unwrap_or_else(PoisonError::into_inner);
+        let encoder = media.as_ref().and_then(|media| media.encoder_status());
+        let dropped = media.as_ref().map_or(0, |media| media.dropped_frames());
+        let decoder = media.as_ref().and_then(|media| media.decoder());
+        drop(media);
+        let state = self.timeline.lock().capture_state();
+        let (state_name, reason) = match state {
+            CaptureState::Running => ("running", None),
+            CaptureState::Paused(reason) => ("paused", Some(reason.as_str())),
+            CaptureState::Ended(reason) => ("ended", Some(reason.as_str())),
+        };
+        let state_name = if self.is_running() {
+            state_name
+        } else {
+            "stopped"
+        };
+        let (ring_bytes, in_flight_bytes) = {
+            let ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
+            (ring.ring_bytes(), ring.in_flight_bytes())
+        };
+        let mut fields = self.identity();
+        fields.extend(object(json!({
+            "recording": true,
+            "state": state_name,
+            "reason": reason,
+            "duration_us": self.clock.now_us(),
+            "encoder": encoder.as_ref().map(encoder_json),
+            "decoder": decoder,
+            "audio_sources": self.audio_states(),
+            "dropped_frames": dropped,
+            "ring_bytes": ring_bytes,
+            "in_flight_bytes": in_flight_bytes,
+        })));
+        fields
+    }
+
+    /// The `metadata` fields of a recording.
+    pub fn metadata(&self) -> Map<String, Value> {
+        let span = self.video_span();
+        let marks: Vec<Value> = self
+            .timeline
+            .lock()
+            .marks()
+            .map(|(t_us, label)| json!({"t_us": t_us, "label": label}))
+            .collect();
+        let mut fields = self.identity();
+        fields.extend(object(json!({
+            "started_unix_ms": self.started_unix_ms,
+            "duration_us": self.clock.now_us(),
+            "span": span.map(|(start_us, end_us)| json!({"start_us": start_us, "end_us": end_us})),
+            "source_size": size_json(self.info.source_size),
+            "has_audio": !self.pcm.is_empty(),
+            "marks": marks,
+        })));
+        fields
+    }
+
+    /// The fields `start`, `status` and `metadata` share.
+    pub fn identity(&self) -> Map<String, Value> {
+        let sources: Vec<&str> = self
+            .info
+            .audio_sources
+            .iter()
+            .map(|source| source.as_str())
+            .collect();
+        object(json!({
+            "recording_id": self.id,
+            "target": self.info.target,
+            "size": size_json(self.info.size),
+            "fps": self.info.fps,
+            "method": self.info.method,
+            "audio_sources": sources,
+        }))
+    }
+
+    /// Each audio source and whether it is `live`, `lost` or `ended`, from its newest event.
+    fn audio_states(&self) -> Vec<Value> {
+        let timeline = self.timeline.lock();
+        self.info
+            .audio_sources
+            .iter()
+            .map(|&source| {
+                let state = timeline
+                    .audio_events()
+                    .filter(|event| event.kind.audio_source() == Some(source))
+                    .filter_map(|event| match event.kind {
+                        AudioEventKind::Lost(..) => Some("lost"),
+                        AudioEventKind::Reopened(_) => Some("live"),
+                        AudioEventKind::Ended(_) => Some("ended"),
+                        _ => None,
+                    })
+                    .last()
+                    .unwrap_or("live");
+                json!({"source": source.as_str(), "state": state})
+            })
+            .collect()
+    }
+}
+
+/// A size as `{"width", "height"}`.
+pub fn size_json(size: Size) -> Value {
+    json!({"width": size.width, "height": size.height})
+}
+
+/// An encoder status as the wire shows it.
+pub fn encoder_json(status: &EncoderStatus) -> Value {
+    json!({
+        "kind": status.kind.as_str(),
+        "name": status.name,
+        "fps": status.fps,
+        "bitrate": status.bitrate,
+        "fallback": status.fallback.as_ref().map(|reason| reason.as_str()),
+        "refused_settings": status.refused_settings,
+    })
+}
+
+/// The fields of a JSON object.
+pub fn object(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(fields) => fields,
+        _ => Map::new(),
+    }
+}

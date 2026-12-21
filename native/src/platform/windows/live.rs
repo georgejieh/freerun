@@ -1,0 +1,188 @@
+//! Live recordings on Windows: a `Recorder` and an `AudioCapture` on one clock and one
+//! timeline, with decode workers on the system's H.264 decoder.
+
+use std::sync::{Arc, Mutex, OnceLock};
+
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+
+use super::audio::{AudioCapture, AudioOptions, window_process_id};
+use super::capture::{CaptureOptions, CaptureTarget};
+use super::decode::{DecodeMode, MediaDecoder};
+use super::record::{RecordOptions, Recorder};
+use crate::audio::AudioSource;
+use crate::clock::RecordingClock;
+use crate::encoder::EncoderStatus;
+use crate::hot::PcmRing;
+use crate::live::args::{StartArgs, TargetSpec};
+use crate::live::recording::{Backend, LiveMedia, Recording, RecordingInfo, RecordingParts};
+use crate::live::workers::{DecodeWorkers, DecoderFactory, FrameDecoder, WORKERS};
+use crate::scale::Size;
+use crate::server::response::{ErrorCode, Failure};
+use crate::timeline::Timeline;
+
+/// Most characters of a window title a target description shows.
+const MAX_TITLE_CHARS: usize = 80;
+
+/// Starts recordings of monitors and windows.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WindowsBackend;
+
+impl Backend for WindowsBackend {
+    fn start(&self, args: &StartArgs) -> Result<Recording, Failure> {
+        let (target, app_pid) = capture_target(args)?;
+        let capture_failed = |error: String| Failure::new(ErrorCode::CaptureFailed, error);
+        let clock = RecordingClock::start();
+        let timeline = Arc::new(Timeline::new());
+        let options = RecordOptions {
+            capture: CaptureOptions {
+                fps: args.fps,
+                ..CaptureOptions::default()
+            },
+            ..RecordOptions::default()
+        };
+        let recorder = Recorder::start(target, options, clock.clone(), Arc::clone(&timeline))
+            .map_err(|error| capture_failed(error.to_string()))?;
+        let audio = if args.audio_sources.is_empty() {
+            None
+        } else {
+            let options = AudioOptions::new(&args.audio_sources, app_pid);
+            let started = AudioCapture::start(options, clock.clone(), Arc::clone(&timeline));
+            Some(started.map_err(|error| capture_failed(format!("audio: {error}")))?)
+        };
+        let info = *recorder.capture_info();
+        let decoder_mode = Arc::new(OnceLock::new());
+        let factory = decoder_factory(info.read_size, Arc::clone(&decoder_mode));
+        let workers = DecodeWorkers::start(WORKERS, factory)
+            .map_err(|error| Failure::new(ErrorCode::Internal, error.to_string()))?;
+        let pcm = pcm_rings(audio.as_ref());
+        let ring = Arc::clone(recorder.ring());
+        Recording::new(RecordingParts {
+            info: RecordingInfo {
+                target: describe(target, info.source_size),
+                size: info.read_size,
+                source_size: info.source_size,
+                fps: info.fps,
+                method: info.method.as_str(),
+                audio_sources: args.audio_sources.clone(),
+            },
+            clock,
+            timeline,
+            ring,
+            pcm,
+            workers,
+            media: Box::new(WindowsMedia {
+                recorder,
+                audio,
+                decoder_mode,
+            }),
+        })
+    }
+}
+
+/// What `args` captures, and the process `app` audio follows when it asks for that source.
+fn capture_target(args: &StartArgs) -> Result<(CaptureTarget, Option<u32>), Failure> {
+    let target = match args.target {
+        TargetSpec::Screen => CaptureTarget::Monitor(0),
+        TargetSpec::Monitor(index) => CaptureTarget::Monitor(index),
+        TargetSpec::Window(handle) => CaptureTarget::Window(handle),
+        TargetSpec::TestPattern => {
+            return Err(Failure::new(
+                ErrorCode::BadRequest,
+                "the test pattern is not a Windows target",
+            ));
+        }
+    };
+    let app_pid = match (args.audio_sources.contains(&AudioSource::App), target) {
+        (false, _) => None,
+        (true, CaptureTarget::Window(handle)) => Some(
+            window_process_id(handle)
+                .map_err(|error| Failure::new(ErrorCode::CaptureFailed, error.to_string()))?,
+        ),
+        (true, CaptureTarget::Monitor(_)) => {
+            return Err(Failure::new(
+                ErrorCode::BadRequest,
+                "`app` audio follows a window's process; start with a `window:<handle>` \
+                 target, or use `system` audio",
+            ));
+        }
+    };
+    Ok((target, app_pid))
+}
+
+/// The ring of each source `audio` captures.
+fn pcm_rings(audio: Option<&AudioCapture>) -> Vec<(AudioSource, Arc<Mutex<PcmRing>>)> {
+    let Some(audio) = audio else {
+        return Vec::new();
+    };
+    audio
+        .audio_sources()
+        .into_iter()
+        .filter_map(|source| Some((source, Arc::clone(audio.ring(source)?))))
+        .collect()
+}
+
+/// Makes each worker's decoder on the GPU, or in software when the GPU decoder does not start,
+/// and notes which the first one got.
+fn decoder_factory(size: Size, mode: Arc<OnceLock<DecodeMode>>) -> DecoderFactory {
+    Arc::new(move || {
+        let decoder = MediaDecoder::new(size, DecodeMode::Hardware)?;
+        let _ = mode.set(decoder.mode());
+        Ok(Box::new(decoder) as Box<dyn FrameDecoder>)
+    })
+}
+
+/// The target in words, with the window's title when it has one.
+fn describe(target: CaptureTarget, size: Size) -> String {
+    let dimensions = format!("{}x{}", size.width, size.height);
+    match target {
+        CaptureTarget::Monitor(index) => format!("monitor {index} ({dimensions})"),
+        CaptureTarget::Window(handle) => {
+            let mut title = [0u16; 512];
+            // SAFETY: the buffer is a valid local; an invalid window gives a length of 0.
+            let length = unsafe { GetWindowTextW(HWND(handle as *mut _), &mut title) };
+            let title = String::from_utf16_lossy(&title[..length.max(0) as usize]);
+            let title: String = title.chars().take(MAX_TITLE_CHARS).collect();
+            if title.is_empty() {
+                format!("window {handle:#x} ({dimensions})")
+            } else {
+                format!("window {handle:#x} \"{title}\" ({dimensions})")
+            }
+        }
+    }
+}
+
+struct WindowsMedia {
+    recorder: Recorder,
+    audio: Option<AudioCapture>,
+    decoder_mode: Arc<OnceLock<DecodeMode>>,
+}
+
+impl LiveMedia for WindowsMedia {
+    fn encoder_status(&self) -> Option<EncoderStatus> {
+        self.recorder.encoder_status()
+    }
+
+    fn dropped_frames(&self) -> u64 {
+        let dropped = self
+            .recorder
+            .capture_counters()
+            .dropped
+            .load(std::sync::atomic::Ordering::Relaxed);
+        dropped + self.recorder.ring_refusals()
+    }
+
+    fn decoder(&self) -> Option<&'static str> {
+        self.decoder_mode.get().map(|mode| mode.as_str())
+    }
+
+    fn stop(self: Box<Self>) -> Result<(), String> {
+        let WindowsMedia {
+            recorder, audio, ..
+        } = *self;
+        if let Some(audio) = audio {
+            audio.stop();
+        }
+        recorder.stop().map_err(|error| error.to_string())
+    }
+}

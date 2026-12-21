@@ -45,7 +45,7 @@ __all__ = [
 PROTOCOL_VERSION = 1
 IDEMPOTENT_OPS = frozenset({"hello", "status", "metadata", "read", "events"})
 # Non-idempotent ops that carry a `request_key` the daemon deduplicates.
-DEDUPLICATED_OPS = frozenset({"start", "stop", "mark", "watch", "overlay", "shutdown"})
+DEDUPLICATED_OPS = frozenset({"start", "stop", "mark", "event", "watch", "overlay", "shutdown"})
 CANCELLABLE_OPS = frozenset({"read", "watch"})
 INFO_FILE = "daemon.json"
 RECONNECT_BUDGET_S = 2.0

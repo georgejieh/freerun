@@ -28,7 +28,8 @@ use crate::encoder::{
     EncoderKind, EncoderStatus, FallbackReason, SOFTWARE_FPS, backstop_frames, bitrate,
 };
 use crate::scale::Size;
-use media::{MediaFoundation, Settings};
+use media::Settings;
+pub(in crate::platform::windows) use media::{MediaFoundation, shut_down};
 use output::{OutOfOrder, OutputStage};
 
 /// One encoded picture.

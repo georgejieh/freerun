@@ -4,6 +4,7 @@
 //! by connection and id; when a connection ends, every request still pending on it is stopped.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -12,10 +13,23 @@ use thiserror::Error;
 /// Requests one connection may have pending at once.
 pub const MAX_PENDING: usize = 32;
 
-#[derive(Debug, Default)]
+/// Called once when a signal is set, so a request waiting on another condition wakes.
+type Waker = Box<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
 struct StopState {
     is_stopped: Mutex<bool>,
     changed: Condvar,
+    wakers: Mutex<Vec<Waker>>,
+}
+
+impl std::fmt::Debug for StopState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StopState")
+            .field("is_stopped", &self.is_stopped)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A flag a long request checks or waits on, set once by `cancel` or by the connection ending.
@@ -35,10 +49,28 @@ impl StopSignal {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sets the signal and wakes every waiter.
+    /// Sets the signal and wakes every waiter, calling each waker once.
     pub fn stop(&self) {
         *self.flag() = true;
         self.0.changed.notify_all();
+        let wakers =
+            std::mem::take(&mut *self.0.wakers.lock().unwrap_or_else(PoisonError::into_inner));
+        for wake in wakers {
+            wake();
+        }
+    }
+
+    /// Calls `wake` when the signal is set, or at once when it is set already. A request that
+    /// waits on another condition registers one, so a stop ends that wait.
+    pub fn on_stop(&self, wake: impl Fn() + Send + Sync + 'static) {
+        {
+            let mut wakers = self.0.wakers.lock().unwrap_or_else(PoisonError::into_inner);
+            if !self.is_stopped() {
+                wakers.push(Box::new(wake));
+                return;
+            }
+        }
+        wake();
     }
 
     /// Whether the signal is set.
@@ -79,7 +111,7 @@ pub enum PendingError {
 
 /// One connection's pending requests by id. Clones share the same table.
 #[derive(Debug, Clone, Default)]
-pub struct Pending(Arc<Mutex<HashMap<u32, StopSignal>>>);
+pub struct Pending(Arc<Mutex<HashMap<u32, StopSignal>>>, Arc<AtomicBool>);
 
 impl Pending {
     /// An empty table.
@@ -116,6 +148,18 @@ impl Pending {
         }
     }
 
+    /// Gives pending request `id` a new signal that is not set, and returns it: a request that
+    /// ended its work early on a stop then streams the partial result it has. Once the
+    /// connection is ending the signal stays set. `None` when `id` is not pending.
+    pub fn renew(&self, id: u32) -> Option<StopSignal> {
+        let mut table = self.table();
+        let signal = table.get_mut(&id)?;
+        if !self.1.load(Ordering::Acquire) {
+            *signal = StopSignal::new();
+        }
+        Some(signal.clone())
+    }
+
     /// Removes request `id` once it has answered.
     pub fn finish(&self, id: u32) {
         self.table().remove(&id);
@@ -133,6 +177,7 @@ impl Pending {
 
     /// Stops every pending request, for a connection that is ending.
     pub fn stop_all(&self) {
+        self.1.store(true, Ordering::Release);
         for signal in self.table().values() {
             signal.stop();
         }
@@ -157,6 +202,25 @@ mod tests {
         let (was_stopped, waited) = waiter.join().unwrap();
         assert!(was_stopped);
         assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+    }
+
+    #[test]
+    fn a_waker_runs_once_on_stop_and_at_once_after_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let signal = StopSignal::new();
+        let counted = Arc::clone(&calls);
+        signal.on_stop(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        signal.stop();
+        signal.stop();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let counted = Arc::clone(&calls);
+        signal.on_stop(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]

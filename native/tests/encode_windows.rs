@@ -17,6 +17,7 @@ use freerund::encoder::{
     EncoderKind, FallbackReason, KEYFRAME_BACKSTOP_SECONDS, KEYFRAME_INTERVAL_US, SOFTWARE_FPS,
 };
 use freerund::h264::inspect;
+use freerund::hot::STEP_TOLERANCE_US;
 use freerund::platform::windows::capture::CaptureTarget;
 use freerund::platform::windows::encode::EncodeOptions;
 use freerund::platform::windows::record::{RecordOptions, Recorder};
@@ -83,7 +84,7 @@ fn units(recorder: &Recorder) -> Vec<Unit> {
     let ring = recorder.ring().lock().expect("the ring lock");
     let (first, last) = ring.span().expect("the ring holds units");
     let selection = ring
-        .select(first, last + 1, 1_000.0, false)
+        .select(first, last + STEP_TOLERANCE_US + 1, 1_000.0, false)
         .expect("the ring selects");
     selection
         .plans

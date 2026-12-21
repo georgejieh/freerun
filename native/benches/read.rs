@@ -1,6 +1,10 @@
 //! Time of `HotRing::select` for the default read: 2 fps over the last 10 s of a ring holding
-//! 60 s at 30 fps with a keyframe every 0.5 s, with `skip_unchanged`. Run with `cargo bench`
-//! from `native/`; it prints the median and the 95th percentile of single calls.
+//! 60 s at 30 fps with a keyframe every 0.5 s, with `skip_unchanged`. On Windows it then times
+//! whole reads of a live recording through the daemon's pipe (`read_bench`). Run with
+//! `cargo bench --bench read` from `native/`; it prints the median and the 95th percentile.
+
+#[cfg(windows)]
+mod read_bench;
 
 use std::hint::black_box;
 use std::process::ExitCode;
@@ -76,6 +80,11 @@ fn main() -> ExitCode {
         micros(median),
         micros(p95),
     );
+    #[cfg(windows)]
+    if let Err(error) = read_bench::run() {
+        eprintln!("live read bench failed: {error}");
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
 }
 
