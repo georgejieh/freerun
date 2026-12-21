@@ -13,6 +13,10 @@ Each name used in more than one file means one thing in Python, Rust, the wire p
 | hot tier | The newest seconds of the replay buffer (60 by default), held in memory as H.264 at the default read size (768x432, a keyframe every 0.5 s) and PCM audio. A read decodes the frames it picks and encodes them as JPEG |
 | cold tier | The older part of the replay buffer, held on disk as H.264 segments at 1280x720 and audio, decoded only when read |
 | segment | One fixed-length, keyframe-aligned file of the cold tier |
+| access unit | One encoded H.264 picture of the hot tier, with its capture time, whether it is a keyframe and its change score |
+| keyframe | An access unit that decodes without any earlier one. The hot tier holds one every 0.5 s and evicts from one keyframe to the next |
+| `DecodePlan` | One frame a hot-tier read picked and the access units a decoder needs for it: the keyframe at or before it, the units between and the picked unit |
+| in-flight bytes | Bytes of access units the hot tier has evicted that a read still holds. They count against the hot tier's byte budget |
 | frame | One still image with its capture time |
 | clip | The audio of one read: one WAV covering the read's time range |
 | `ReadRequest` | One read as the plugin holds it: source, time range, frame rate, size, crop, whether it returns frames and whether it returns audio |
