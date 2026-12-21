@@ -12,13 +12,13 @@ use windows::Win32::Media::MediaFoundation::{
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE,
     MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
     MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_VERSION, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_FRIENDLY_NAME_Attribute, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnum2, MFTEnumEx,
-    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High,
+    MF_VERSION, MFCreateAlignedMemoryBuffer, MFCreateAttributes, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MFTEnum2, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
@@ -28,6 +28,8 @@ use crate::scale::Size;
 
 /// Smallest output buffer offered to an encoder that does not provide its own samples.
 const MIN_OUTPUT_BYTES: u32 = 1 << 20;
+/// Most output types looked through for one with the subtype in use.
+const MAX_OUTPUT_TYPES: u32 = 64;
 
 /// Media Foundation started on this thread, shut down when dropped.
 pub(super) struct MediaFoundation(());
@@ -231,68 +233,115 @@ pub(super) fn apply_codec_settings(codec: &ICodecAPI, settings: &Settings) -> Ve
         .collect()
 }
 
-/// Asks the encoder to make its next input a keyframe.
+/// Asks the encoder to encode the next input frame as a keyframe. An encoder may not honour
+/// it, so the output stage reads each unit to see whether it is an IDR picture.
 pub(super) fn force_keyframe(codec: &ICodecAPI) -> Result<()> {
     let value = VARIANT::from(1u32);
     // SAFETY: the GUID and the value are valid locals for the call.
     unsafe { codec.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &value) }
 }
 
-/// How the encoder hands out output: whether it provides its own samples, and the buffer size
-/// to offer when it does not.
-pub(super) fn output_stream(transform: &IMFTransform) -> Result<(bool, u32)> {
+/// How an encoder hands out output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OutputStream {
+    /// Whether it provides its own samples.
+    provides_samples: bool,
+    /// The size of the buffer to offer when it does not.
+    buffer_bytes: u32,
+    /// The alignment, in bytes, that an offered buffer needs; 0 or 1 when any will do.
+    alignment: u32,
+}
+
+/// How `transform` hands out output now.
+pub(super) fn output_stream(transform: &IMFTransform) -> Result<OutputStream> {
     // SAFETY: reads stream information of a live transform.
     let info = unsafe { transform.GetOutputStreamInfo(0) }?;
-    let provides = info.dwFlags
-        & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32
-        != 0;
-    Ok((provides, info.cbSize.max(MIN_OUTPUT_BYTES)))
+    let provides =
+        (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+    Ok(OutputStream {
+        provides_samples: info.dwFlags & provides != 0,
+        buffer_bytes: info.cbSize.max(MIN_OUTPUT_BYTES),
+        alignment: info.cbAlignment,
+    })
+}
+
+/// A new sample with one memory buffer as `stream` asks for.
+fn output_sample(stream: &OutputStream) -> Result<IMFSample> {
+    // SAFETY: the sample and buffer are new and owned here.
+    unsafe {
+        let sample = MFCreateSample()?;
+        let buffer = if stream.alignment > 1 {
+            // The call takes the alignment less one, as the MF_*_BYTE_ALIGNMENT values are.
+            MFCreateAlignedMemoryBuffer(stream.buffer_bytes, stream.alignment - 1)?
+        } else {
+            MFCreateMemoryBuffer(stream.buffer_bytes)?
+        };
+        sample.AddBuffer(&buffer)?;
+        Ok(sample)
+    }
 }
 
 /// One encoded sample, or `None` when the encoder needs more input. A change of output format
-/// is accepted and tried again.
+/// is accepted, `stream` is read again and the call is tried again.
 pub(super) fn pull_output(
     transform: &IMFTransform,
-    provides: bool,
-    buffer_bytes: u32,
+    stream: &mut OutputStream,
 ) -> Result<Option<IMFSample>> {
     for _ in 0..4 {
-        // SAFETY: an offered sample is new and owned here; the output structure is a valid
-        // local whose sample and event references are taken back after the call.
-        let result = unsafe {
-            let offered = if provides {
-                None
-            } else {
-                let sample = MFCreateSample()?;
-                sample.AddBuffer(&MFCreateMemoryBuffer(buffer_bytes)?)?;
-                Some(sample)
-            };
-            let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: ManuallyDrop::new(offered),
-                dwStatus: 0,
-                pEvents: ManuallyDrop::new(None),
-            }];
-            let mut status = 0u32;
-            let result = transform.ProcessOutput(0, &mut buffers, &mut status);
-            let [buffer] = buffers;
-            drop(ManuallyDrop::into_inner(buffer.pEvents));
-            result.map(|()| ManuallyDrop::into_inner(buffer.pSample))
+        let offered = if stream.provides_samples {
+            None
+        } else {
+            Some(output_sample(stream)?)
         };
+        let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
+            dwStreamID: 0,
+            pSample: ManuallyDrop::new(offered),
+            dwStatus: 0,
+            pEvents: ManuallyDrop::new(None),
+        }];
+        let mut status = 0u32;
+        // SAFETY: the output structure is a valid local. Whatever the call returns, its sample
+        // and events fields each hold at most one reference, offered here or made by the
+        // encoder, and both are taken back below.
+        let result = unsafe { transform.ProcessOutput(0, &mut buffers, &mut status) };
+        let [buffer] = buffers;
+        let sample = ManuallyDrop::into_inner(buffer.pSample);
+        drop(ManuallyDrop::into_inner(buffer.pEvents));
         match result {
-            Ok(sample) => return Ok(sample),
+            Ok(()) => return Ok(sample),
             Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
             Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                // SAFETY: reads and sets types of a live transform.
-                unsafe {
-                    let changed = transform.GetOutputAvailableType(0, 0)?;
-                    transform.SetOutputType(0, &changed, 0)?;
-                }
+                drop(sample);
+                choose_output_type(transform)?;
+                *stream = output_stream(transform)?;
             }
             Err(error) => return Err(error),
         }
     }
     Ok(None)
+}
+
+/// Sets the output type after the encoder changed its output format: the first type it offers
+/// with the H.264 subtype in use, or its first offer when none has it.
+fn choose_output_type(transform: &IMFTransform) -> Result<()> {
+    // SAFETY: reads and sets types of a live transform.
+    unsafe {
+        let first = transform.GetOutputAvailableType(0, 0)?;
+        let mut chosen = None;
+        for index in 0..MAX_OUTPUT_TYPES {
+            let Ok(offered) = transform.GetOutputAvailableType(0, index) else {
+                break;
+            };
+            if offered
+                .GetGUID(&MF_MT_SUBTYPE)
+                .is_ok_and(|subtype| subtype == MFVideoFormat_H264)
+            {
+                chosen = Some(offered);
+                break;
+            }
+        }
+        transform.SetOutputType(0, chosen.as_ref().unwrap_or(&first), 0)
+    }
 }
 
 /// The bytes of a sample.
@@ -347,5 +396,37 @@ pub(super) fn shut_down(transform: &IMFTransform) {
     if let Ok(shutdown) = transform.cast::<IMFShutdown>() {
         // SAFETY: shutting down a live transform has no other precondition.
         let _ = unsafe { shutdown.Shutdown() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_offered_buffer_has_the_size_and_alignment_the_stream_asks_for() {
+        let _runtime = MediaFoundation::start().expect("Media Foundation starts");
+        for alignment in [0, 1, 16, 64, 512] {
+            let stream = OutputStream {
+                provides_samples: false,
+                buffer_bytes: 4096,
+                alignment,
+            };
+            let sample = output_sample(&stream).expect("a sample");
+            let mut data: *mut u8 = std::ptr::null_mut();
+            let mut capacity = 0u32;
+            // SAFETY: the buffer is live; it is locked only to read where its memory lies.
+            unsafe {
+                let buffer = sample.GetBufferByIndex(0).expect("a buffer");
+                buffer
+                    .Lock(&mut data, Some(&mut capacity), None)
+                    .expect("the buffer locks");
+                buffer.Unlock().expect("the buffer unlocks");
+            }
+            assert!(capacity >= 4096, "{capacity} bytes");
+            if alignment > 1 {
+                assert_eq!(data as usize % alignment as usize, 0, "at {data:p}");
+            }
+        }
     }
 }

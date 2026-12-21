@@ -174,11 +174,14 @@ impl EncoderKind {
 pub enum FallbackReason {
     /// No hardware H.264 encoder is listed for the GPU.
     NoHardwareEncoder,
-    /// The hardware encoder has no session left: every session it allows is in use, by freerun
-    /// or other programs.
+    /// The hardware encoder refused a new session, with the code NVIDIA's encoder gives when
+    /// every session it allows is in use, while this process already held one: probably every
+    /// session it allows is in use, by freerun or other programs.
     SessionLimit,
     /// The hardware encoder refused to start, with this error code.
     HardwareRefused(i32),
+    /// The hardware encoder does not take Direct3D 11 textures.
+    NotD3d11Aware,
     /// Software encoding was asked for.
     Forced,
 }
@@ -190,6 +193,7 @@ impl FallbackReason {
             Self::NoHardwareEncoder => "no_hardware_encoder",
             Self::SessionLimit => "session_limit",
             Self::HardwareRefused(_) => "hardware_refused",
+            Self::NotD3d11Aware => "not_d3d11_aware",
             Self::Forced => "forced",
         }
     }

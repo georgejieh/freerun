@@ -14,7 +14,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{Interface, Result};
 
-use super::media::{self, Settings};
+use super::media::{self, OutputStream, Settings};
 use super::output::OutputStage;
 use super::{FrameInput, Message, Worker};
 use crate::encoder::FramePacer;
@@ -30,8 +30,7 @@ pub(super) struct SoftwareEncoder {
     pub(super) refused: Vec<&'static str>,
     transform: IMFTransform,
     codec: Option<ICodecAPI>,
-    provides_samples: bool,
-    buffer_bytes: u32,
+    stream: OutputStream,
     staging: ID3D11Texture2D,
     frame: IMFMediaBuffer,
     size: Size,
@@ -59,15 +58,14 @@ pub(super) fn open(gpu: &Gpu, settings: &Settings) -> Result<SoftwareEncoder> {
                 .as_ref()
                 .map(|codec| media::apply_codec_settings(codec, settings))
                 .unwrap_or_default();
-            let (provides_samples, buffer_bytes) = media::output_stream(&transform)?;
+            let stream = media::output_stream(&transform)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             Ok(SoftwareEncoder {
                 refused,
                 transform: transform.clone(),
                 codec,
-                provides_samples,
-                buffer_bytes,
+                stream,
                 staging: gpu.staging(size, DXGI_FORMAT_NV12)?,
                 frame: MFCreateMemoryBuffer(frame_bytes)?,
                 size,
@@ -83,7 +81,11 @@ pub(super) fn open(gpu: &Gpu, settings: &Settings) -> Result<SoftwareEncoder> {
 }
 
 /// Encodes frames until stopped or failed.
-pub(super) fn run(encoder: SoftwareEncoder, worker: &Worker, mut stage: OutputStage) -> Result<()> {
+pub(super) fn run(
+    mut encoder: SoftwareEncoder,
+    worker: &Worker,
+    mut stage: OutputStage,
+) -> Result<()> {
     let frame_us = 1_000_000 / u64::from(worker.capture_fps.max(1));
     let mut pacer = FramePacer::new(encoder.fps, frame_us);
     let mut has_header = false;
@@ -93,14 +95,20 @@ pub(super) fn run(encoder: SoftwareEncoder, worker: &Worker, mut stage: OutputSt
         };
         let frame = match message {
             Message::Frame(frame) => frame,
-            Message::Stop | Message::EventsEnded => break drain(&encoder, &mut stage),
+            Message::Stop | Message::EventsEnded => break drain(&mut encoder, &mut stage),
             Message::Event(..) => continue,
         };
         if !pacer.admit(frame.t_us, frame.is_restart) {
             stage.skip(frame);
             continue;
         }
-        if let Err(error) = encode(&encoder, &worker.gpu, frame, &mut stage, &mut has_header) {
+        if let Err(error) = encode(
+            &mut encoder,
+            &worker.gpu,
+            frame,
+            &mut stage,
+            &mut has_header,
+        ) {
             break Err(error);
         }
     };
@@ -115,7 +123,7 @@ pub(super) fn run(encoder: SoftwareEncoder, worker: &Worker, mut stage: OutputSt
 }
 
 fn encode(
-    encoder: &SoftwareEncoder,
+    encoder: &mut SoftwareEncoder,
     gpu: &Gpu,
     frame: FrameInput,
     stage: &mut OutputStage,
@@ -146,15 +154,11 @@ fn encode(
 
 /// Hands on every sample the encoder has ready.
 fn pull_all(
-    encoder: &SoftwareEncoder,
+    encoder: &mut SoftwareEncoder,
     stage: &mut OutputStage,
     has_header: &mut bool,
 ) -> Result<()> {
-    while let Some(sample) = media::pull_output(
-        &encoder.transform,
-        encoder.provides_samples,
-        encoder.buffer_bytes,
-    )? {
+    while let Some(sample) = media::pull_output(&encoder.transform, &mut encoder.stream)? {
         if !*has_header {
             *has_header = true;
             stage.remember_header(&media::sequence_header(&encoder.transform));
@@ -166,7 +170,7 @@ fn pull_all(
     Ok(())
 }
 
-fn drain(encoder: &SoftwareEncoder, stage: &mut OutputStage) -> Result<()> {
+fn drain(encoder: &mut SoftwareEncoder, stage: &mut OutputStage) -> Result<()> {
     // SAFETY: asks the live transform to return the frames it holds.
     unsafe {
         encoder

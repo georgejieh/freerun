@@ -141,5 +141,6 @@ fn names_are_stable() {
         FallbackReason::HardwareRefused(-1).as_str(),
         "hardware_refused"
     );
+    assert_eq!(FallbackReason::NotD3d11Aware.as_str(), "not_d3d11_aware");
     assert_eq!(FallbackReason::Forced.as_str(), "forced");
 }

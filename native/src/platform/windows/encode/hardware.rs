@@ -3,6 +3,7 @@
 //! thread of its own waits for and forwards to the encoder's thread.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -11,15 +12,15 @@ use windows::Win32::Media::MediaFoundation::{
     ICodecAPI, IMF2DBuffer, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFSample, IMFTransform,
     MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, METransformDrainComplete, METransformHaveOutput,
     METransformNeedInput, MF_E_NOTACCEPTING, MF_E_UNSUPPORTED_D3D_TYPE, MF_LOW_LATENCY,
-    MF_TRANSFORM_ASYNC_UNLOCK, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
-    MFCreateSample, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER,
+    MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC_UNLOCK, MFCreateDXGIDeviceManager,
+    MFCreateDXGISurfaceBuffer, MFCreateSample, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
 };
-use windows::core::{Interface, Result};
+use windows::core::{HRESULT, Interface, Result};
 
-use super::media::{self, EncoderEntry, Settings};
+use super::media::{self, EncoderEntry, OutputStream, Settings};
 use super::output::OutputStage;
 use super::{FrameInput, Message, Worker};
 use crate::encoder::FallbackReason;
@@ -32,6 +33,40 @@ const MAX_WAITING: usize = 3;
 /// Longest wait for the encoder to return the frames it holds when stopping.
 const DRAIN_WAIT: Duration = Duration::from_secs(1);
 
+/// Hardware encoder sessions this process holds open.
+static OPEN_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// One open hardware encoder session, counted in `OPEN_SESSIONS` while it lives.
+struct Session(());
+
+impl Session {
+    fn count() -> Self {
+        OPEN_SESSIONS.fetch_add(1, Ordering::AcqRel);
+        Self(())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        OPEN_SESSIONS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Why one hardware encoder did not start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// It does not take Direct3D 11 textures.
+    NotD3d11Aware,
+    /// A call failed with this code.
+    Failed(HRESULT),
+}
+
+impl From<windows::core::Error> for Refusal {
+    fn from(error: windows::core::Error) -> Self {
+        Self::Failed(error.code())
+    }
+}
+
 /// A started hardware encoder.
 pub(super) struct HardwareEncoder {
     pub(super) name: String,
@@ -42,9 +77,9 @@ pub(super) struct HardwareEncoder {
     codec: Option<ICodecAPI>,
     /// Keeps the device manager the encoder uses alive.
     _manager: IMFDXGIDeviceManager,
-    provides_samples: bool,
-    buffer_bytes: u32,
+    stream: OutputStream,
     frame_hns: i64,
+    _session: Session,
 }
 
 /// Starts the first hardware encoder of `gpu`'s adapter that accepts `settings`, or says why
@@ -54,23 +89,38 @@ pub(super) fn open_first(
     settings: &Settings,
 ) -> std::result::Result<HardwareEncoder, FallbackReason> {
     let entries = media::hardware_encoders(gpu.adapter_luid().ok());
-    let mut refusal = None;
+    let mut reason = FallbackReason::NoHardwareEncoder;
     for entry in entries {
         match open(&entry, gpu, settings) {
             Ok(encoder) => return Ok(encoder),
-            Err(error) => refusal = Some(error.code()),
+            Err(refusal) => {
+                reason = fallback_reason(refusal, OPEN_SESSIONS.load(Ordering::Acquire))
+            }
         }
     }
-    Err(match refusal {
-        None => FallbackReason::NoHardwareEncoder,
-        // NVIDIA's encoder refuses the output type with this code when every session it allows
-        // is in use.
-        Some(code) if code == MF_E_UNSUPPORTED_D3D_TYPE => FallbackReason::SessionLimit,
-        Some(code) => FallbackReason::HardwareRefused(code.0),
-    })
+    Err(reason)
 }
 
-fn open(entry: &EncoderEntry, gpu: &Gpu, settings: &Settings) -> Result<HardwareEncoder> {
+/// What a refusal says about why recording falls back to software, while this process holds
+/// `open_sessions` hardware encoder sessions.
+fn fallback_reason(refusal: Refusal, open_sessions: usize) -> FallbackReason {
+    match refusal {
+        Refusal::NotD3d11Aware => FallbackReason::NotD3d11Aware,
+        // The code means no suitable DXVA configuration was found. NVIDIA's encoder gives it
+        // when every session it allows is in use, so it counts as the session limit when this
+        // process already holds a session, and as a plain refusal otherwise.
+        Refusal::Failed(code) if code == MF_E_UNSUPPORTED_D3D_TYPE && open_sessions > 0 => {
+            FallbackReason::SessionLimit
+        }
+        Refusal::Failed(code) => FallbackReason::HardwareRefused(code.0),
+    }
+}
+
+fn open(
+    entry: &EncoderEntry,
+    gpu: &Gpu,
+    settings: &Settings,
+) -> std::result::Result<HardwareEncoder, Refusal> {
     // SAFETY: activating a listed encoder has no precondition.
     let transform: IMFTransform = unsafe { entry.activate.ActivateObject() }?;
     match start(&transform, gpu, settings) {
@@ -81,9 +131,9 @@ fn open(entry: &EncoderEntry, gpu: &Gpu, settings: &Settings) -> Result<Hardware
             events: configured.events,
             codec: configured.codec,
             _manager: configured.manager,
-            provides_samples: configured.provides_samples,
-            buffer_bytes: configured.buffer_bytes,
+            stream: configured.stream,
             frame_hns: 10_000_000 / i64::from(settings.fps.max(1)),
+            _session: Session::count(),
         }),
         Err(error) => {
             media::shut_down(&transform);
@@ -99,16 +149,23 @@ struct Configured {
     events: IMFMediaEventGenerator,
     codec: Option<ICodecAPI>,
     manager: IMFDXGIDeviceManager,
-    provides_samples: bool,
-    buffer_bytes: u32,
+    stream: OutputStream,
     refused: Vec<&'static str>,
 }
 
-fn start(transform: &IMFTransform, gpu: &Gpu, settings: &Settings) -> Result<Configured> {
+fn start(
+    transform: &IMFTransform,
+    gpu: &Gpu,
+    settings: &Settings,
+) -> std::result::Result<Configured, Refusal> {
     // SAFETY: every call configures the live transform on this thread; the device manager is
     // kept with the encoder for as long as the transform may use it.
     unsafe {
         let attributes = transform.GetAttributes()?;
+        // Only a transform that says it takes Direct3D 11 textures is given the device.
+        if attributes.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
+            return Err(Refusal::NotD3d11Aware);
+        }
         attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
         let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
         let mut token = 0u32;
@@ -130,7 +187,7 @@ fn start(transform: &IMFTransform, gpu: &Gpu, settings: &Settings) -> Result<Con
             .as_ref()
             .map(|codec| media::apply_codec_settings(codec, settings))
             .unwrap_or_default();
-        let (provides_samples, buffer_bytes) = media::output_stream(transform)?;
+        let stream = media::output_stream(transform)?;
         transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)?;
         transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
         transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
@@ -139,8 +196,7 @@ fn start(transform: &IMFTransform, gpu: &Gpu, settings: &Settings) -> Result<Con
             events,
             codec,
             manager,
-            provides_samples,
-            buffer_bytes,
+            stream,
             refused,
         })
     }
@@ -204,6 +260,7 @@ fn feed(encoder: &HardwareEncoder, worker: &Worker, stage: &mut OutputStage) -> 
     let mut waiting: VecDeque<FrameInput> = VecDeque::new();
     let mut drain_until: Option<Instant> = None;
     let mut has_header = false;
+    let mut stream = encoder.stream;
     loop {
         let message = match drain_until {
             Some(deadline) => {
@@ -241,11 +298,7 @@ fn feed(encoder: &HardwareEncoder, worker: &Worker, stage: &mut OutputStage) -> 
                 if kind == METransformNeedInput.0 {
                     wanted += 1;
                 } else if kind == METransformHaveOutput.0 {
-                    let sample = media::pull_output(
-                        &encoder.transform,
-                        encoder.provides_samples,
-                        encoder.buffer_bytes,
-                    )?;
+                    let sample = media::pull_output(&encoder.transform, &mut stream)?;
                     if let Some(sample) = sample {
                         if !has_header {
                             has_header = true;
@@ -327,5 +380,43 @@ fn input_sample(texture: &ID3D11Texture2D, t_us: u64, frame_hns: i64) -> Result<
         sample.SetSampleTime(i64::try_from(t_us).unwrap_or(i64::MAX / 10) * 10)?;
         sample.SetSampleDuration(frame_hns)?;
         Ok(sample)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unsupported_d3d_type_is_the_session_limit_only_while_a_session_is_open() {
+        let refusal = Refusal::Failed(MF_E_UNSUPPORTED_D3D_TYPE);
+        assert_eq!(
+            fallback_reason(refusal, 0),
+            FallbackReason::HardwareRefused(MF_E_UNSUPPORTED_D3D_TYPE.0)
+        );
+        assert_eq!(fallback_reason(refusal, 1), FallbackReason::SessionLimit);
+        assert_eq!(fallback_reason(refusal, 3), FallbackReason::SessionLimit);
+    }
+
+    #[test]
+    fn other_refusals_keep_their_reason() {
+        let other = windows::Win32::Foundation::E_FAIL;
+        assert_eq!(
+            fallback_reason(Refusal::Failed(other), 2),
+            FallbackReason::HardwareRefused(other.0)
+        );
+        assert_eq!(
+            fallback_reason(Refusal::NotD3d11Aware, 0),
+            FallbackReason::NotD3d11Aware
+        );
+    }
+
+    #[test]
+    fn a_session_is_counted_while_it_lives() {
+        let before = OPEN_SESSIONS.load(Ordering::Acquire);
+        let session = Session::count();
+        assert_eq!(OPEN_SESSIONS.load(Ordering::Acquire), before + 1);
+        drop(session);
+        assert_eq!(OPEN_SESSIONS.load(Ordering::Acquire), before);
     }
 }
