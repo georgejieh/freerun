@@ -22,6 +22,7 @@ class Turn:
 
     surface: str = "cli"
     source: str = "cli"
+    origin: str | None = None
     delegated: bool = False
     fork: str = ""
     cron: object = None
@@ -31,6 +32,9 @@ class Turn:
 
     def session_source(self) -> str:
         return self.source
+
+    def turn_origin(self) -> str | None:
+        return self.origin
 
     def in_delegated_child(self) -> bool:
         return self.delegated
@@ -278,6 +282,11 @@ def test_a_grant_by_session_id_moves_to_its_conversation(host: Host) -> None:
         Turn(source="bot_room"),
         Turn(source="a2a"),
         Turn(source="tool"),
+        Turn(surface="", source=""),
+        Turn(surface="cli", source=""),
+        Turn(origin="process_notification"),
+        Turn(origin="delegation_result"),
+        Turn(origin="kanban_wake"),
     ],
 )
 def test_only_local_sessions_a_person_opened_can_start(turn: Turn) -> None:
@@ -298,7 +307,6 @@ def test_only_local_sessions_a_person_opened_can_start(turn: Turn) -> None:
         Turn(surface="desktop", source="gui"),
         Turn(surface="acp", source="acp"),
         Turn(surface="cli", source="oneshot"),
-        Turn(surface="", source=""),
     ],
 )
 def test_local_sessions_can_start(turn: Turn) -> None:
@@ -325,6 +333,50 @@ def test_user_command_grants_directly(host: Host) -> None:
     host.consent.grant("", "s1")
     assert host.start("s1", "c1") == "started"
     assert host.gate.prompts == []
+
+
+def test_user_command_grants_from_the_local_command_surface() -> None:
+    host = Host(turn=Turn(surface="local", source=""))
+    host.consent.grant("", "s1")
+    host.consent._turn = Turn()
+    assert host.start("s1", "c1") == "started"
+    assert host.gate.prompts == []
+
+
+@pytest.mark.parametrize(
+    "turn",
+    [
+        Turn(surface="telegram", source=""),
+        Turn(surface="local", source="kanban"),
+        Turn(cron=object()),
+    ],
+)
+def test_user_command_is_refused_outside_local_sessions(turn: Turn) -> None:
+    with pytest.raises(ValueError, match="only from a session"):
+        Host(turn=turn).consent.grant("", "s1")
+
+
+def test_reading_needs_the_conversations_grant(host: Host) -> None:
+    assert code(host.consent.read_refusal("", "s1")) == "consent_required"
+    host.start("s1", "c1")
+    assert host.consent.read_refusal("", "s1") is None
+
+
+@pytest.mark.parametrize("turn", [Turn(delegated=True), Turn(fork="background_review")])
+def test_subagents_and_forks_may_read(turn: Turn) -> None:
+    host = Host(turn=turn)
+    host.consent.grant("conv", "s1")
+    assert host.consent.read_refusal("conv", "s2") is None
+
+
+@pytest.mark.parametrize(
+    "turn", [Turn(surface="telegram", source=""), Turn(surface="", source=""), Turn(cron=object())]
+)
+def test_reading_is_refused_outside_local_sessions(turn: Turn) -> None:
+    host = Host()
+    host.consent.grant("conv", "s1")
+    host.consent._turn = turn
+    assert error(host.consent.read_refusal("conv", "s1")) == NOT_HERE
 
 
 def test_a_grant_needs_an_id(host: Host) -> None:

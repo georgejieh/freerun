@@ -72,6 +72,9 @@ class FakeContext:
     def session_source(self) -> str:
         return "cli"
 
+    def turn_origin(self) -> str | None:
+        return None
+
     def in_delegated_child(self) -> bool:
         return False
 
