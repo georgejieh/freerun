@@ -20,11 +20,21 @@ use crate::encoder::{EncoderKind, EncoderStatus, HOT_SECONDS};
 use crate::hot::{AccessUnit, HotRing, PcmRing, PushOutcome};
 use crate::jpeg::Nv12Picture;
 use crate::scale::Size;
+use crate::screen::{AreaKind, ScreenArea};
 use crate::server::response::{ErrorCode, Failure};
 use crate::timeline::Timeline;
 
 /// Size of the pattern's pictures.
 pub const PATTERN_SIZE: Size = Size::new(768, 432);
+/// The screen area the pattern claims to show: a monitor of twice its size, left of the
+/// primary, so tests see a negative origin and a scale of 2.
+pub const PATTERN_AREA: ScreenArea = ScreenArea {
+    kind: AreaKind::Monitor,
+    x: -(PATTERN_SIZE.width as i32) * 2,
+    y: 0,
+    width: PATTERN_SIZE.width * 2,
+    height: PATTERN_SIZE.height * 2,
+};
 /// Units from one keyframe to the next.
 const GOP_UNITS: u64 = 15;
 /// Bytes of the hot tier.
@@ -87,6 +97,7 @@ impl Backend for PatternBackend {
                 fps: args.fps,
                 method: "test_pattern",
                 audio_sources: args.audio_sources.clone(),
+                screen: Some(PATTERN_AREA),
             },
             clock,
             timeline,

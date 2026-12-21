@@ -12,6 +12,7 @@ use crate::clock::RecordingClock;
 use crate::encoder::EncoderStatus;
 use crate::hot::{HotRing, PcmRing};
 use crate::scale::Size;
+use crate::screen::{ScreenArea, ScreenTransform};
 use crate::server::handshake::{random_bytes, to_hex};
 use crate::server::response::{ErrorCode, Failure};
 use crate::timeline::{CaptureState, Timeline};
@@ -31,6 +32,8 @@ pub struct RecordingInfo {
     pub method: &'static str,
     /// The audio sources captured, each in its own ring.
     pub audio_sources: Vec<AudioSource>,
+    /// The area of the screen the target covered when capture started, if known.
+    pub screen: Option<ScreenArea>,
 }
 
 /// The capture, encoder and audio threads of a recording, as the platform runs them.
@@ -41,6 +44,11 @@ pub trait LiveMedia: Send {
     fn dropped_frames(&self) -> u64;
     /// Where reads decode, once a decoder has started: `dxva` or `software`.
     fn decoder(&self) -> Option<&'static str> {
+        None
+    }
+    /// The area of the screen the target covers now, for a target that moves, such as a
+    /// window; `None` keeps the area from the start.
+    fn screen_area(&self) -> Option<ScreenArea> {
         None
     }
     /// Stops every thread and waits for them.
@@ -168,6 +176,27 @@ impl Recording {
             .span()
     }
 
+    /// How frame pixels map to the screen, as of this call: from the area the target covers
+    /// when it is called (a window is looked up again), or from the area at the start when
+    /// that is all that is known. It is not a record per frame: when the window moved or
+    /// resized during the range a read covers, earlier frames may not match.
+    pub fn screen_transform(&self) -> Option<ScreenTransform> {
+        let now = self
+            .media
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|media| media.screen_area());
+        now.or(self.info.screen)
+            .map(|area| ScreenTransform::new(area, self.info.size))
+    }
+
+    /// The transform as the wire shows it, or null.
+    pub fn screen_json(&self) -> Value {
+        self.screen_transform()
+            .map_or(Value::Null, |transform| transform.to_json())
+    }
+
     /// The `status` fields of a recording.
     pub fn status(&self) -> Map<String, Value> {
         let media = self.media.lock().unwrap_or_else(PoisonError::into_inner);
@@ -175,7 +204,10 @@ impl Recording {
         let dropped = media.as_ref().map_or(0, |media| media.dropped_frames());
         let decoder = media.as_ref().and_then(|media| media.decoder());
         drop(media);
-        let state = self.timeline.lock().capture_state();
+        let (state, cursor_taken) = {
+            let timeline = self.timeline.lock();
+            (timeline.capture_state(), timeline.cursor_taken_count())
+        };
         let (state_name, reason) = match state {
             CaptureState::Running => ("running", None),
             CaptureState::Paused(reason) => ("paused", Some(reason.as_str())),
@@ -200,6 +232,7 @@ impl Recording {
             "decoder": decoder,
             "audio_sources": self.audio_states(),
             "dropped_frames": dropped,
+            "cursor_taken": cursor_taken,
             "ring_bytes": ring_bytes,
             "in_flight_bytes": in_flight_bytes,
         })));
@@ -223,6 +256,7 @@ impl Recording {
             "source_size": size_json(self.info.source_size),
             "has_audio": !self.pcm.is_empty(),
             "marks": marks,
+            "screen": self.screen_json(),
         })));
         fields
     }

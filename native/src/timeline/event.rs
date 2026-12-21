@@ -31,6 +31,53 @@ impl ActionEdge {
     }
 }
 
+/// How computer_use delivered an action's input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryMode {
+    /// To the target window without moving the user's pointer or focus (`background`).
+    Background,
+    /// Through the user's own pointer and keyboard focus (`foreground`).
+    Foreground,
+}
+
+impl DeliveryMode {
+    /// The mode's name on the wire.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Foreground => "foreground",
+        }
+    }
+
+    /// The mode with this name, if any.
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Background, Self::Foreground]
+            .into_iter()
+            .find(|mode| mode.name() == name)
+    }
+}
+
+/// An action's delivery: its mode, and whether the target window was brought to the front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Delivery {
+    /// How the input reached the target.
+    pub mode: DeliveryMode,
+    /// Whether the target window was raised before the input, which only a foreground
+    /// delivery does.
+    pub bring_to_front: bool,
+}
+
+/// An agent action's edge with its label and delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Action {
+    /// Whether the action started or ended.
+    pub edge: ActionEdge,
+    /// What the action was, in a few words.
+    pub label: Option<String>,
+    /// How its input was delivered, when the plugin knows.
+    pub delivery: Option<Delivery>,
+}
+
 /// Frames that changed one after another, each a spike less than `BURST_GAP_US` after the last.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChangeBurst {
@@ -51,8 +98,11 @@ pub enum EventKind {
     Audio(AudioEventKind),
     /// A labelled point set by the user or the model (`mark`).
     Mark(String),
-    /// An agent action started or ended, with an optional label.
-    Action(ActionEdge, Option<String>),
+    /// An agent action started or ended, with an optional label and delivery.
+    Action(Action),
+    /// An action delivered in the foreground took the user's pointer and focus
+    /// (`cursor_taken`), with an optional label.
+    CursorTaken(Option<String>),
     /// A burst of change spikes (`change`), at the time of its first spike.
     Change(ChangeBurst),
 }
@@ -73,7 +123,8 @@ impl Event {
             EventKind::Capture(kind) => kind.name(),
             EventKind::Audio(kind) => kind.name(),
             EventKind::Mark(_) => "mark",
-            EventKind::Action(edge, _) => edge.name(),
+            EventKind::Action(action) => action.edge.name(),
+            EventKind::CursorTaken(_) => "cursor_taken",
             EventKind::Change(_) => "change",
         }
     }
@@ -96,7 +147,16 @@ impl Event {
             EventKind::Mark(label) => {
                 fields.insert("label".into(), json!(label));
             }
-            EventKind::Action(_, label) => {
+            EventKind::Action(action) => {
+                if let Some(label) = &action.label {
+                    fields.insert("label".into(), json!(label));
+                }
+                if let Some(delivery) = action.delivery {
+                    fields.insert("delivery".into(), json!(delivery.mode.name()));
+                    fields.insert("bring_to_front".into(), json!(delivery.bring_to_front));
+                }
+            }
+            EventKind::CursorTaken(label) => {
                 if let Some(label) = label {
                     fields.insert("label".into(), json!(label));
                 }

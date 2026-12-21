@@ -4,9 +4,11 @@ import dataclasses
 from pathlib import Path
 
 from . import schemas
+from .act import Acting
 from .budget import Limits
 from .consent import Consent
 from .live import LiveTools
+from .offers import ToolOffers
 from .route import RouteTable
 from .settings import Settings
 
@@ -21,6 +23,8 @@ def register(ctx: object) -> None:
     routes = RouteTable()
     consent = Consent(ctx)
     tools = LiveTools(settings, routes, Limits(), consent)
+    offers = ToolOffers()
+    acting = Acting(settings, routes, tools, consent, offers)
     handlers = {
         "freerun_metadata": tools.metadata,
         "freerun_read": tools.read,
@@ -29,19 +33,26 @@ def register(ctx: object) -> None:
         "freerun_status": tools.status,
         "freerun_mark": tools.mark,
         "freerun_watch": tools.watch,
+        "freerun_act_and_watch": acting.act_and_watch,
     }
     for schema in schemas.TOOLS:
         name = str(schema["name"])
         ctx.register_tool(name=name, toolset=TOOLSET, schema=schema, handler=handlers[name])
     ctx.register_hook("pre_api_request", routes.on_pre_api_request)
+    ctx.register_hook("pre_api_request", offers.on_pre_api_request)
+    ctx.register_middleware("llm_execution", offers.on_llm_execution)
     ctx.register_hook("pre_tool_call", consent.on_pre_tool_call)
     ctx.register_hook("pre_approval_request", consent.on_pre_approval_request)
     ctx.register_hook("post_approval_response", consent.on_post_approval_response)
     ctx.register_hook("on_tool_start", consent.on_tool_start)
     ctx.register_hook("post_tool_call", consent.on_post_tool_call)
+    ctx.register_hook("post_tool_call", acting.on_post_tool_call)
+    ctx.register_hook("pre_llm_call", acting.on_pre_llm_call)
     ctx.register_hook("post_compaction", consent.on_post_compaction)
     ctx.register_hook("on_session_finalize", consent.on_session_finalize)
+    ctx.register_hook("on_session_finalize", offers.on_session_finalize)
     ctx.register_hook("on_session_reset", consent.on_session_reset)
+    ctx.register_hook("on_session_reset", offers.on_session_reset)
     ctx.register_hook("agent_loop_stopped", tools.on_agent_loop_stopped)
     for skill_md in sorted(SKILLS_DIR.glob("*/SKILL.md")):
         ctx.register_skill(skill_md.parent.name, skill_md)

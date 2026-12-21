@@ -11,8 +11,8 @@ use serde_json::{Map, Value, json};
 use super::{Session, complete, object};
 use crate::live::ReadSlot;
 use crate::live::args::{
-    EventArgs, ReadArgs, WatchArgs, parse_event, parse_events, parse_mark, parse_read, parse_start,
-    parse_watch,
+    EventArgs, EventEntry, EventTime, ReadArgs, WatchArgs, parse_event, parse_events, parse_mark,
+    parse_read, parse_start, parse_watch,
 };
 use crate::live::read::{self, CONTENT_TYPE, Cancel};
 use crate::live::recording::{Recording, size_json};
@@ -20,6 +20,7 @@ use crate::server::Daemon;
 use crate::server::connection::{BlobStream, Outgoing};
 use crate::server::response::{ErrorCode, Failure, Outcome};
 use crate::server::stop::{Pending, StopSignal};
+use crate::timeline::Action;
 
 /// Most bytes of events one `events` response carries, below the 64 KiB control limit.
 pub const MAX_EVENTS_BYTES: usize = 48 * 1024;
@@ -73,15 +74,33 @@ impl Session {
         let recording = self.daemon.live().require()?;
         let t_us = event_time(&recording, &args)?;
         let label = args.label.clone();
-        match args.edge {
-            None => recording
-                .timeline
-                .mark(t_us, label.clone().unwrap_or_default()),
-            Some(edge) => recording.timeline.action(t_us, edge, label.clone()),
-        }
-        let mut answer = object(json!({"t_us": t_us, "label": label}));
-        if let Some(edge) = args.edge {
-            answer.insert("kind".into(), json!(edge.name()));
+        let timeline = &recording.timeline;
+        let kind = match args.entry {
+            EventEntry::Mark => {
+                timeline.mark(t_us, label.clone().unwrap_or_default());
+                None
+            }
+            EventEntry::Action(edge, delivery) => {
+                let action = Action {
+                    edge,
+                    label: label.clone(),
+                    delivery,
+                };
+                timeline.action(t_us, action);
+                Some(edge.name())
+            }
+            EventEntry::CursorTaken => {
+                timeline.cursor_taken(t_us, label.clone());
+                Some("cursor_taken")
+            }
+        };
+        let mut answer = object(json!({
+            "recording_id": recording.id,
+            "t_us": t_us,
+            "label": label,
+        }));
+        if let Some(kind) = kind {
+            answer.insert("kind".into(), json!(kind));
         }
         Ok(answer)
     }
@@ -220,14 +239,15 @@ fn stopped() -> StopSignal {
     signal
 }
 
-/// The time of a mark or action event: the one asked for, which may not lie in the future,
-/// or now.
+/// The time of a mark or event: the one asked for, which may not lie in the future, a time
+/// before now (at the recording's start at the earliest), or now.
 fn event_time(recording: &Recording, args: &EventArgs) -> Result<u64, Failure> {
     let now_us = recording.clock.now_us();
-    match args.t_us {
-        None => Ok(now_us),
-        Some(t_us) if t_us <= now_us => Ok(t_us),
-        Some(t_us) => Err(Failure::new(
+    match args.time {
+        EventTime::Now => Ok(now_us),
+        EventTime::Ago(ago_us) => Ok(now_us.saturating_sub(ago_us)),
+        EventTime::At(t_us) if t_us <= now_us => Ok(t_us),
+        EventTime::At(t_us) => Err(Failure::new(
             ErrorCode::BadRequest,
             format!("`t_us` {t_us} lies in the future; the recording is at {now_us} us"),
         )),

@@ -1,8 +1,11 @@
 """Shared test setup: the plugin as package `freerun`, and generated media fixtures."""
 
+import contextlib
+import json
 import os
 import sys
 import types
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -69,13 +72,22 @@ def native_settings() -> Settings:
 
 
 class FakeContext:
-    """Records what a plugin registers, and serves settings from a dictionary."""
+    """Records what a plugin registers and serves settings from a dictionary.
+
+    `handle_function_call` stands in for Hermes's tool path: it runs the `pre_tool_call` hooks,
+    which may block a call or ask approval for it (recorded in `approvals`), then `on_tool_start`,
+    the handler in `callable_tools` and `post_tool_call`. Each call is recorded in `called`.
+    """
 
     def __init__(self, config: dict[str, object] | None = None) -> None:
         self.config = config or {}
         self.tools: dict[str, dict[str, object]] = {}
-        self.hooks: dict[str, object] = {}
+        self.hooks: dict[str, list[Callable[..., object]]] = {}
+        self.middleware: dict[str, list[Callable[..., object]]] = {}
         self.skills: dict[str, Path] = {}
+        self.callable_tools: dict[str, Callable[..., object]] = {}
+        self.called: list[tuple[str, dict[str, object], dict[str, object]]] = []
+        self.approvals: list[tuple[str, dict[str, object]]] = []
 
     def get_config(self, key: str, default: object = None) -> object:
         return self.config.get(key, default)
@@ -83,8 +95,37 @@ class FakeContext:
     def register_tool(self, **entry: object) -> None:
         self.tools[str(entry["name"])] = entry
 
-    def register_hook(self, name: str, callback: object) -> None:
-        self.hooks[name] = callback
+    def register_hook(self, name: str, callback: Callable[..., object]) -> None:
+        self.hooks.setdefault(name, []).append(callback)
+
+    def register_middleware(self, kind: str, callback: Callable[..., object]) -> None:
+        self.middleware.setdefault(kind, []).append(callback)
+
+    def call_hook(self, name: str, **kwargs: object) -> list[object]:
+        """What each callback registered for hook `name` returns, as Hermes collects them."""
+        return [callback(**kwargs) for callback in self.hooks.get(name, [])]
+
+    def handle_function_call(self, tool_name: str, args: dict, **ids: object) -> object:
+        """A tool call through the hooks, as `tools.calls.handle_function_call` makes it."""
+        self.called.append((tool_name, dict(args), dict(ids)))
+        hook_ids = {key: value or "" for key, value in ids.items() if key != "user_task"}
+        for directive in self.call_hook(
+            "pre_tool_call", tool_name=tool_name, args=args, **hook_ids
+        ):
+            if not isinstance(directive, dict):
+                continue
+            if directive.get("action") == "block":
+                result = json.dumps({"error": directive["message"]})
+                self.call_hook("post_tool_call", tool_name=tool_name, args=args, result=result,
+                               status="blocked", **hook_ids)  # fmt: skip
+                return result
+            if directive.get("action") == "approve":
+                self.approvals.append((tool_name, directive))
+        self.call_hook("on_tool_start", tool_name=tool_name, args=args, **hook_ids)
+        result = self.callable_tools[tool_name](args, **ids)
+        self.call_hook("post_tool_call", tool_name=tool_name, args=args, result=result,
+                       duration_ms=100, status="ok", **hook_ids)  # fmt: skip
+        return result
 
     def register_skill(self, name: str, path: Path) -> None:
         self.skills[name] = path
@@ -109,5 +150,17 @@ class FakeContext:
 
 
 @pytest.fixture
-def fake_ctx() -> FakeContext:
-    return FakeContext()
+def fake_ctx(monkeypatch: pytest.MonkeyPatch) -> FakeContext:
+    """A FakeContext whose `handle_function_call` serves as Hermes's `tools.calls`."""
+    ctx = FakeContext()
+
+    @contextlib.contextmanager
+    def suppress_post_tool_call_hook(*, suppressed: bool = True) -> Iterator[None]:
+        yield
+
+    calls = types.ModuleType("tools.calls")
+    calls.handle_function_call = ctx.handle_function_call
+    calls.suppress_post_tool_call_hook = suppress_post_tool_call_hook
+    monkeypatch.setitem(sys.modules, "tools", types.ModuleType("tools"))
+    monkeypatch.setitem(sys.modules, "tools.calls", calls)
+    return ctx

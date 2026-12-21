@@ -69,3 +69,25 @@ def test_a_long_list_counts_what_it_leaves_out() -> None:
 
 def test_no_events_give_no_lines() -> None:
     assert timeline_lines([]) == []
+
+
+def test_actions_show_their_delivery_and_cursor_taken_gets_its_own_line() -> None:
+    answer = {
+        "events": [
+            {"t_us": 1_000_000, "kind": "action_start", "label": "computer_use click",
+             "delivery": "foreground", "bring_to_front": True},
+            {"t_us": 1_000_000, "kind": "cursor_taken", "label": "computer_use click"},
+            {"t_us": 1_400_000, "kind": "action_end", "delivery": "background",
+             "bring_to_front": False},
+        ]
+    }  # fmt: skip
+    events = parse_events(answer)
+    assert events[0] == TimelineEvent(
+        1_000_000, "action_start", label="computer_use click", delivery="foreground",
+        bring_to_front=True,
+    )  # fmt: skip
+    assert timeline_lines(events) == [
+        "Agent actions: started at 1.00 s (computer_use click, foreground, brought to front); "
+        "ended at 1.40 s (background).",
+        "Foreground input took the user's cursor and focus at: 1.00 s (computer_use click).",
+    ]

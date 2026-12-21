@@ -4,6 +4,7 @@
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::{E_ACCESSDENIED, HANDLE, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
 };
@@ -69,6 +70,23 @@ impl WindowProbe {
     pub fn is_excluded(&self) -> bool {
         is_excluded(self.window)
     }
+}
+
+/// The rectangle of `window`'s frame on the desktop as the compositor draws it, in physical
+/// pixels whatever the process's DPI awareness, or `None` when Windows does not say.
+pub fn window_frame(window: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    // SAFETY: the attribute is a RECT and the pointer and size describe the local `rect`; a
+    // stale handle gives an error.
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut rect).cast::<c_void>(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    result.ok().map(|()| rect)
 }
 
 fn is_excluded(window: HWND) -> bool {

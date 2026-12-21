@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from .budget import Limits, fit_result
 from .live_read import LiveRead
 from .results import LIVE_UNTRUSTED_NOTE, Frame, ReadResult, envelope
+from .screen import screen_line
 from .timeline import TimelineEvent, timeline_lines
 
 MICROSECONDS_TEXT = re.compile(r"\b(\d+) us\b")
@@ -76,8 +77,8 @@ def live_envelope(
     """`read` as a Hermes multimodal tool result: a header, timed frames, then the clip.
 
     The header is `title` with the range, then `notes` and freerund's notes, how a watch ended,
-    the frame times, the spans left out as unchanged, and the lines of `events`. Frames are
-    thinned to fit `limits`.
+    the frame times, how frame pixels map to the screen, the spans left out as unchanged, and
+    the lines of `events`. Frames are thinned to fit `limits`.
     """
     frames = tuple(Frame(frame.t_us / 1_000_000, frame.jpeg_b64) for frame in read.frames)
     all_notes = [*notes, *(in_seconds(note) for note in read.notes)]
@@ -102,6 +103,8 @@ def live_envelope(
     if result.frames:
         times = ", ".join(f"{frame.t_s:.2f}" for frame in result.frames)
         lines.append(f"Frames at (s): {times}.")
+        if read.screen is not None:
+            lines.append(screen_line(read.screen))
     skipped = skipped_line(read)
     if skipped is not None:
         lines.append(skipped)

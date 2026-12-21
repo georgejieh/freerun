@@ -39,6 +39,20 @@ def test_frames_over_the_limit_are_thinned_with_a_note() -> None:
     assert "kept 5 of 10 frames" in envelope["content"][0]["text"]
 
 
+def test_the_header_maps_frame_pixels_to_the_screen() -> None:
+    screen = {
+        "area": "monitor", "x": 1920, "y": 0, "width": 1920, "height": 1080,
+        "content": {"left": 0, "top": 0, "width": 768, "height": 432},
+        "scale_x": 2.5, "scale_y": 2.5,
+    }  # fmt: skip
+    read = parse_read_blob(read_blob(screen=screen))
+    assert read.screen is not None
+    envelope = live_envelope(read, [], title="t", notes=[], limits=Limits())
+    header = envelope["content"][0]["text"]
+    assert "Frame to screen: the frames show the monitor at (1920, 0)" in header
+    assert "Screen x = 1920 + (frame x - 0) * 2.5" in header
+
+
 def test_a_read_of_20_frames_is_parsed_and_assembled_within_its_budget() -> None:
     blob = read_blob(
         [1_000_000 + index * 500_000 for index in range(FRAMES)],

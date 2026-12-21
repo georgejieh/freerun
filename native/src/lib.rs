@@ -12,6 +12,7 @@ pub mod jpeg;
 pub mod live;
 pub mod platform;
 pub mod scale;
+pub mod screen;
 pub mod server;
 pub mod timeline;
 pub mod wire;

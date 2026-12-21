@@ -13,11 +13,13 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from freerun.plugin.act import Acting
 from freerun.plugin.budget import Limits
 from freerun.plugin.consent import Consent
 from freerun.plugin.daemon import DaemonClient
 from freerun.plugin.live import LiveTools
 from freerun.plugin.live_errors import NOT_RECORDING_READ
+from freerun.plugin.offers import ToolOffers
 from freerun.plugin.route import RouteTable
 from freerun.plugin.settings import Settings
 from live_fakes import LocalTurn
@@ -140,3 +142,46 @@ def test_stopping_the_turn_ends_a_watch_promptly_with_its_partial_result(
     assert "The watch was cancelled." in header
     assert images_of(results[0])
     json.loads(tools.stop({}, **IDS))
+
+
+def test_act_and_watch_and_a_direct_call_put_actions_on_the_timeline(
+    tools: LiveTools, native_settings: Settings
+) -> None:
+    clicked = json.dumps({"ok": True, "action": "click", "delivery_mode": "foreground"})
+
+    def computer_use(tool_name: str, args: dict[str, object], **_: object) -> str:
+        time.sleep(0.2)
+        return clicked
+
+    consent = tools._consent
+    offers = ToolOffers()
+    offers.record(SESSION, {"tools": [{"name": "computer_use"}]})
+    acting = Acting(native_settings, tools._routes, tools, consent, offers, call=computer_use)
+    json.loads(tools.start(START, **IDS))
+    wait_for_recording(tools, until_s=0.5)
+    action = {"action": "click", "element": 1, "delivery_mode": "foreground", "seconds": 1}
+    result = acting.act_and_watch({**action, "skip_unchanged": False}, **IDS)
+    assert isinstance(result, dict), result
+    assert result["content"][0]["text"].startswith(
+        f"computer_use click element 1 returned: {clicked}"
+    )
+    header = result["content"][1]["text"]
+    assert "Agent actions: started at" in header
+    assert "(computer_use click element 1, foreground)" in header
+    assert "Foreground input took the user's cursor and focus at" in header
+    assert "the frames show the monitor at (-1536, 0), 1536x864" in header
+    assert "Screen x = -1536 + (frame x - 0) * 2" in header
+    assert len(images_of(result)) >= 2
+
+    acting.on_post_tool_call(
+        tool_name="computer_use", args={"action": "key", "keys": "ctrl+s"}, result=clicked,
+        duration_ms=300, status="ok", **IDS,
+    )  # fmt: skip
+    since = tools.read({"since": "last_action", "fps": 2}, **IDS)
+    assert "started at" in header_of(since) and "computer_use key ctrl+s" in header_of(since)
+    counted = status(tools)
+    assert counted["cursor_taken"] == 2
+    assert counted["cursor_taken_in_session"] == 2
+    assert acting.on_pre_llm_call(session_id=SESSION) is not None
+    json.loads(tools.stop({}, **IDS))
+    assert acting.on_pre_llm_call(session_id=SESSION) is None

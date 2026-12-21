@@ -13,7 +13,9 @@ use crate::capture::{CaptureEvent, CaptureEventKind, PauseReason};
 
 mod event;
 
-pub use event::{ActionEdge, ChangeBurst, Event, EventKind, round_score};
+pub use event::{
+    Action, ActionEdge, ChangeBurst, Delivery, DeliveryMode, Event, EventKind, round_score,
+};
 
 /// Longest mark or action label, in characters.
 pub const MAX_LABEL_CHARS: usize = 200;
@@ -43,7 +45,8 @@ pub struct TimelineState {
     capture: VecDeque<CaptureEvent>,
     audio: VecDeque<AudioEvent>,
     marks: VecDeque<(u64, String)>,
-    actions: VecDeque<(u64, ActionEdge, Option<String>)>,
+    actions: VecDeque<(u64, Action)>,
+    cursor_taken: VecDeque<(u64, Option<String>)>,
     bursts: VecDeque<ChangeBurst>,
     newest_unit_us: Option<u64>,
     /// Counts every report, so a waiter can tell that something arrived.
@@ -81,8 +84,13 @@ impl TimelineState {
         self.actions
             .iter()
             .rev()
-            .find(|(_, edge, _)| *edge == ActionEdge::Start)
-            .map(|(t_us, _, _)| *t_us)
+            .find(|(_, action)| action.edge == ActionEdge::Start)
+            .map(|(t_us, _)| *t_us)
+    }
+
+    /// How many `cursor_taken` events the timeline holds.
+    pub fn cursor_taken_count(&self) -> usize {
+        self.cursor_taken.len()
     }
 
     /// The marks, oldest first.
@@ -136,7 +144,7 @@ impl TimelineState {
     }
 
     /// Every event in `[start_us, end_us)`, in time order; events at the same time keep the
-    /// order capture, audio, marks, actions, changes.
+    /// order capture, audio, marks, actions, `cursor_taken`, changes.
     pub fn events_in(&self, start_us: u64, end_us: u64) -> Vec<Event> {
         let range = start_us..end_us;
         let mut events: Vec<Event> = Vec::new();
@@ -170,10 +178,19 @@ impl TimelineState {
         events.extend(
             self.actions
                 .iter()
-                .filter(|(t_us, _, _)| range.contains(t_us))
-                .map(|(t_us, edge, label)| Event {
+                .filter(|(t_us, _)| range.contains(t_us))
+                .map(|(t_us, action)| Event {
                     t_us: *t_us,
-                    kind: EventKind::Action(*edge, label.clone()),
+                    kind: EventKind::Action(action.clone()),
+                }),
+        );
+        events.extend(
+            self.cursor_taken
+                .iter()
+                .filter(|(t_us, _)| range.contains(t_us))
+                .map(|(t_us, label)| Event {
+                    t_us: *t_us,
+                    kind: EventKind::CursorTaken(label.clone()),
                 }),
         );
         events.extend(
@@ -200,6 +217,17 @@ fn push_bounded<T>(list: &mut VecDeque<T>, item: T) {
         list.pop_front();
     }
     list.push_back(item);
+}
+
+/// Inserts `item` at `t_us` after every entry at or before that time, dropping the oldest
+/// entry when the list is full.
+fn insert_in_order<T>(list: &mut VecDeque<(u64, T)>, t_us: u64, item: T) {
+    let position = list.partition_point(|(held, _)| *held <= t_us);
+    if list.len() >= MAX_EVENTS {
+        list.pop_front();
+    }
+    let position = position.min(list.len());
+    list.insert(position, (t_us, item));
 }
 
 /// How a wait on the timeline ended.
@@ -291,15 +319,13 @@ impl Timeline {
     }
 
     /// Adds an action edge at `t_us`, kept in time order.
-    pub fn action(&self, t_us: u64, edge: ActionEdge, label: Option<String>) {
-        self.report(|state| {
-            let position = state.actions.partition_point(|(held, _, _)| *held <= t_us);
-            if state.actions.len() >= MAX_EVENTS {
-                state.actions.pop_front();
-            }
-            let position = position.min(state.actions.len());
-            state.actions.insert(position, (t_us, edge, label));
-        });
+    pub fn action(&self, t_us: u64, action: Action) {
+        self.report(|state| insert_in_order(&mut state.actions, t_us, action));
+    }
+
+    /// Adds a `cursor_taken` event at `t_us`, kept in time order.
+    pub fn cursor_taken(&self, t_us: u64, label: Option<String>) {
+        self.report(|state| insert_in_order(&mut state.cursor_taken, t_us, label));
     }
 
     /// Wakes every waiter, as when a request they serve is stopped.

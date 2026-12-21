@@ -13,6 +13,12 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 use support::pipe::{Daemon, Pipe, read_parts};
 use support::window::TestWindow;
+use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::core::BOOL;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_freerund");
 /// The window's colour as 0x00BBGGRR: RGB (200, 60, 30).
@@ -112,6 +118,14 @@ fn a_window_is_recorded_read_marked_and_stopped_over_the_pipe() {
         json!([{"t_us": mark_us, "label": "checkpoint"}])
     );
     assert!(metadata["span"]["end_us"].as_u64().unwrap() > 1_000_000);
+    assert_eq!(
+        metadata["screen"],
+        json!({
+            "area": "window_frame", "x": 120, "y": 120, "width": 960, "height": 540,
+            "content": {"left": 0, "top": 0, "width": 768, "height": 432},
+            "scale_x": 1.25, "scale_y": 1.25,
+        })
+    );
     let events = pipe.request(6, "events", json!({}));
     let kinds: Vec<&str> = events["events"]
         .as_array()
@@ -216,4 +230,62 @@ fn a_change_of_colour_shows_in_the_frames_and_the_events() {
         .filter(|event| event["kind"] == "change")
         .count();
     assert!(changes >= 1, "{events:?}");
+}
+
+/// The rectangle of every monitor on the desktop, in physical pixels.
+fn monitor_rects() -> Vec<[i64; 4]> {
+    unsafe extern "system" fn collect(
+        _monitor: HMONITOR,
+        _dc: HDC,
+        rect: *mut RECT,
+        state: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `state` is the address of the vector below, alive for the call, and Windows
+        // passes a valid rectangle.
+        let (rects, rect) = unsafe { (&mut *(state.0 as *mut Vec<[i64; 4]>), &*rect) };
+        rects.push([
+            i64::from(rect.left),
+            i64::from(rect.top),
+            i64::from(rect.right - rect.left),
+            i64::from(rect.bottom - rect.top),
+        ]);
+        BOOL(1)
+    }
+    let mut rects: Vec<[i64; 4]> = Vec::new();
+    // SAFETY: setting the awareness has no preconditions; a second call fails harmlessly. The
+    // callback writes only to `rects`, which outlives the enumeration.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM((&raw mut rects) as isize));
+    }
+    rects
+}
+
+#[test]
+#[ignore = "needs a desktop session and a GPU"]
+fn each_monitor_reports_its_place_on_the_desktop() {
+    let rects = monitor_rects();
+    let daemon = Daemon::start(BINARY, "live-monitors");
+    let mut pipe = daemon.attach();
+    for index in 0..rects.len() {
+        let target = format!("monitor:{index}");
+        let start = pipe.request(1, "start", json!({"target": target, "audio_sources": []}));
+        assert_eq!(start["ok"], true, "{start:?}");
+        let screen = pipe.request(2, "metadata", json!({}))["screen"].clone();
+        let place = ["x", "y", "width", "height"].map(|key| screen[key].as_i64().unwrap());
+        assert_eq!(screen["area"], "monitor");
+        assert!(rects.contains(&place), "{place:?} not in {rects:?}");
+        if index == 0 {
+            assert_eq!(place[..2], [0, 0]);
+        }
+        assert_eq!(
+            [place[2], place[3]],
+            [
+                start["source_size"]["width"].as_i64().unwrap(),
+                start["source_size"]["height"].as_i64().unwrap()
+            ]
+        );
+        println!("monitor {index}: {screen}");
+        assert_eq!(pipe.request(3, "stop", json!({}))["ok"], true);
+    }
 }

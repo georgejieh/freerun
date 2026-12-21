@@ -7,7 +7,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
 
 use super::audio::{AudioCapture, AudioOptions, window_process_id};
-use super::capture::{CaptureOptions, CaptureTarget};
+use super::capture::{CaptureOptions, CaptureTarget, monitor_area, window_area};
 use super::decode::{DecodeMode, MediaDecoder};
 use super::record::{RecordOptions, Recorder};
 use crate::audio::AudioSource;
@@ -18,6 +18,7 @@ use crate::live::args::{StartArgs, TargetSpec};
 use crate::live::recording::{Backend, LiveMedia, Recording, RecordingInfo, RecordingParts};
 use crate::live::workers::{DecodeWorkers, DecoderFactory, FrameDecoder, WORKERS};
 use crate::scale::Size;
+use crate::screen::ScreenArea;
 use crate::server::response::{ErrorCode, Failure};
 use crate::timeline::Timeline;
 
@@ -57,6 +58,10 @@ impl Backend for WindowsBackend {
             .map_err(|error| Failure::new(ErrorCode::Internal, error.to_string()))?;
         let pcm = pcm_rings(audio.as_ref());
         let ring = Arc::clone(recorder.ring());
+        let (screen, window) = match target {
+            CaptureTarget::Monitor(index) => (monitor_area(index).ok(), None),
+            CaptureTarget::Window(handle) => (window_area(handle), Some(handle)),
+        };
         Recording::new(RecordingParts {
             info: RecordingInfo {
                 target: describe(target, info.source_size),
@@ -65,6 +70,7 @@ impl Backend for WindowsBackend {
                 fps: info.fps,
                 method: info.method.as_str(),
                 audio_sources: args.audio_sources.clone(),
+                screen,
             },
             clock,
             timeline,
@@ -75,6 +81,7 @@ impl Backend for WindowsBackend {
                 recorder,
                 audio,
                 decoder_mode,
+                window,
             }),
         })
     }
@@ -156,6 +163,8 @@ struct WindowsMedia {
     recorder: Recorder,
     audio: Option<AudioCapture>,
     decoder_mode: Arc<OnceLock<DecodeMode>>,
+    /// The captured window's handle, whose frame is looked up on each report since it moves.
+    window: Option<isize>,
 }
 
 impl LiveMedia for WindowsMedia {
@@ -174,6 +183,10 @@ impl LiveMedia for WindowsMedia {
 
     fn decoder(&self) -> Option<&'static str> {
         self.decoder_mode.get().map(|mode| mode.as_str())
+    }
+
+    fn screen_area(&self) -> Option<ScreenArea> {
+        self.window.and_then(window_area)
     }
 
     fn stop(self: Box<Self>) -> Result<(), String> {
