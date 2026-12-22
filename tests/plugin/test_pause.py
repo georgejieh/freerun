@@ -350,3 +350,30 @@ def test_a_process_whose_stale_record_was_dropped_still_holds_a_foreground_actio
     assert directive["action"] == "block"
     assert first.attached == [True, False]
     assert recorder.recording
+
+
+def test_act_and_watch_keeps_the_client_from_the_activity_check_through_the_action() -> None:
+    recorder = Recorder()
+    recorder.user_idle_ms = IDLE_MS
+    first = started(recorder)
+    recorder.stop_by_user()
+    second = Process(recorder)
+    second.approve(OTHER)
+    assert "error" not in json.loads(second.tools.start({}, **OTHER))
+    clock = Clock()
+    pause = ForegroundPause(first.tools, first.consent, clock=clock, sleep=clock.sleep)
+    offers = ToolOffers()
+    offers.record(OWNER["session_id"], WITH_COMPUTER_USE)
+    released_at_action: list[bool] = []
+
+    def call(tool_name: str, args: dict[str, object], **_: object) -> str:
+        released_at_action.append(first.client.released)
+        return CLICKED
+
+    acting = Acting(
+        Settings(), RouteTable(), first.tools, first.consent, offers, call=call, hold=pause.hold
+    )
+    acting.act_and_watch(dict(FOREGROUND), **OWNER)
+    assert released_at_action == [False]
+    assert not first.tools._ownership.is_held()
+    assert first.client.released

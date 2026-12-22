@@ -146,11 +146,55 @@ def test_a_write_freerund_does_not_take_ends_at_the_deadline_and_closes_the_conn
     client = client_on(pipe, tmp_path)
     connection = client.connect(may_start=False)
     pipe.takes.clear()
-    began = time.monotonic()
-    with pytest.raises(TimeoutError):
-        client.request("stop", {}, timeout_s=SHORT_S, may_start=False, connection=connection)
-    assert time.monotonic() - began < WAIT_S / 2
+    stopping, errors = in_thread(
+        lambda: client.request(
+            "stop", {}, timeout_s=SHORT_S, may_start=False, connection=connection
+        )
+    )
+    stopping.join(WAIT_S / 2)
+    assert not stopping.is_alive(), "the write outlived its deadline"
+    assert [type(error) for error in errors] == [TimeoutError]
     assert connection.is_gone
+    assert pipe.closed.is_set()
+
+
+class MidReceivePipe(HeldPipe):
+    """A pipe whose reader is inside `recv_bytes` until the test lets the answer through."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.answers = False
+        self.receiving = threading.Event()
+        self.deliver = threading.Event()
+        self.ids: list[object] = []
+
+    def send_bytes_by(self, buf: bytes, deadline: float) -> None:
+        message = wire.decode(buf)
+        assert isinstance(message, wire.Control)
+        self.ids.append(message.fields["id"])
+        self.replies.put(b"")
+
+    def recv_bytes(self, maxlength: int | None = None) -> bytes:
+        self.receiving.set()
+        assert self.deliver.wait(WAIT_S)
+        self._held = None
+        answer = {"v": 1, "id": self.ids[0], "ok": True, "recording_id": "ab"}
+        return wire.encode(wire.Control(answer))
+
+
+def test_an_answer_being_received_when_close_begins_is_not_delivered(tmp_path: Path) -> None:
+    pipe = MidReceivePipe()
+    client = client_on(pipe, tmp_path)
+    connection = client.connect(may_start=False)
+    pending = client.submit("status", {}, timeout_s=WAIT_S, may_start=False)
+    assert pipe.receiving.wait(WAIT_S)
+    closing, _ = in_thread(lambda: client.close(connection))
+    wait_until(lambda: connection.is_gone)
+    pipe.deliver.set()
+    closing.join(WAIT_S)
+    assert not closing.is_alive()
+    with pytest.raises(DaemonGone):
+        pending.wait()
     assert pipe.closed.is_set()
 
 
