@@ -59,6 +59,12 @@ def test_poll_until_does_not_poll_past_the_deadline() -> None:
     assert connection.timeouts == []
 
 
+def test_poll_until_refuses_a_message_it_saw_only_after_the_deadline() -> None:
+    connection = ScriptedPolls(step_s=1.5, ready_after=1)
+    assert not daemon_pipe.poll_until(connection, deadline=1.0, clock=connection.clock)
+    assert connection.timeouts == [1.0]
+
+
 class FakeDaemon:
     """The daemon's side of a handshake, played over an in-memory connection."""
 

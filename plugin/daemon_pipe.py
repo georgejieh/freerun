@@ -82,14 +82,15 @@ def poll_until(
     """Whether a message is ready before `deadline`, a time on `clock`.
 
     `poll` waits in whole milliseconds and can return early or late, so the clock is read again
-    after every poll and the wait continues until the deadline itself has passed.
+    after every poll: the wait continues until the deadline itself has passed, and a message
+    seen only after it counts as late. A reader that polls again still finds that message.
     """
     while True:
         remaining = deadline - clock()
         if remaining <= 0:
             return False
         if connection.poll(remaining):
-            return True
+            return clock() <= deadline
 
 
 def client_proof(key: bytes, server_nonce: bytes, client_nonce: bytes) -> bytes:
