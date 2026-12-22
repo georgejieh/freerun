@@ -19,11 +19,12 @@ import contextvars
 import dataclasses
 import json
 import logging
+import threading
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from .consent import Consent
+from .consent import Consent, remember
 from .daemon import DaemonError, DaemonRequestError
 from .handlers import error_result
 from .live import CONTROL_TIMEOUT_S, FAILURES, READ_TIMEOUT_S, LiveTools
@@ -51,6 +52,8 @@ ACTING_ACTIONS = (
 )
 WATCH_KEYS = frozenset({"seconds", "fps", "max_frames", "skip_unchanged", "audio_sources"})
 DELIVERY_MODES = frozenset({"background", "foreground"})
+# The states of a recording that still captures; `ended` is held for reads only.
+LIVE_STATES = frozenset({"running", "paused"})
 # Hermes gives `ok` for a call that returned without an error; a missing status counts too.
 OK_STATUS = frozenset({None, "", "ok"})
 DEFAULT_SECONDS = 2.0
@@ -268,6 +271,50 @@ class Acting:
         self._offers = offers
         self._call = call
         self._hold = hold
+        self._lock = threading.Lock()
+        # Per (session id, tool call id): the recording and its clock when a computer_use action
+        # the model runs itself started.
+        self._started: dict[tuple[str, str], dict[str, object]] = {}
+
+    def on_tool_start(
+        self,
+        *,
+        tool_name: str = "",
+        args: Mapping[str, object] | None = None,
+        session_id: str = "",
+        tool_call_id: str = "",
+        conversation_id: str = "",
+        **_: object,
+    ) -> None:
+        """Note the recording and its clock as a computer_use action the model runs starts.
+
+        Hermes calls it once the call is allowed, just before the tool runs. `on_post_tool_call`
+        puts the action on the timeline of that recording, from that time.
+        """
+        if not self._is_own_action(tool_name, args or {}, conversation_id, session_id):
+            return
+        try:
+            start = self._now(HOOK_TIMEOUT_S)
+        except FAILURES as error:
+            logger.debug("freerun will not put this computer_use call on a timeline: %s", error)
+            return
+        with self._lock:
+            remember(self._started, (session_id or "", tool_call_id or ""), start)
+
+    def _is_own_action(
+        self, tool_name: str, args: Mapping[str, object], conversation_id: str, session_id: str
+    ) -> bool:
+        """Whether a call is a computer_use action the model runs itself that freerun notes.
+
+        Left out: the call freerun_act_and_watch made, one that only looks, lists or waits, and
+        any call while this process has not attached to freerund or the conversation has not
+        approved freerun.
+        """
+        if tool_name != COMPUTER_USE or _dispatching.get():
+            return False
+        if args.get("action") not in ACTING_ACTIONS or not self._live.is_attached():
+            return False
+        return self._consent.read_refusal(conversation_id or "", session_id or "") is None
 
     def act_and_watch(
         self,
@@ -397,39 +444,34 @@ class Acting:
         tool_name: str = "",
         args: Mapping[str, object] | None = None,
         result: object = None,
-        duration_ms: float = 0,
         **call: object,
     ) -> None:
-        """Put a computer_use action the model ran itself on the running recording's timeline.
+        """Put a computer_use action the model ran itself on the timeline of its recording.
 
-        The action started `duration_ms` before the hook runs and ended when it runs. `call`
-        holds the session and conversation ids and the call's `status`. Left out: the call
-        freerun_act_and_watch made, an action that was refused, denied or failed, one
-        that only looks, lists or waits, and any call while this process has not attached to
-        freerund or the conversation has not approved freerun.
+        The action started when `on_tool_start` noted it, on the recording that ran then, and
+        ended when this hook runs. `call` holds the session, conversation and tool call ids and
+        the call's `status`. Left out, besides what `on_tool_start` leaves out: an action that
+        was refused, denied or failed, and one `on_tool_start` did not note, since the recording
+        it ran in is not known. When another recording runs by then, freerund refuses the events.
         """
         args = args or {}
         session_id = str(call.get("session_id") or "")
         conversation_id = str(call.get("conversation_id") or "")
-        if tool_name != COMPUTER_USE or _dispatching.get() or call.get("status") not in OK_STATUS:
+        with self._lock:
+            noted = self._started.pop((session_id, str(call.get("tool_call_id") or "")), None)
+        if noted is None or call.get("status") not in OK_STATUS:
             return
-        if args.get("action") not in ACTING_ACTIONS or not self._live.is_attached():
-            return
-        if self._consent.read_refusal(conversation_id, session_id) is not None:
+        if not self._is_own_action(tool_name, args, conversation_id, session_id):
             return
         payload = action_payload(result)
         if is_failure(payload):
             return
         delivery = delivery_of(args, payload)
         label = action_label(args)
-        is_number = isinstance(duration_ms, int | float) and not isinstance(duration_ms, bool)
-        ago_us = max(0, round(duration_ms * 1_000)) if is_number else 0
-        fields = delivery.fields()
+        fields = {**delivery.fields(), "recording_id": noted["recording_id"]}
         try:
-            start = self._event("action_start", label, {**fields, "ago_us": ago_us}, HOOK_TIMEOUT_S)
-            recording = start.get("recording_id")
-            if isinstance(recording, str):
-                fields = {**fields, "recording_id": recording}
+            started = {**fields, "t_us": noted["t_us"]}
+            start = self._event("action_start", label, started, HOOK_TIMEOUT_S)
             self._event("action_end", label, fields, HOOK_TIMEOUT_S)
             if delivery.takes_cursor:
                 self._take_cursor(session_id, start, label, HOOK_TIMEOUT_S)
@@ -461,13 +503,21 @@ class Acting:
             return False
         if not isinstance(status, dict) or status.get("recording") is not True:
             return False
-        return status.get("state") in {"running", "paused"}
+        return status.get("state") in LIVE_STATES
 
     def _now(self, timeout_s: float) -> dict[str, object]:
-        """The running recording's id and its clock now, as `recording_id` and `t_us`."""
+        """The running recording's id and its clock now, as `recording_id` and `t_us`.
+
+        A recording that has ended and is only held for reads is refused, so no action runs
+        while nothing records it.
+        """
         status = self._live.request("status", {}, timeout_s)
         if not isinstance(status, dict) or status.get("recording") is not True:
             raise DaemonRequestError("not_recording", "no recording is running")
+        if status.get("state") not in LIVE_STATES:
+            reason = status.get("reason")
+            why = f"capture ended ({reason})" if isinstance(reason, str) else "capture ended"
+            raise DaemonRequestError("recording_ended", why)
         recording_id, now_us = status.get("recording_id"), status.get("duration_us")
         if not isinstance(recording_id, str) or not isinstance(now_us, int):
             raise DaemonError(f"freerund's status gives no recording time: {status!r}")

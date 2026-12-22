@@ -129,18 +129,23 @@ def acting() -> Fixture:
     return fixture
 
 
-def direct_call(fixture: Fixture, **overrides: object) -> None:
-    """The post_tool_call hook for a computer_use click the model ran itself in 250 ms."""
+def direct_call(fixture: Fixture, action_us: int = 250_000, **overrides: object) -> None:
+    """The on_tool_start and post_tool_call hooks for a computer_use click the model ran itself.
+
+    The click takes `action_us` of the recording clock.
+    """
     call = {
         "tool_name": "computer_use",
         "args": {"action": "click", "element": 3},
-        "result": CLICKED,
-        "duration_ms": 250,
-        "status": "ok",
+        "tool_call_id": "call-9",
         **HOOK_IDS,
         **overrides,
     }
-    fixture.acting.on_post_tool_call(**call)
+    fixture.acting.on_tool_start(**call)
+    fixture.now_us += action_us
+    fixture.client.answers["status"] = {**STATUS, "duration_us": fixture.now_us}
+    finished = {"result": CLICKED, "duration_ms": action_us / 1_000, "status": "ok", **overrides}
+    fixture.acting.on_post_tool_call(**{**call, **finished})
 
 
 def test_act_and_watch_returns_the_result_and_frames_from_the_actions_start(
@@ -240,6 +245,16 @@ def test_act_and_watch_without_a_recording_says_to_start_one(acting: Fixture) ->
     assert acting.dispatched == []
 
 
+def test_act_and_watch_on_an_ended_recording_acts_on_nothing(acting: Fixture) -> None:
+    acting.client.answers["status"] = {**STATUS, "state": "ended", "reason": "target_closed"}
+    result = json.loads(acting.acting.act_and_watch({"action": "click", "element": 1}, **IDS))
+    assert result["code"] == "recording_ended"
+    assert "target_closed" in result["error"]
+    assert "freerun_stop" in result["error"]
+    assert acting.dispatched == []
+    assert acting.client.ops() == ["status"]
+
+
 def test_act_and_watch_needs_consent_before_anything_runs() -> None:
     fixture = Fixture()
     result = json.loads(fixture.acting.act_and_watch({"action": "click", "element": 1}, **IDS))
@@ -288,13 +303,15 @@ def test_a_background_action_takes_no_cursor(acting: Fixture) -> None:
     assert json.loads(acting.live.status({}, **HOOK_IDS))["cursor_taken_in_session"] == 0
 
 
-def test_a_direct_call_starts_its_action_its_duration_before_now(acting: Fixture) -> None:
+def test_a_direct_call_starts_its_action_when_it_started_on_its_recording(
+    acting: Fixture,
+) -> None:
     acting.attach()
     direct_call(acting)
     start, end = acting.events()
     assert start == {"kind": "action_start", "label": "computer_use click element 3",
                      "delivery": "background", "bring_to_front": False,
-                     "ago_us": 250_000}  # fmt: skip
+                     "recording_id": RECORDING_ID, "t_us": NOW_US}  # fmt: skip
     assert end == {"kind": "action_end", "label": "computer_use click element 3",
                    "delivery": "background", "bring_to_front": False,
                    "recording_id": RECORDING_ID}  # fmt: skip
@@ -303,13 +320,38 @@ def test_a_direct_call_starts_its_action_its_duration_before_now(acting: Fixture
 def test_a_direct_foreground_call_adds_cursor_taken_at_its_start(acting: Fixture) -> None:
     acting.attach()
     args = {"action": "type", "text": "hi", "delivery_mode": "foreground"}
-    direct_call(acting, args=args, duration_ms=400)
+    direct_call(acting, action_us=400_000, args=args)
     kinds = [(event["kind"], event.get("t_us")) for event in acting.events()]
     assert kinds == [
-        ("action_start", None),
+        ("action_start", NOW_US),
         ("action_end", None),
-        ("cursor_taken", NOW_US - 400_000),
+        ("cursor_taken", NOW_US),
     ]
+
+
+def test_a_direct_call_names_the_recording_it_started_on(acting: Fixture) -> None:
+    acting.attach()
+    acting.acting.on_tool_start(
+        tool_name="computer_use", args={"action": "click", "element": 3},
+        tool_call_id="call-9", **HOOK_IDS,
+    )  # fmt: skip
+    acting.client.answers["status"] = {**STATUS, "recording_id": "fedcba9876543210"}
+    acting.client.answers["event"] = DaemonRequestError("recording_changed", "another runs")
+    acting.acting.on_post_tool_call(
+        tool_name="computer_use", args={"action": "click", "element": 3}, result=CLICKED,
+        status="ok", tool_call_id="call-9", **HOOK_IDS,
+    )  # fmt: skip
+    [start] = acting.events()
+    assert start["recording_id"] == RECORDING_ID
+
+
+def test_a_direct_call_whose_start_was_not_noted_is_left_out(acting: Fixture) -> None:
+    acting.attach()
+    acting.acting.on_post_tool_call(
+        tool_name="computer_use", args={"action": "click", "element": 3}, result=CLICKED,
+        duration_ms=250, status="ok", tool_call_id="call-9", **HOOK_IDS,
+    )  # fmt: skip
+    assert acting.client.requests == []
 
 
 @pytest.mark.parametrize(
@@ -327,7 +369,7 @@ def test_direct_calls_that_did_not_act_with_consent_add_no_events(
 ) -> None:
     acting.attach()
     direct_call(acting, **overrides)
-    assert acting.client.requests == []
+    assert acting.events() == []
 
 
 def test_direct_calls_never_start_freerund(acting: Fixture) -> None:
@@ -340,7 +382,21 @@ def test_a_direct_call_on_a_stopped_recording_is_left_out_quietly(acting: Fixtur
     acting.attach()
     acting.client.answers["event"] = DaemonRequestError("not_recording", "no recording")
     direct_call(acting)
-    assert acting.client.ops() == ["event"]
+    assert acting.client.ops() == ["status", "event"]
+
+
+def test_a_direct_call_while_nothing_records_is_left_out_quietly(acting: Fixture) -> None:
+    acting.attach()
+    acting.client.answers["status"] = {"v": 1, "id": 1, "ok": True, "recording": False}
+    acting.acting.on_tool_start(
+        tool_name="computer_use", args={"action": "click", "element": 3},
+        tool_call_id="call-9", **HOOK_IDS,
+    )  # fmt: skip
+    acting.acting.on_post_tool_call(
+        tool_name="computer_use", args={"action": "click", "element": 3}, result=CLICKED,
+        status="ok", tool_call_id="call-9", **HOOK_IDS,
+    )  # fmt: skip
+    assert acting.client.ops() == ["status"]
 
 
 def registered(fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch) -> FakeClient:
@@ -581,6 +637,9 @@ def test_the_context_never_restarts_freerund_after_it_exited(gone: GoneDaemon) -
 
 
 def test_a_direct_call_never_restarts_freerund_after_it_exited(gone: GoneDaemon) -> None:
+    gone.acting.on_tool_start(
+        tool_name="computer_use", args={"action": "click", "element": 3}, **HOOK_IDS
+    )
     gone.acting.on_post_tool_call(
         tool_name="computer_use",
         args={"action": "click", "element": 3},

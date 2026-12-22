@@ -1,6 +1,7 @@
 //! A live recording: what it captures, its hot tier, audio rings and timeline on one clock, its
 //! decode workers, and the reports `status` and `metadata` give about it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -11,6 +12,7 @@ use super::args::StartArgs;
 use super::controls::UserCommand;
 use super::workers::DecodeWorkers;
 use crate::audio::{AudioEventKind, AudioSource};
+use crate::capture::EndReason;
 use crate::clock::RecordingClock;
 use crate::encoder::EncoderStatus;
 use crate::hot::{HotRing, PcmRing};
@@ -62,6 +64,10 @@ pub trait LiveMedia: Send {
     /// The `status` fields of the indicator, hotkeys, user input and excluded apps.
     fn controls_status(&self) -> Map<String, Value> {
         Map::new()
+    }
+    /// Whether capture has stopped running, whatever the reason.
+    fn capture_finished(&self) -> bool {
+        false
     }
     /// Stops every thread and waits for them.
     fn stop(self: Box<Self>) -> Result<(), String>;
@@ -121,6 +127,10 @@ pub struct Recording {
     /// When it ended, on its clock: when it was stopped, or when capture ended by itself.
     ended_us: OnceLock<u64>,
     media: Mutex<Option<Box<dyn LiveMedia>>>,
+    /// Held while the recording's threads stop, so every stop returns only once they have.
+    stopping: Mutex<()>,
+    /// Set once its threads have stopped.
+    has_stopped: AtomicBool,
 }
 
 impl std::fmt::Debug for Recording {
@@ -160,6 +170,8 @@ impl Recording {
             owner: None,
             ended_us: OnceLock::new(),
             media: Mutex::new(Some(parts.media)),
+            stopping: Mutex::new(()),
+            has_stopped: AtomicBool::new(false),
         })
     }
 
@@ -172,6 +184,15 @@ impl Recording {
     /// the recording started with.
     pub fn is_owned_by(&self, owner: &str) -> bool {
         self.owner.as_deref() == Some(owner)
+    }
+
+    /// Whether capture stopped running while the recording had not been stopped.
+    fn capture_finished(&self) -> bool {
+        self.media
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|media| media.capture_finished())
     }
 
     /// Whether `stop` has not yet run.
@@ -210,18 +231,27 @@ impl Recording {
         self.end_at(self.clock.now_us())
     }
 
+    /// Whether its threads have stopped: capture, audio, the encoder and the controls.
+    pub fn has_stopped(&self) -> bool {
+        self.has_stopped.load(Ordering::Acquire)
+    }
+
     /// Ends the recording at `t_us`, unless it ended before: reads end there, and capture,
-    /// audio and the controls stop.
+    /// audio and the controls stop. Returns once they have, also when another end is stopping
+    /// them.
     fn end_at(&self, t_us: u64) -> Result<(), String> {
         // The first end stands; a stop after capture ended keeps the time capture ended.
         let _ = self.ended_us.set(t_us);
         self.timeline.notify();
+        let _stopping = self.stopping.lock().unwrap_or_else(PoisonError::into_inner);
         let media = self
             .media
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        media.map_or(Ok(()), LiveMedia::stop)
+        let stopped = media.map_or(Ok(()), LiveMedia::stop);
+        self.has_stopped.store(true, Ordering::Release);
+        stopped
     }
 
     /// The ring of `audio_source`, if the recording captures it.
@@ -360,7 +390,9 @@ impl Recording {
     }
 
     /// Each audio source and whether it is `live`, `lost` or `ended`, from its newest event.
+    /// Once the recording has ended, no source is live.
     fn audio_states(&self) -> Vec<Value> {
+        let has_ended = self.ended_us().is_some();
         let timeline = self.timeline.lock();
         self.info
             .audio_sources
@@ -377,6 +409,11 @@ impl Recording {
                     })
                     .last()
                     .unwrap_or("live");
+                let state = if has_ended && state == "live" {
+                    "ended"
+                } else {
+                    state
+                };
                 json!({"source": source.as_str(), "state": state})
             })
             .collect()
@@ -411,7 +448,19 @@ pub fn end_with_capture(recording: Weak<Recording>) {
                 capture_ended_us.is_some()
             },
         );
-        if let (Some(t_us), Some(held)) = (capture_ended_us, recording.upgrade()) {
+        let Some(held) = recording.upgrade() else {
+            return;
+        };
+        // Capture reports its end before its thread finishes, so a thread that finished without
+        // a report stopped unexpectedly, and the recording ends now. A stop sets `ended_us`
+        // before it stops capture, so it is never taken for one.
+        let capture_ended_us = capture_ended_us.or_else(|| {
+            (held.capture_finished() && held.ended_us().is_none()).then(|| {
+                held.timeline
+                    .end_capture(held.clock.now_us(), EndReason::CaptureFailed)
+            })
+        });
+        if let Some(t_us) = capture_ended_us {
             // Nobody waits for this end; a failure to stop leaves the recording ended all the
             // same.
             let _ = held.end_at(t_us);

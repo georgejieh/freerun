@@ -22,6 +22,8 @@ struct MemoryLink {
     from_client: Mutex<Receiver<Vec<u8>>>,
     to_client: Mutex<Option<Sender<Vec<u8>>>>,
     is_closed: AtomicBool,
+    /// While set, the client reads nothing, so every write waits for its deadline.
+    is_stalled: Arc<AtomicBool>,
 }
 
 impl Link for MemoryLink {
@@ -45,7 +47,16 @@ impl Link for MemoryLink {
         }
     }
 
-    fn send(&self, message: &[u8]) -> Result<(), LinkError> {
+    fn send(&self, message: &[u8], deadline: Option<Instant>) -> Result<(), LinkError> {
+        while self.is_stalled.load(Ordering::SeqCst) {
+            if self.is_closed.load(Ordering::SeqCst) {
+                return Err(LinkError::Closed);
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(LinkError::TimedOut);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
         match self.to_client.lock().unwrap().as_ref() {
             Some(to_client) => to_client
                 .send(message.to_vec())
@@ -66,13 +77,19 @@ struct TestClient {
     from_daemon: Receiver<Vec<u8>>,
     events: Receiver<DaemonEvent>,
     daemon: Arc<Daemon>,
+    is_stalled: Arc<AtomicBool>,
 }
 
 impl TestClient {
     /// Connects a client to a new daemon whose connection runs on its own thread.
     fn connect() -> Self {
+        Self::connect_with(|daemon| daemon)
+    }
+
+    /// Connects a client to a new daemon that `setup` has set up.
+    fn connect_with(setup: impl FnOnce(Daemon) -> Daemon) -> Self {
         let (events_sender, events) = mpsc::channel();
-        let daemon = Arc::new(Daemon::new(KEY, events_sender));
+        let daemon = Arc::new(setup(Daemon::new(KEY, events_sender)));
         Self::join(daemon, events)
     }
 
@@ -80,10 +97,12 @@ impl TestClient {
     fn join(daemon: Arc<Daemon>, events: Receiver<DaemonEvent>) -> Self {
         let (to_daemon, from_client) = mpsc::channel();
         let (to_client, from_daemon) = mpsc::channel();
+        let is_stalled = Arc::new(AtomicBool::new(false));
         let link = MemoryLink {
             from_client: Mutex::new(from_client),
             to_client: Mutex::new(Some(to_client)),
             is_closed: AtomicBool::new(false),
+            is_stalled: Arc::clone(&is_stalled),
         };
         spawn(link, Arc::clone(&daemon));
         Self {
@@ -91,6 +110,7 @@ impl TestClient {
             from_daemon,
             events,
             daemon,
+            is_stalled,
         }
     }
 
@@ -156,6 +176,11 @@ impl TestClient {
         Self::handshake(Self::join(Arc::clone(&self.daemon), mpsc::channel().1))
     }
 
+    /// Stops reading what the daemon sends, as a client that hangs does.
+    fn stall(&self) {
+        self.is_stalled.store(true, Ordering::SeqCst);
+    }
+
     /// Ends the connection the way a client that crashed or closed its pipe does.
     fn disconnect(&mut self) {
         self.to_daemon = None;
@@ -204,7 +229,7 @@ fn hello_reports_protocol_and_build_after_the_handshake() {
     let client = TestClient::attached();
     let hello = client.request(1, "hello", json!({}));
     assert_eq!(hello["id"], 1);
-    assert_eq!(hello["protocol"], 3);
+    assert_eq!(hello["protocol"], 4);
     assert_eq!(hello["build"], env!("CARGO_PKG_VERSION"));
 }
 

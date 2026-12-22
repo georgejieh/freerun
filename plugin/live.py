@@ -27,7 +27,7 @@ from .daemon import (
     PendingRequest,
 )
 from .handlers import FileTools, error_result
-from .live_errors import daemon_failure, tool_error
+from .live_errors import ENDED_START_OTHER, ENDED_START_OWN, daemon_failure, tool_error
 from .live_read import LiveRead, to_live_read
 from .live_request import (
     DEFAULT_SPAN_US,
@@ -67,6 +67,14 @@ INVALID_SETTING = (
     "freerun."
 )
 SESSION_END_MESSAGE = "freerun stopped the recording this conversation started."
+ENDED_NOTE = (
+    "This recording has ended: capture stopped, and nothing is being recorded. It is kept for "
+    "freerun_read until freerun_stop or /freerun stop."
+)
+OWNER_LEFT_NOTE = (
+    "The last recording stopped because the Hermes process that started it disconnected from "
+    "freerund."
+)
 FAILURES = (DaemonError, TimeoutError)
 
 logger = logging.getLogger(__name__)
@@ -116,11 +124,18 @@ class LiveTools:
         self._attach = attach
         self._lock = threading.Lock()
         # Held by a start and by the end of a session, so a conversation that ends while its
-        # start runs has its recording stopped, and one that has ended starts nothing.
-        self._lifetime = threading.Lock()
+        # start runs has its recording stopped, and one that has ended starts nothing; and by
+        # the release of the client, so a release never stops a recording a start just made.
+        # A request that ends while it is held may run a release that waited, so it is
+        # re-entrant.
+        self._lifetime = threading.RLock()
+        # Held while the client is attached, which may download freerund, without `_lock`.
+        self._attaching = threading.Lock()
         self._client: DaemonClient | None = None
         # Requests running on `_client`; it is released only when none runs.
         self._users = 0
+        # A release that waited for the requests running then; the last of them runs it.
+        self._release_due = False
         self._pending: dict[str, set[PendingRequest]] = {}
         # Per session: the recording its foreground actions took the cursor in, and how often.
         self._cursor_taken: dict[str, tuple[str, int]] = {}
@@ -147,43 +162,68 @@ class LiveTools:
         """`start` for `owner` once consent is settled: the tool result as JSON.
 
         freerund refuses it with `not_owner` while another owner's recording runs. While a privacy
-        setting holds an invalid value, nothing starts. The owner's grant is checked again while
-        no session of this process can end, so a start never outlives its conversation.
+        setting holds an invalid value, nothing starts. freerund is attached first, which may
+        download it, and only then is the owner's grant checked again and the start sent, while
+        no session of this process can end, so a start never outlives its conversation and the
+        end of another session never waits for a download.
         """
-        with self._lifetime:
-            if owner and not self._consent.holds_grant(owner):
-                return refusal_error(CONSENT_REQUIRED)
-            return self._start(args, owner)
-
-    def _start(self, args: Mapping[str, object], owner: str) -> str:
-        """`start_recording` once the owner's grant has been checked."""
         if self._settings.capture_refusals:
             reasons = "; ".join(self._settings.capture_refusals)
             return tool_error(INVALID_SETTING.format(reasons=reasons), "invalid_setting")
-        target = args.get("target")
         try:
-            target, is_window = resolve_target("screen" if target is None else target)
-            sources = audio_sources(args.get("audio_sources"))
-            if sources is None:
-                sources = list(
-                    self._settings.window_audio_sources
-                    if is_window
-                    else self._settings.screen_audio_sources
-                )
+            fields = self._start_fields(args, owner)
         except ValueError as error:
             return error_result(str(error))
-        fields = {
+        try:
+            with self._client_in_use(may_start=True) as client, self._lifetime:
+                if owner and not self._consent.holds_grant(owner):
+                    return refusal_error(CONSENT_REQUIRED)
+                answer = client.request("start", fields, timeout_s=START_TIMEOUT_S, may_start=True)
+                started = report(answer)
+                if owner:
+                    self._consent.own(owner)
+        except DaemonRequestError as error:
+            return self._start_refusal(error)
+        except FAILURES as error:
+            return daemon_failure(error, "start")
+        return json.dumps({**started, "note": START_NOTE})
+
+    def _start_fields(self, args: Mapping[str, object], owner: str) -> dict[str, object]:
+        """The `start` request for `args` and `owner`. Raises ValueError for bad arguments.
+
+        A target left out is the screen; an explicit null is refused like any other bad target.
+        """
+        target, is_window = resolve_target(args.get("target", "screen"))
+        sources = audio_sources(args.get("audio_sources"))
+        if sources is None:
+            sources = list(
+                self._settings.window_audio_sources
+                if is_window
+                else self._settings.screen_audio_sources
+            )
+        return {
             "target": target,
             "audio_sources": sources,
             "fps": min(self._settings.capture_fps, MAX_CAPTURE_FPS),
             **start_controls(self._settings),
             **({"owner": owner} if owner else {}),
         }
-        try:
-            started = report(self.request("start", fields, START_TIMEOUT_S, may_start=True))
-        except FAILURES as error:
-            return daemon_failure(error, "start")
-        return json.dumps({**started, "note": START_NOTE})
+
+    def _start_refusal(self, error: DaemonRequestError) -> str:
+        """The tool error for a start freerund refused, worded for a recording that has ended.
+
+        freerund keeps an ended recording for reads until it is stopped, and refuses a start
+        meanwhile: `busy` when the start's own conversation owns it, `not_owner` otherwise.
+        """
+        if error.code in {"busy", "not_owner"}:
+            try:
+                status = self.request("status", {}, CONTROL_TIMEOUT_S)
+            except FAILURES:
+                status = None
+            if isinstance(status, dict) and status.get("state") == "ended":
+                message = ENDED_START_OWN if error.code == "busy" else ENDED_START_OTHER
+                return tool_error(message, error.code)
+        return daemon_failure(error, "start")
 
     def stop(
         self,
@@ -208,15 +248,16 @@ class LiveTools:
     def stop_recording(self, *, owner: str | None) -> str:
         """`stop` once consent is settled: the tool result as JSON.
 
-        With an `owner`, freerund stops only a recording that owner started; None stops any,
-        as a person may. A stop never starts freerund.
+        With an `owner`, freerund stops only a recording that owner started, by the owner id it
+        holds; None stops any, as a person may. A stop never starts freerund.
         """
-        fields = {"owner": owner} if owner else {}
+        fields = {"owner": self._consent.owner_id(owner) or owner} if owner else {}
         try:
-            answer = self.request("stop", fields, CONTROL_TIMEOUT_S)
-            return json.dumps(report(answer))
+            answer = report(self.request("stop", fields, CONTROL_TIMEOUT_S))
         except FAILURES as error:
             return daemon_failure(error, "stop")
+        self._consent.disown(owner)
+        return json.dumps(answer)
 
     def status(
         self,
@@ -245,7 +286,10 @@ class LiveTools:
     def recording_status(self, session_id: str, conversation: str) -> str:
         """`status` for `conversation` once consent is settled: the tool result as JSON.
 
-        Without a running freerund nothing records, and none is started to say so.
+        Without a running freerund nothing records, and none is started to say so. A recording
+        whose capture has ended is reported as not recording, with a note that it is still kept
+        for reads. A note also says when the last recording stopped because the process that
+        started it disconnected.
         """
         try:
             status = report(self.request("status", {}, CONTROL_TIMEOUT_S))
@@ -256,13 +300,18 @@ class LiveTools:
         owner = status.pop("owner", None)
         if isinstance(owner, str):
             status["owner"] = (
-                "this conversation" if owner == conversation else "another conversation"
+                "this conversation" if self._is_own(owner, conversation) else "another conversation"
             )
         if status.get("recording") is True:
             with self._lock:
                 recording_id, count = self._cursor_taken.get(session_id, ("", 0))
             same = recording_id == status.get("recording_id")
             status["cursor_taken_in_session"] = count if same else 0
+        if status.get("state") == "ended":
+            status["recording"] = False
+            status["note"] = ENDED_NOTE
+        elif isinstance(status.get("owner_left"), dict):
+            status["note"] = OWNER_LEFT_NOTE
         return json.dumps(status)
 
     def mark(
@@ -328,12 +377,11 @@ class LiveTools:
             request = parse_live_read(args, self._settings, self._routes.route_for(session_id))
         except ValueError as error:
             return error_result(str(error))
-        if request.needs_start:
-            try:
-                metadata = self.request("metadata", {}, CONTROL_TIMEOUT_S)
-                request = with_default_start(request, metadata)
-            except FAILURES as error:
-                return daemon_failure(error, "read")
+        try:
+            metadata = self.request("metadata", {}, CONTROL_TIMEOUT_S)
+            request = pinned(request, metadata)
+        except FAILURES as error:
+            return daemon_failure(error, "read")
         reader = self._consent.conversation_of(conversation_id, session_id)
         return self.read_result("read", request, session_id, READ_TIMEOUT_S, reader=reader)
 
@@ -352,11 +400,13 @@ class LiveTools:
         if refused is not None:
             return refused
         try:
-            described = report(self.request("metadata", {}, CONTROL_TIMEOUT_S))
+            with self._client_in_use():
+                described = report(self.request("metadata", {}, CONTROL_TIMEOUT_S))
+                recording_id = described.get("recording_id")
+                held = recording_id if isinstance(recording_id, str) else ""
+                events, notes = self._events(0, None, held)
         except FAILURES as error:
             return daemon_failure(error, "metadata")
-        recording_id = described.get("recording_id")
-        events, notes = self._events(0, None, recording_id if isinstance(recording_id, str) else "")
         return json.dumps(
             {"source": "live", **described, "timeline": [*notes, *timeline_lines(events)]}
         )
@@ -393,18 +443,20 @@ class LiveTools:
     def _end_session(self, session_id: str) -> bool:
         """Stop the recording of `session_id`'s conversation and release freerund when unused.
 
-        Returns whether a recording stopped. The conversation's grant is dropped first, while no
-        start runs, so a start that waited for this one starts nothing. Never starts freerund: it
-        stops nothing while this process has not attached.
+        Returns whether a recording stopped. The conversation's grant and its ownership are
+        dropped first, while no start runs, so a start that waited for this one starts nothing.
+        The stop names the owner id freerund holds for the conversation's recording. Never starts
+        freerund: it stops nothing while this process has not attached.
         """
         if not session_id:
             return False
         with self._lifetime:
             conversation = self._consent.end(session_id)
+            owner_id = self._consent.disown(conversation) or conversation
             if not self.is_attached():
                 return False
             try:
-                self.request("stop", {"owner": conversation}, CONTROL_TIMEOUT_S)
+                self.request("stop", {"owner": owner_id}, CONTROL_TIMEOUT_S)
                 stopped = True
             except DaemonRequestError:
                 # `not_owner` or `not_recording`: this conversation runs no recording.
@@ -412,33 +464,49 @@ class LiveTools:
             except FAILURES as error:
                 logger.debug("freerun could not stop the recording of %s: %s", conversation, error)
                 stopped = False
-        self._release_unless_needed(conversation)
+            self._release_unless_needed()
         return stopped
 
-    def _release_unless_needed(self, ending: str) -> None:
-        """Release freerund unless a request runs or a conversation here owns the recording.
+    def _release_unless_needed(self) -> None:
+        """Release freerund unless a request runs or this process owns the recording.
 
-        `ending` is the conversation whose session ended; its grant may not be gone yet.
         freerund stops a recording when the connection that started it ends, so the client is
-        kept while another approved conversation of this process owns the running recording.
+        kept while this process owns the running recording or an approved conversation of it
+        does, and whenever `status` cannot say. While a request runs, the release waits for the
+        last one to end. The check and the release hold `_lifetime`, so no start runs between
+        them.
         """
-        try:
-            answer = self.request("status", {}, CONTROL_TIMEOUT_S)
-        except FAILURES:
-            answer = None
-        status = answer if isinstance(answer, dict) else {}
-        owner = status.get("owner")
-        is_owned_here = (
-            isinstance(owner, str) and owner != ending and self._consent.holds_grant(owner)
-        )
-        if status.get("recording") is True and is_owned_here:
-            return
-        with self._lock:
-            if self._users:
+        with self._lifetime:
+            with self._lock:
+                client = self._client
+                self._release_due = bool(self._users)
+                if client is None or self._users:
+                    return
+            try:
+                status = client.request("status", {}, timeout_s=CONTROL_TIMEOUT_S, may_start=False)
+            except FAILURES as error:
+                logger.debug("freerun keeps freerund attached; its status is unknown: %s", error)
                 return
-            client, self._client = self._client, None
-        if client is not None:
+            if not isinstance(status, dict):
+                return
+            owner = status.get("owner")
+            is_owned_here = isinstance(owner, str) and (
+                self._consent.is_owner_id(owner) or self._consent.holds_grant(owner)
+            )
+            if status.get("recording") is True and is_owned_here:
+                return
+            with self._lock:
+                if self._users:
+                    self._release_due = True
+                    return
+                if self._client is not client:
+                    return
+                self._client = None
             client.release()
+
+    def _is_own(self, owner: str, conversation: str) -> bool:
+        """Whether `owner`, as freerund reports it, is `conversation`."""
+        return owner == conversation or owner == self._consent.owner_id(conversation)
 
     def is_attached(self) -> bool:
         """Whether this process has attached to freerund; hooks check it so they never start one."""
@@ -464,16 +532,37 @@ class LiveTools:
         With `may_start` False a client is attached only to a running freerund.
         """
         with self._lock:
-            if self._client is None:
-                attach = self._attach or DaemonClient.attach
-                self._client = attach(self._settings, may_start=may_start)
             client = self._client
-            self._users += 1
+            if client is not None:
+                self._users += 1
+        if client is None:
+            client = self._attached(may_start=may_start)
         try:
             yield client
         finally:
             with self._lock:
                 self._users -= 1
+                is_due = self._release_due and not self._users
+            if is_due:
+                self._release_unless_needed()
+
+    def _attached(self, *, may_start: bool) -> DaemonClient:
+        """The client, attached now when none is, counted as in use by the caller.
+
+        One attach runs at a time, without `_lock`, so a first-use download holds up nothing
+        that only asks whether this process is attached.
+        """
+        with self._attaching:
+            with self._lock:
+                if self._client is not None:
+                    self._users += 1
+                    return self._client
+            attach = self._attach or DaemonClient.attach
+            client = attach(self._settings, may_start=may_start)
+            with self._lock:
+                self._client = client
+                self._users += 1
+            return client
 
     def request(
         self, op: str, fields: dict[str, object], timeout_s: float, *, may_start: bool = False
@@ -503,13 +592,17 @@ class LiveTools:
         so and discourages using the screen from two conversations at once.
         """
         try:
-            read = self._run(op, request.fields, session_id, timeout_s)
+            # The client stays in use for the timeline too, so a release that waits for this
+            # read runs once the whole result is in.
+            with self._client_in_use():
+                read = self._run(op, request.fields, session_id, timeout_s)
+                events, timeline_notes = self._events(read.start_us, read.end_us, read.recording_id)
         except FAILURES as error:
             return daemon_failure(error, op)
         if not request.has_frames:
             read = dataclasses.replace(read, frames=())
-        events, timeline_notes = self._events(read.start_us, read.end_us, read.recording_id)
-        shared = [SHARED_NOTE] if read.owner is not None and read.owner != reader else []
+        is_shared = read.owner is not None and not self._is_own(read.owner, reader)
+        shared = [SHARED_NOTE] if is_shared else []
         return live_envelope(
             read,
             events,
@@ -523,7 +616,8 @@ class LiveTools:
     ) -> LiveRead:
         """A `read` or `watch`, cancellable through `on_agent_loop_stopped` while it runs.
 
-        A read, which changes nothing, is sent once more when the connection ends.
+        A read, which changes nothing, is sent once more when the connection ends. It names the
+        recording it began with, so the second try never returns another recording's media.
         """
         attempts = 2 if op == "read" else 1
         with self._client_in_use() as client:
@@ -571,22 +665,25 @@ class LiveTools:
         return events, []
 
 
-def with_default_start(request: LiveRequest, metadata: object) -> LiveRequest:
-    """`request` starting `DEFAULT_SPAN_US` before now, or where the replay buffer starts.
+def pinned(request: LiveRequest, metadata: object) -> LiveRequest:
+    """`request` naming the recording `metadata` describes, with a start when it has none.
 
-    It names the recording `metadata` describes, so freerund refuses it with
-    `recording_changed` once another recording runs.
+    freerund refuses a read that names a recording with `recording_changed` once another
+    recording runs, so a read never returns media of a recording it did not begin with. A
+    request without a start, neither `start_s` nor `since`, starts `DEFAULT_SPAN_US` before
+    now, or where the replay buffer starts.
     """
     if not isinstance(metadata, dict):
         raise DaemonError("freerund answered `metadata` with a blob")
-    now_us = metadata.get("duration_us")
-    span = metadata.get("span") if isinstance(metadata.get("span"), dict) else {}
-    held_from_us = span.get("start_us", 0)
-    if not isinstance(now_us, int) or not isinstance(held_from_us, int):
-        raise DaemonError("freerund's `metadata` answer has no recording time")
-    start_us = max(held_from_us, now_us - DEFAULT_SPAN_US, 0)
-    fields = {**request.fields, "start_us": start_us}
     recording_id = metadata.get("recording_id")
-    if isinstance(recording_id, str) and recording_id:
-        fields["recording_id"] = recording_id
+    if not isinstance(recording_id, str) or not recording_id:
+        raise DaemonError("freerund's `metadata` answer names no recording")
+    fields = {**request.fields, "recording_id": recording_id}
+    if request.needs_start:
+        now_us = metadata.get("duration_us")
+        span = metadata.get("span") if isinstance(metadata.get("span"), dict) else {}
+        held_from_us = span.get("start_us", 0)
+        if not isinstance(now_us, int) or not isinstance(held_from_us, int):
+            raise DaemonError("freerund's `metadata` answer has no recording time")
+        fields["start_us"] = max(held_from_us, now_us - DEFAULT_SPAN_US, 0)
     return dataclasses.replace(request, fields=fields, needs_start=False)

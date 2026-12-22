@@ -9,7 +9,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use crate::audio::{AudioEvent, AudioEventKind};
-use crate::capture::{CaptureEvent, CaptureEventKind, PauseReason};
+use crate::capture::{CaptureEvent, CaptureEventKind, EndReason, PauseReason};
 
 mod event;
 
@@ -331,6 +331,23 @@ impl Timeline {
     /// Adds a capture event.
     pub fn capture_event(&self, event: CaptureEvent) {
         self.report(|state| push_bounded(&mut state.capture, event));
+    }
+
+    /// Adds `capture_ended` with `reason` at `t_us` unless capture has ended already. Returns
+    /// when capture ended.
+    pub fn end_capture(&self, t_us: u64, reason: EndReason) -> u64 {
+        let mut ended_us = t_us;
+        self.report(|state| match state.capture_ended_us() {
+            Some(earlier) => ended_us = earlier,
+            None => push_bounded(
+                &mut state.capture,
+                CaptureEvent {
+                    t_us,
+                    kind: CaptureEventKind::Ended(reason),
+                },
+            ),
+        });
+        ended_us
     }
 
     /// Adds the audio events in `events`, leaving it empty, and notes that the audio rings

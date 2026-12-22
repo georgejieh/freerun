@@ -283,7 +283,7 @@ impl Link for PipeLink {
         }
     }
 
-    fn send(&self, message: &[u8]) -> Result<(), LinkError> {
+    fn send(&self, message: &[u8], deadline: Option<Instant>) -> Result<(), LinkError> {
         let event = lock(&self.writing);
         let mut overlapped = OVERLAPPED {
             hEvent: raw(&event),
@@ -297,7 +297,7 @@ impl Link for PipeLink {
             Err(error) if code_of(&error) == ERROR_IO_PENDING => {}
             Err(_) => return Err(LinkError::Closed),
         }
-        match self.finish(&overlapped, &event, None)? {
+        match self.finish(&overlapped, &event, deadline)? {
             Completion::Done(written) if usize::try_from(written) == Ok(message.len()) => Ok(()),
             _ => Err(LinkError::Closed),
         }

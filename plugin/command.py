@@ -11,7 +11,7 @@ the stop hotkey does, and never starts freerund.
 import json
 
 from .consent import START_FROM_CONVERSATION, Consent
-from .live import LiveTools
+from .live import OWNER_LEFT_NOTE, LiveTools
 
 NAME = "freerun"
 DESCRIPTION = "Start, stop, mark or check freerun's recording of your screen"
@@ -112,12 +112,16 @@ def status_text(result: str) -> str:
     failed = error_text(answer)
     if failed is not None:
         return failed
+    if answer.get("state") == "ended":
+        return ended_text(answer)
     if answer.get("recording") is not True:
         lines = ["freerun is not recording."]
         stop = answer.get("user_stop")
         if isinstance(stop, dict):
             how = "the stop hotkey" if stop.get("trigger") == "hotkey" else "two Esc presses"
             lines.append(f"You stopped the last recording with {how}.")
+        if isinstance(answer.get("owner_left"), dict):
+            lines.append(OWNER_LEFT_NOTE)
         return "\n".join(lines)
     duration = answer.get("duration_s")
     length = f", {duration:.1f} s so far" if isinstance(duration, int | float) else ""
@@ -135,6 +139,18 @@ def status_text(result: str) -> str:
         if line
     )
     return "\n".join(lines)
+
+
+def ended_text(answer: dict[str, object]) -> str:
+    """What `/freerun status` shows for a recording whose capture has ended."""
+    duration = answer.get("duration_s")
+    length = f" after {duration:.1f} s" if isinstance(duration, int | float) else ""
+    reason = answer.get("reason")
+    why = f" ({reason})" if isinstance(reason, str) else ""
+    return (
+        f"freerun is not recording: its recording of {answer.get('target')} ended{length}{why}. "
+        "It is kept for reads until /freerun stop."
+    )
 
 
 def indicator_line(indicator: object) -> str:

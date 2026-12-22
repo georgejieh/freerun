@@ -9,6 +9,7 @@ from .daemon import (
     DaemonGone,
     DaemonNotRunning,
     DaemonRequestError,
+    DaemonUnreachable,
     DaemonUnsupported,
 )
 from .live_result import in_seconds
@@ -31,9 +32,30 @@ OTHER_OWNER_START = (
     "freerun_read if you need to see it, or ask the user to stop it with /freerun stop or the "
     "stop hotkey first."
 )
+ENDED_START_OWN = (
+    "This conversation's last recording has ended: capture stopped, and nothing is being "
+    "recorded. It is kept for freerun_read until it is stopped. Call freerun_stop to end it, then "
+    "freerun_start to record again."
+)
+ENDED_START_OTHER = (
+    "Another conversation's recording has ended: capture stopped, and nothing is being recorded. "
+    "It is kept for that conversation's reads until it is stopped, and freerun keeps one "
+    "recording at a time. Ask the user to end it with /freerun stop, or wait until that "
+    "conversation stops it."
+)
+RECORDING_ENDED = (
+    "The recording has ended: {message}. Nothing is being recorded; it is kept for freerun_read "
+    "until freerun_stop or /freerun stop. To record again, call freerun_stop, then freerun_start."
+)
 OTHER_OWNER_STOP = (
     "Another conversation started this recording, so only that conversation can stop it with "
     "freerun_stop. The user can stop it from anywhere with /freerun stop or the stop hotkey."
+)
+UNREACHABLE = (
+    "A freerund that this plugin cannot use is running: {reason}. It may be recording the "
+    "screen, and freerun cannot tell. Ask the user to press freerun's stop hotkey "
+    "(hotkey_stop, ctrl+alt+shift+x by default) to stop any recording it holds, or to restart "
+    "the Hermes process that started it."
 )
 OFF_WINDOWS = (
     "freerun records the screen on Windows only so far. Pass the absolute path of a video file as "
@@ -50,16 +72,25 @@ def daemon_failure(error: DaemonError | TimeoutError, op: str) -> str:
     """The tool error for `error`, met while running freerund's `op`."""
     if isinstance(error, DaemonRequestError):
         return tool_error(request_error_message(error, op), error.code)
+    message, code = failure_message(error, op)
+    return tool_error(message, code)
+
+
+def failure_message(error: DaemonError | TimeoutError, op: str) -> tuple[str, str]:
+    """What the model reads, and the code, for `error` other than an error answer."""
     if isinstance(error, DaemonNotRunning):
-        return tool_error(NOT_RECORDING_READ if op in READ_OPS else NOT_RECORDING, "not_recording")
+        return NOT_RECORDING_READ if op in READ_OPS else NOT_RECORDING, "not_recording"
+    if isinstance(error, DaemonUnreachable):
+        logger.warning("freerun %s: %s", op, error)
+        return UNREACHABLE.format(reason=error.reason), "daemon_unreachable"
     if isinstance(error, DaemonUnsupported):
-        return tool_error(OFF_WINDOWS, "unsupported")
+        return OFF_WINDOWS, "unsupported"
     if isinstance(error, TimeoutError):
-        return tool_error(f"freerund did not answer `{op}` in time; try again.", "timeout")
+        return f"freerund did not answer `{op}` in time; try again.", "timeout"
     logger.warning("freerun %s failed: %s", op, error)
     if isinstance(error, DaemonGone):
-        return tool_error(f"{error}; try again.", "daemon_gone")
-    return tool_error(str(error), "daemon_failed")
+        return f"{error}; try again.", "daemon_gone"
+    return str(error), "daemon_failed"
 
 
 def request_error_message(error: DaemonRequestError, op: str) -> str:
@@ -73,8 +104,8 @@ def request_error_message(error: DaemonRequestError, op: str) -> str:
         return FULL_RESOLUTION
     if error.code == "busy" and op == "start":
         return (
-            f"A recording is already running ({message}). Call freerun_status to see it, or "
-            "freerun_stop to end it before starting another."
+            f"freerun cannot start a recording: {message}. Call freerun_status to see the "
+            "recording, or freerun_stop to end it before starting another."
         )
     templates = {
         "busy": "freerund is busy: {message}. Try again when the running read or watch ends.",
@@ -88,6 +119,7 @@ def request_error_message(error: DaemonRequestError, op: str) -> str:
             "the recording that runs now."
         ),
         "consent_required": CONSENT_REQUIRED,
+        "recording_ended": RECORDING_ENDED,
     }
     verb = "read" if op in READ_OPS else "used"
     return templates.get(error.code, "{message}").format(message=message, op=op, verb=verb)

@@ -4,7 +4,9 @@
 //! The writer sends every queued control message before the next chunk of a blob, and checks
 //! the blob's stop signal between chunks, so `status` and `cancel` never wait behind a blob.
 //! On a broken message the reader queues an error and closes; the writer sends what is queued
-//! first, so the client reads the error before the connection ends.
+//! first, so the client reads the error before the connection ends. A client that stops
+//! reading has its connection closed once one message has waited `Daemon::write_limit` to be
+//! written, so the blobs queued for it free their read slots.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -195,6 +197,10 @@ enum Step {
 fn write_loop<L: Link>(link: &L, queued: &Receiver<Outgoing>, daemon: &Daemon) {
     let mut streams: VecDeque<BlobStream> = VecDeque::new();
     let mut chunk = Vec::with_capacity(CHUNK_HEADER_BYTES + MAX_CHUNK_DATA_BYTES);
+    let link = Limited {
+        link,
+        limit: daemon.write_limit(),
+    };
     loop {
         let step = match streams.front() {
             None => queued.recv().map_or(Step::End, Step::Item),
@@ -220,9 +226,12 @@ fn write_loop<L: Link>(link: &L, queued: &Receiver<Outgoing>, daemon: &Daemon) {
                 Ok(())
             }
             Step::Item(Outgoing::Close) | Step::End => break,
-            Step::Chunk => advance(link, &mut streams, &mut chunk),
+            Step::Chunk => advance(&link, &mut streams, &mut chunk),
         };
         if written.is_err() {
+            // The client is gone or stopped reading. Closing the link ends the reader too, and
+            // the connection with it; the blobs still queued are dropped with their read slots.
+            link.link.close();
             break;
         }
     }
@@ -231,9 +240,21 @@ fn write_loop<L: Link>(link: &L, queued: &Receiver<Outgoing>, daemon: &Daemon) {
     }
 }
 
+/// A link whose every write gives up after `limit`.
+struct Limited<'a, L: Link> {
+    link: &'a L,
+    limit: Duration,
+}
+
+impl<L: Link> Limited<'_, L> {
+    fn send(&self, message: &[u8]) -> Result<(), LinkError> {
+        self.link.send(message, Some(Instant::now() + self.limit))
+    }
+}
+
 /// Sends the front stream's next chunk, or its trailer and the next stream's header.
 fn advance<L: Link>(
-    link: &L,
+    link: &Limited<'_, L>,
     streams: &mut VecDeque<BlobStream>,
     chunk: &mut Vec<u8>,
 ) -> Result<(), LinkError> {

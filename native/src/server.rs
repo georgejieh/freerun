@@ -27,7 +27,7 @@ use self::handshake::Key;
 use crate::live::Live;
 
 /// Version of the wire protocol this build speaks. `hello` reports it.
-pub const PROTOCOL_VERSION: u64 = 3;
+pub const PROTOCOL_VERSION: u64 = 4;
 /// Version of this build. `hello` reports it.
 pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Exit code of a `serve` that finds another daemon holding the runtime folder's lock.
@@ -36,6 +36,9 @@ pub const LOCK_HELD_EXIT_CODE: u8 = 3;
 pub const DEFAULT_IDLE: Duration = Duration::from_secs(10 * 60);
 /// Completed non-idempotent requests remembered for deduplication.
 const DEDUPE_CAPACITY: usize = 256;
+/// How long one message may take to be written to a client. A client that reads less than one
+/// 64 KiB chunk in this time has stopped reading, and its connection is closed.
+pub const WRITE_LIMIT: Duration = Duration::from_secs(15);
 
 /// Why `serve` could not run.
 #[derive(Debug, Error)]
@@ -78,8 +81,10 @@ pub enum LinkError {
 pub trait Link: Send + Sync + 'static {
     /// The next message, waiting until `deadline` when one is given.
     fn receive(&self, deadline: Option<Instant>) -> Result<Vec<u8>, LinkError>;
-    /// Writes one message and returns once the endpoint has taken all of it.
-    fn send(&self, message: &[u8]) -> Result<(), LinkError>;
+    /// Writes one message and returns once the endpoint has taken all of it, giving up at
+    /// `deadline` when one is given. A link whose `send` timed out may have sent part of the
+    /// message and must be closed.
+    fn send(&self, message: &[u8], deadline: Option<Instant>) -> Result<(), LinkError>;
     /// Ends any pending `receive` or `send` and refuses new ones. Buffered messages already
     /// sent stay readable by the client.
     fn close(&self);
@@ -124,6 +129,8 @@ pub struct Daemon {
     connections: AtomicU64,
     dedupe: Mutex<Dedupe>,
     live: Live,
+    /// How long one message may take to be written to a client before its connection ends.
+    write_limit: Duration,
 }
 
 impl Daemon {
@@ -137,7 +144,20 @@ impl Daemon {
             connections: AtomicU64::new(0),
             dedupe: Mutex::new(Dedupe::new(DEDUPE_CAPACITY)),
             live: Live::default(),
+            write_limit: WRITE_LIMIT,
         }
+    }
+
+    /// The daemon with `limit` as the time one message may take to be written.
+    #[cfg(test)]
+    pub fn with_write_limit(mut self, limit: Duration) -> Self {
+        self.write_limit = limit;
+        self
+    }
+
+    /// How long one message may take to be written to a client before its connection ends.
+    pub fn write_limit(&self) -> Duration {
+        self.write_limit
     }
 
     /// The recording and its reads.

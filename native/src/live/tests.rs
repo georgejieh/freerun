@@ -107,10 +107,12 @@ fn recording_with(
     .unwrap()
 }
 
-/// Capture that never delivers, with user input sent by the test.
+/// Capture that never delivers, with user input sent by the test, and that has finished once
+/// the test sets `finished`.
 struct Commanded {
     commands: Option<std::sync::mpsc::Receiver<UserCommand>>,
     stopped: Arc<std::sync::atomic::AtomicBool>,
+    finished: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl LiveMedia for Commanded {
@@ -124,6 +126,10 @@ impl LiveMedia for Commanded {
 
     fn take_commands(&mut self) -> Option<std::sync::mpsc::Receiver<UserCommand>> {
         self.commands.take()
+    }
+
+    fn capture_finished(&self) -> bool {
+        self.finished.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn stop(self: Box<Self>) -> Result<(), String> {
@@ -150,6 +156,7 @@ fn user_commands_mark_note_activity_and_stop_the_recording() {
     let live = Live::new(Box::new(CommandedBackend(Mutex::new(Some(Commanded {
         commands: Some(receiver),
         stopped: Arc::clone(&stopped),
+        finished: Arc::default(),
     })))));
     let screen = StartArgs {
         target: TargetSpec::Screen,
@@ -412,7 +419,71 @@ fn a_watch_ends_when_its_recording_stops() {
         Cancel::new(StopSignal::new(), &mut renew),
     )
     .unwrap_err();
-    assert_eq!(refused.code, ErrorCode::NotRecording);
+    assert_eq!(refused.code, ErrorCode::RecordingEnded);
+}
+
+#[test]
+fn a_watch_cut_short_by_the_end_of_its_recording_says_so() {
+    let live = Arc::new(Live::new(Box::new(Unsupported)));
+    let recording = live.start(&pattern_args()).unwrap();
+    let stopper = Arc::clone(&live);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = stopper.stop(None);
+    });
+    let mut renew = StopSignal::new;
+    let output = watch(
+        &recording,
+        &WatchArgs {
+            duration_us: 10_000_000,
+            until_event: false,
+            frames: frames(10.0),
+        },
+        Cancel::new(StopSignal::new(), &mut renew),
+    )
+    .unwrap();
+    let header = header(&output);
+    assert_eq!(header["ended_by"], "recording_ended");
+    assert_eq!(header["end_us"], recording.ended_us().unwrap());
+}
+
+#[test]
+fn capture_that_stops_without_saying_why_ends_the_whole_recording() {
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let live = Live::new(Box::new(CommandedBackend(Mutex::new(Some(Commanded {
+        commands: None,
+        stopped: Arc::clone(&stopped),
+        finished: Arc::clone(&finished),
+    })))));
+    let screen = StartArgs {
+        target: TargetSpec::Screen,
+        ..pattern_args()
+    };
+    let recording = live.start(&screen).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let finished_us = recording.clock.now_us();
+    finished.store(true, std::sync::atomic::Ordering::Release);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !stopped.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        stopped.load(std::sync::atomic::Ordering::Acquire),
+        "audio, capture and the controls stop once capture has stopped"
+    );
+    let ended_us = recording.ended_us().unwrap();
+    assert!(ended_us >= finished_us, "{ended_us} < {finished_us}");
+    let status = recording.status();
+    assert_eq!(status["state"], "ended");
+    assert_eq!(status["reason"], "capture_failed");
+    let ended = recording
+        .timeline
+        .lock()
+        .capture_events()
+        .filter(|event| matches!(event.kind, CaptureEventKind::Ended(_)))
+        .count();
+    assert_eq!(ended, 1);
 }
 
 #[test]
@@ -421,6 +492,7 @@ fn capture_that_ends_by_itself_ends_the_whole_recording() {
     let live = Live::new(Box::new(CommandedBackend(Mutex::new(Some(Commanded {
         commands: None,
         stopped: Arc::clone(&stopped),
+        finished: Arc::default(),
     })))));
     let screen = StartArgs {
         target: TargetSpec::Screen,
@@ -650,4 +722,101 @@ fn a_window_mapping_says_when_it_holds() {
     );
     recording.stop().unwrap();
     assert!(recording.screen_json().is_null());
+}
+
+/// Capture whose stop waits until the test lets it finish.
+struct SlowToStop {
+    entered: std::sync::mpsc::Sender<()>,
+    finish: std::sync::mpsc::Receiver<()>,
+}
+
+impl LiveMedia for SlowToStop {
+    fn encoder_status(&self) -> Option<EncoderStatus> {
+        None
+    }
+
+    fn dropped_frames(&self) -> u64 {
+        0
+    }
+
+    fn stop(self: Box<Self>) -> Result<(), String> {
+        let _ = self.entered.send(());
+        let _ = self.finish.recv_timeout(Duration::from_secs(10));
+        Ok(())
+    }
+}
+
+/// A backend whose one recording is slow to stop, then pattern recordings.
+struct SlowBackend(Mutex<Option<SlowToStop>>);
+
+impl Backend for SlowBackend {
+    fn start(&self, args: &StartArgs) -> Result<Recording, Failure> {
+        match self.0.lock().unwrap().take() {
+            Some(media) => Ok(recording_of(Box::new(media))),
+            None => pattern::PatternBackend.start(args),
+        }
+    }
+}
+
+fn slow_to_stop() -> (
+    Arc<Live>,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (entered, stop_entered) = std::sync::mpsc::channel();
+    let (finish, finished) = std::sync::mpsc::channel();
+    let live = Arc::new(Live::new(Box::new(SlowBackend(Mutex::new(Some(
+        SlowToStop {
+            entered,
+            finish: finished,
+        },
+    ))))));
+    (live, stop_entered, finish)
+}
+
+#[test]
+fn a_start_waits_until_the_last_recording_has_stopped() {
+    let (live, stop_entered, finish) = slow_to_stop();
+    let screen = StartArgs {
+        target: TargetSpec::Screen,
+        ..pattern_args()
+    };
+    let first = live.start(&screen).unwrap();
+    let stopper = Arc::clone(&live);
+    let stopping = std::thread::spawn(move || stopper.stop(None).map(|_| ()));
+    stop_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let busy = live.start(&screen).unwrap_err();
+    assert_eq!(busy.code, ErrorCode::Busy);
+    assert!(busy.message.contains("still stopping"), "{}", busy.message);
+    assert!(!first.has_stopped());
+    finish.send(()).unwrap();
+    stopping.join().unwrap().unwrap();
+    assert!(first.has_stopped());
+    let second = live.start(&screen).unwrap();
+    assert_ne!(second.id, first.id);
+}
+
+#[test]
+fn a_stop_returns_only_once_an_end_already_under_way_has_stopped_everything() {
+    let (live, stop_entered, finish) = slow_to_stop();
+    let screen = StartArgs {
+        target: TargetSpec::Screen,
+        ..pattern_args()
+    };
+    let recording = live.start(&screen).unwrap();
+    recording.timeline.capture_event(CaptureEvent {
+        t_us: recording.clock.now_us(),
+        kind: CaptureEventKind::Ended(EndReason::TargetClosed),
+    });
+    stop_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let stopper = Arc::clone(&live);
+    let stopping = std::thread::spawn(move || stopper.stop(None).map(|_| ()));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !stopping.is_finished(),
+        "the stop returned while capture was still stopping"
+    );
+    finish.send(()).unwrap();
+    stopping.join().unwrap().unwrap();
+    assert!(recording.has_stopped());
 }

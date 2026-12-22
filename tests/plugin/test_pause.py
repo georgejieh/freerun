@@ -44,6 +44,7 @@ class Fixture:
     def __init__(self, idle_ms: list[int | None], *, recording: bool = True) -> None:
         self.idle_ms = idle_ms
         self.recording = recording
+        self.recording_ids = ["ab"]
         self.client = FakeClient(
             {
                 "status": self.status,
@@ -63,9 +64,11 @@ class Fixture:
 
     def status(self, _: dict[str, object]) -> dict[str, object]:
         idle = self.idle_ms.pop(0) if len(self.idle_ms) > 1 else self.idle_ms[0]
+        ids = self.recording_ids
+        recording_id = ids.pop(0) if len(ids) > 1 else ids[0]
         answer: dict[str, object] = {"v": 1, "id": 1, "ok": True, "recording": self.recording}
         if self.recording:
-            answer.update(state="running", recording_id="ab", duration_us=1_000)
+            answer.update(state="running", recording_id=recording_id, duration_us=1_000)
         if idle is not None:
             answer["user_idle_ms"] = idle
         return answer
@@ -102,8 +105,17 @@ def test_a_foreground_action_waits_until_the_user_is_idle_then_runs() -> None:
         "duration_us": waited_us,
         "gave_up": False,
         "label": "computer_use click at (10, 20)",
+        "recording_id": "ab",
     }
     assert set(fixture.client.may_start) == {False}
+
+
+def test_a_wait_ends_without_an_event_when_another_recording_runs() -> None:
+    fixture = approved([200, 300])
+    fixture.recording_ids = ["ab", "cd"]
+    assert fixture.check(FOREGROUND) is None
+    assert fixture.clock.slept == [POLL_S]
+    assert fixture.paused() == []
 
 
 def test_a_foreground_action_gives_up_at_the_cap_and_is_blocked() -> None:

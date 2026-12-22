@@ -246,6 +246,46 @@ def test_a_binary_another_install_has_not_recorded_yet_is_left_in_place(
     assert binary.read_bytes() == BINARY
 
 
+@pytest.mark.parametrize("recorded", [None, "", "ABC", "0" * 63, "A" * 64])
+def test_a_record_without_a_valid_digest_matches_no_binary(
+    release: Release, tmp_path: Path, recorded: str | None
+) -> None:
+    binary = ensure_daemon(Settings(), cache_dir=tmp_path)
+    record = binary.parent / "freerund.json"
+    fields = json.loads(record.read_text())
+    fields["sha256"] = recorded
+    record.write_text(json.dumps(fields))
+    assert install.cached_binary(binary.parent, install.Release(VERSION, TARGET)) is None
+    assert not record.exists()
+
+
+def test_a_record_without_a_digest_never_vouches_for_a_missing_binary(
+    release: Release, tmp_path: Path
+) -> None:
+    binary = ensure_daemon(Settings(), cache_dir=tmp_path)
+    record = binary.parent / "freerund.json"
+    fields = json.loads(record.read_text())
+    del fields["sha256"]
+    record.write_text(json.dumps(fields))
+    binary.unlink()
+    assert install.cached_binary(binary.parent, install.Release(VERSION, TARGET)) is None
+    assert not record.exists()
+
+
+def test_a_binary_that_cannot_be_read_now_is_not_used_and_kept(
+    release: Release, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary = ensure_daemon(Settings(), cache_dir=tmp_path)
+
+    def locked(_: Path) -> str:
+        raise PermissionError("the file is in use")
+
+    monkeypatch.setattr(install, "sha256_file", locked)
+    assert install.cached_binary(binary.parent, install.Release(VERSION, TARGET)) is None
+    assert binary.read_bytes() == BINARY
+    assert (binary.parent / "freerund.json").exists()
+
+
 def test_an_arm64_machine_asks_for_the_arm64_build(
     release: Release, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

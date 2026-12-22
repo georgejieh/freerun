@@ -13,6 +13,8 @@ use crate::scale::{Rect, Size};
 pub const MAX_EXCLUDED_APPS: usize = 64;
 /// Longest app name, in characters, the longest file name Windows allows.
 pub const MAX_APP_NAME_CHARS: usize = 255;
+/// Characters a Windows file name cannot hold; `*` and `?` are also wildcards.
+const NOT_IN_FILE_NAMES: [char; 9] = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
 
 /// Why an `excluded_apps` list was refused.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -20,7 +22,8 @@ pub enum ExclusionError {
     /// More names than `MAX_EXCLUDED_APPS`.
     #[error("`excluded_apps` names at most {MAX_EXCLUDED_APPS} apps")]
     TooMany,
-    /// A name is empty, too long or holds a folder.
+    /// A name is empty, too long, holds a folder, or holds a wildcard or another character a
+    /// Windows file name cannot hold.
     #[error("`{0}` is not an executable's file name; name the file alone, such as 1Password.exe")]
     NotAFileName(String),
 }
@@ -33,16 +36,18 @@ pub struct ExcludedApps {
 }
 
 impl ExcludedApps {
-    /// The apps `names` lists, each once.
+    /// The apps `names` lists, each once. A name with a wildcard is refused rather than taken
+    /// as a pattern.
     pub fn parse<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<Self, ExclusionError> {
         let mut held: Vec<String> = Vec::new();
         for name in names {
             let trimmed = name.trim();
             let is_file_name = !trimmed.is_empty()
                 && trimmed.chars().count() <= MAX_APP_NAME_CHARS
-                && !trimmed.contains(['\\', '/', ':'])
-                && trimmed != "."
-                && trimmed != "..";
+                && !trimmed.ends_with('.')
+                && !trimmed
+                    .chars()
+                    .any(|mark| NOT_IN_FILE_NAMES.contains(&mark) || u32::from(mark) < 32);
             if !is_file_name {
                 return Err(ExclusionError::NotAFileName(name.to_string()));
             }
@@ -274,13 +279,37 @@ mod tests {
     }
 
     #[test]
-    fn paths_empty_names_and_long_lists_are_refused() {
+    fn paths_and_empty_names_are_refused() {
         for name in ["", "  ", r"C:\apps\a.exe", "apps/a.exe", "c:a.exe", ".."] {
             assert_eq!(
                 ExcludedApps::parse([name]),
                 Err(ExclusionError::NotAFileName(name.into()))
             );
         }
+    }
+
+    #[test]
+    fn wildcards_and_characters_no_file_name_holds_are_refused() {
+        for name in [
+            "*.exe",
+            "pass?.exe",
+            "a<b.exe",
+            "a>b.exe",
+            "a\"b.exe",
+            "a|b.exe",
+            "a\tb.exe",
+            "a.exe.",
+        ] {
+            assert_eq!(
+                ExcludedApps::parse([name]),
+                Err(ExclusionError::NotAFileName(name.into()))
+            );
+        }
+        assert!(ExcludedApps::parse(["key pass (x86).exe"]).is_ok());
+    }
+
+    #[test]
+    fn long_lists_are_refused() {
         let many: Vec<String> = (0..=MAX_EXCLUDED_APPS)
             .map(|n| format!("{n}.exe"))
             .collect();

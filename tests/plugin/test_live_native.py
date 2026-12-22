@@ -175,10 +175,12 @@ def test_act_and_watch_and_a_direct_call_put_actions_on_the_timeline(
     assert "Screen x = -1536 + (frame x - 0) * 2" in header
     assert len(images_of(result)) >= 2
 
+    key = {"tool_name": "computer_use", "args": {"action": "key", "keys": "ctrl+s"}}
+    acting.on_tool_start(**key, tool_call_id="call-1", **IDS)
+    time.sleep(0.3)
     acting.on_post_tool_call(
-        tool_name="computer_use", args={"action": "key", "keys": "ctrl+s"}, result=clicked,
-        duration_ms=300, status="ok", **IDS,
-    )  # fmt: skip
+        **key, result=clicked, duration_ms=300, status="ok", tool_call_id="call-1", **IDS
+    )
     since = tools.read({"since": "last_action", "fps": 2}, **IDS)
     assert "started at" in header_of(since) and "computer_use key ctrl+s" in header_of(since)
     counted = status(tools)

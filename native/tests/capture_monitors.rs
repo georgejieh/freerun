@@ -19,6 +19,9 @@ use freerund::platform::windows::capture::{
 use freerund::scale::{READ_LONG_EDGE, fit_rect, read_size};
 use support::sink::{Holding, Recording, RecordingSink};
 use support::window::{BLACK, TestWindow, WHITE, WindowSpec};
+
+/// Grey, as a GDI colour.
+const GREY: u32 = 0x0080_8080;
 use support::{WAIT, start, window};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
@@ -356,6 +359,69 @@ fn a_change_while_every_slot_is_held_shows_once_a_slot_is_free() {
                 .skip(held_at)
                 .filter_map(|frame| frame.luma.as_ref())
                 .any(|luma| luma_at(luma, &info, centre) > 200)
+                .then_some(())
+        },
+    );
+    capture.stop().expect("capture stops");
+    cover.close();
+}
+
+#[test]
+#[ignore = "needs a desktop session and a GPU"]
+fn graphics_capture_shows_the_newest_change_once_held_slots_come_free() {
+    let _monitor = lock_monitor();
+    let cover = TestWindow::open(WindowSpec {
+        left: 200,
+        top: 200,
+        width: 400,
+        height: 300,
+        color: BLACK,
+        is_topmost: true,
+    });
+    let holding = Arc::new(Holding::default());
+    let (sink, recording) = RecordingSink::new(true);
+    let sink = sink.holding(Arc::clone(&holding));
+    // Graphics Capture keeps two pictures in its pool. Three changes while capture takes
+    // none out must still end on the newest, not on a picture the pool kept from before.
+    let capture = Capture::start(
+        CaptureTarget::Monitor(0),
+        CaptureOptions {
+            method: Some(SourceMethod::Wgc),
+            ..CaptureOptions::default()
+        },
+        RecordingClock::start(),
+        move |_, _| Ok(sink),
+    )
+    .expect("capture starts");
+    let info = *capture.info();
+    let centre = (400, 350);
+    recording.wait_for("the black window", WAIT, |recorded| {
+        let luma = recorded.frames.last()?.luma.as_ref()?;
+        (luma_at(luma, &info, centre) < 40).then_some(())
+    });
+    holding.hold.store(true, Ordering::Release);
+    let deadline = Instant::now() + WAIT;
+    while holding.leases.lock().expect("the lease lock").len() < POOL_SLOTS {
+        assert!(Instant::now() < deadline, "the sink never held every slot");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for color in [WHITE, BLACK, GREY] {
+        cover.set_color(color);
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    let held_at = recording.lock().frames.len();
+    holding.hold.store(false, Ordering::Release);
+    holding.leases.lock().expect("the lease lock").clear();
+    recording.wait_for(
+        "the grey window once slots came free",
+        Duration::from_secs(1),
+        |recorded| {
+            recorded
+                .frames
+                .iter()
+                .skip(held_at)
+                .filter_map(|frame| frame.luma.as_ref())
+                .any(|luma| (90..170).contains(&luma_at(luma, &info, centre)))
                 .then_some(())
         },
     );
