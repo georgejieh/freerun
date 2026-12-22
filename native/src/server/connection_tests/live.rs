@@ -392,6 +392,42 @@ fn the_recording_stops_when_the_client_that_started_it_releases_freerund() {
 }
 
 #[test]
+fn a_client_that_stops_reading_frees_its_read_slots_after_the_write_limit() {
+    let owner = TestClient::handshake(TestClient::connect_with(|daemon| {
+        daemon.with_write_limit(Duration::from_millis(300))
+    }));
+    let start = owner.request(
+        1,
+        "start",
+        json!({"target": "test_pattern", "audio_sources": [], "fps": 30}),
+    );
+    assert_eq!(start["ok"], true, "{start:?}");
+    std::thread::sleep(Duration::from_millis(300));
+    let stalled = owner.another();
+    stalled.stall();
+    for id in 2..=3 {
+        stalled.send_json(json!({"v": 1, "id": id, "op": "read", "start_us": 0, "fps": 2}));
+    }
+    let reads_taken = Instant::now() + Duration::from_secs(5);
+    while owner.request(4, "status", json!({}))["reads"] != json!(crate::live::MAX_READS) {
+        assert!(Instant::now() < reads_taken, "the stalled reads never ran");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let freed = Instant::now() + Duration::from_secs(5);
+    while owner.request(5, "status", json!({}))["reads"] != 0 {
+        assert!(
+            Instant::now() < freed,
+            "the stalled client still holds its read slots"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    owner.send_json(json!({"v": 1, "id": 6, "op": "read", "start_us": 0, "fps": 2}));
+    let (read, _) = blob(&owner, 6);
+    assert!(!read.data.is_empty());
+    assert_eq!(owner.request(7, "status", json!({}))["recording"], true);
+}
+
+#[test]
 fn another_client_leaving_keeps_the_recording() {
     let owner = recording();
     let mut other = owner.another();

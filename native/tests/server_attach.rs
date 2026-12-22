@@ -215,7 +215,7 @@ mod on_windows {
         let hello = pipe.receive().unwrap();
         assert_eq!(
             (hello["id"].clone(), hello["protocol"].clone()),
-            (json!(1), json!(3))
+            (json!(1), json!(4))
         );
         pipe.send(&json!({"v": 1, "id": 2, "op": "shutdown"}));
         assert_eq!(pipe.receive().unwrap()["ok"], true);

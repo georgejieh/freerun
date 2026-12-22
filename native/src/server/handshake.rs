@@ -164,7 +164,7 @@ fn control(value: Value) -> Vec<u8> {
 /// On a bad answer it sends an error message first, so the client can say why it was dropped.
 pub fn serve(link: &impl Link, key: &Key, deadline: Instant) -> Result<(), HandshakeError> {
     let server_nonce: Nonce = random_bytes()?;
-    link.send(&challenge(&server_nonce))?;
+    link.send(&challenge(&server_nonce), Some(deadline))?;
     let raw = link.receive(Some(deadline))?;
     let checked = parse_answer(&raw).and_then(|(client_nonce, proof)| {
         if is_client_proof(key, &server_nonce, &client_nonce, &proof) {
@@ -175,16 +175,13 @@ pub fn serve(link: &impl Link, key: &Key, deadline: Instant) -> Result<(), Hands
     });
     match checked {
         Ok(client_nonce) => {
-            link.send(&acceptance(&server_proof(
-                key,
-                &server_nonce,
-                &client_nonce,
-            )))?;
+            let accepted = acceptance(&server_proof(key, &server_nonce, &client_nonce));
+            link.send(&accepted, Some(deadline))?;
             Ok(())
         }
         Err(error) => {
             let refusal = error_message(0, ErrorCode::BadRequest, "the attach handshake failed");
-            let _ = link.send(&refusal);
+            let _ = link.send(&refusal, Some(deadline));
             Err(error)
         }
     }
