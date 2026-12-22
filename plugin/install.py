@@ -37,6 +37,7 @@ SUMS_NAME = "SHA256SUMS"
 MANIFEST = Path(__file__).resolve().parent.parent / "plugin.yaml"
 VERSION_PATTERN = re.compile(r"^version:\s*[\"']?([0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*)", re.M)
 SUMS_LINE = re.compile(r"([0-9a-fA-F]{64}) [ *](.+)")
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 DRIVE_PATTERN = re.compile(r"^[A-Za-z]:")
 MAX_ZIP_BYTES = 64 * 1024 * 1024
 MAX_SUMS_BYTES = 64 * 1024
@@ -214,9 +215,11 @@ def _write_atomic(folder: Path, name: str, data: bytes) -> None:
 def cached_binary(folder: Path, release: Release) -> Path | None:
     """The cached `freerund.exe` in `folder` when its SHA-256 matches its record, else None.
 
-    A binary that does not match its record is deleted, with the record. A binary without a
-    record is left alone: another process may have installed it and be about to write the
-    record, and the download that follows replaces it.
+    A match needs a SHA-256 computed now and a valid one in the record. A binary that does not
+    match its record, or is missing, is deleted, with the record. A binary without a record is
+    left alone: another process may have installed it and be about to write the record, and the
+    download that follows replaces it. A binary that cannot be read now is not used and is left
+    alone too.
     """
     binary = folder / BINARY_NAME
     record = folder / RECORD_NAME
@@ -228,13 +231,20 @@ def cached_binary(folder: Path, release: Release) -> Path | None:
         fields = None
     try:
         digest = sha256_file(binary)
-    except OSError:
+    except FileNotFoundError:
         digest = None
+    except OSError as error:
+        logger.warning("freerun: the cached freerund in %s cannot be read: %s", folder, error)
+        return None
+    recorded = fields.get("sha256") if isinstance(fields, dict) else None
     if (
         isinstance(fields, dict)
         and fields.get("version") == release.version
         and fields.get("target") == release.target
-        and fields.get("sha256") == digest
+        and digest is not None
+        and isinstance(recorded, str)
+        and SHA256_HEX.fullmatch(recorded) is not None
+        and recorded == digest
     ):
         return binary
     if binary.exists() or record.exists():
