@@ -56,6 +56,19 @@ fn split(blob: &Blob) -> (Map<String, Value>, &[u8]) {
     )
 }
 
+/// Waits until the recording of `client`'s daemon has stored a frame, so a read from 0 has a
+/// range and something to send.
+fn wait_for_a_frame(client: &TestClient) {
+    let recording = client.daemon.live().current().unwrap();
+    let end = recording.timeline.wait(
+        Instant::now() + super::WAIT,
+        None,
+        || false,
+        |state| state.newest_unit_us().is_some(),
+    );
+    assert_eq!(end, crate::timeline::WaitEnd::Done, "no frame was stored");
+}
+
 fn now_us(client: &TestClient) -> u64 {
     client.request(90, "status", json!({}))["duration_us"]
         .as_u64()
@@ -399,7 +412,7 @@ fn a_client_that_stops_reading_frees_its_read_slots_after_the_write_limit() {
         json!({"target": "test_pattern", "audio_sources": [], "fps": 30}),
     );
     assert_eq!(start["ok"], true, "{start:?}");
-    std::thread::sleep(Duration::from_millis(300));
+    wait_for_a_frame(&owner);
     let stalled = owner.another();
     stalled.stall();
     for id in 2..=3 {
