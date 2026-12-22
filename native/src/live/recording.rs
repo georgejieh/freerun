@@ -240,25 +240,35 @@ impl Recording {
             .span()
     }
 
-    /// How frame pixels map to the screen, as of this call: from the area the target covers
-    /// when it is called (a window is looked up again), or from the area at the start when
-    /// that is all that is known. It is not a record per frame: when the window moved or
-    /// resized during the range a read covers, earlier frames may not match.
-    pub fn screen_transform(&self) -> Option<ScreenTransform> {
+    /// How frame pixels map to the screen, and the time on the recording's clock the mapping
+    /// holds for: the area the target covers when it is called, for a window, which is looked
+    /// up again; or the area at the start, at time 0, when that is all that is known. It is not
+    /// a record per frame: when the window moved or resized during the range a read covers,
+    /// earlier frames may not match.
+    pub fn screen_transform(&self) -> Option<(ScreenTransform, u64)> {
         let now = self
             .media
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .and_then(|media| media.screen_area());
-        now.or(self.info.screen)
-            .map(|area| ScreenTransform::new(area, self.info.size))
+        let (area, at_us) = match now {
+            Some(area) => (area, self.now_us()),
+            None => (self.info.screen?, 0),
+        };
+        Some((ScreenTransform::new(area, self.info.size), at_us))
     }
 
-    /// The transform as the wire shows it, or null.
+    /// The transform as the wire shows it, with `at_us`, the time it holds for, or null.
     pub fn screen_json(&self) -> Value {
         self.screen_transform()
-            .map_or(Value::Null, |transform| transform.to_json())
+            .map_or(Value::Null, |(transform, at_us)| {
+                let mut json = transform.to_json();
+                if let Value::Object(fields) = &mut json {
+                    fields.insert("at_us".into(), json!(at_us));
+                }
+                json
+            })
     }
 
     /// The `status` fields of a recording.

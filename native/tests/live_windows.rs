@@ -118,8 +118,18 @@ fn a_window_is_recorded_read_marked_and_stopped_over_the_pipe() {
         json!([{"t_us": mark_us, "label": "checkpoint"}])
     );
     assert!(metadata["span"]["end_us"].as_u64().unwrap() > 1_000_000);
+    let mut screen = metadata["screen"].clone();
+    let at_us = screen
+        .as_object_mut()
+        .and_then(|fields| fields.remove("at_us"))
+        .and_then(|at_us| at_us.as_u64())
+        .unwrap();
+    assert!(
+        at_us > 1_000_000,
+        "a window's mapping holds for now: {at_us}"
+    );
     assert_eq!(
-        metadata["screen"],
+        screen,
         json!({
             "area": "window_frame", "x": 120, "y": 120, "width": 960, "height": 540,
             "content": {"left": 0, "top": 0, "width": 768, "height": 432},

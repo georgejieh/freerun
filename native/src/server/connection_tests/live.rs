@@ -211,7 +211,7 @@ fn metadata_and_read_headers_map_frames_to_the_screen() {
     let expected = json!({
         "area": "monitor", "x": -1536, "y": 0, "width": 1536, "height": 864,
         "content": {"left": 0, "top": 0, "width": 768, "height": 432},
-        "scale_x": 2.0, "scale_y": 2.0,
+        "scale_x": 2.0, "scale_y": 2.0, "at_us": 0,
     });
     let metadata = client.request(2, "metadata", json!({}));
     assert_eq!(metadata["screen"], expected);

@@ -78,6 +78,13 @@ fn silent_recording() -> Recording {
 }
 
 fn recording_of(media: Box<dyn LiveMedia>) -> Recording {
+    recording_with(media, Vec::new())
+}
+
+fn recording_with(
+    media: Box<dyn LiveMedia>,
+    pcm: Vec<(AudioSource, Arc<Mutex<crate::hot::PcmRing>>)>,
+) -> Recording {
     let factory: DecoderFactory =
         Arc::new(|| Ok(Box::new(pattern::PatternDecoder::default()) as Box<_>));
     Recording::new(RecordingParts {
@@ -93,7 +100,7 @@ fn recording_of(media: Box<dyn LiveMedia>) -> Recording {
         clock: RecordingClock::start(),
         timeline: Arc::new(Timeline::new()),
         ring: Arc::new(Mutex::new(HotRing::new(1 << 20))),
-        pcm: Vec::new(),
+        pcm,
         workers: DecodeWorkers::start(1, factory).unwrap(),
         media,
     })
@@ -552,4 +559,95 @@ fn a_cancelled_watch_keeps_what_it_saw_and_streams_under_a_new_signal() {
     assert!(!output.stop.is_stopped());
     renewed.stop();
     assert!(output.stop.is_stopped());
+}
+
+#[test]
+fn a_read_before_any_media_says_what_is_missing() {
+    let mut ring = crate::hot::PcmRing::new(10, crate::audio::RING_RATE, 2).unwrap();
+    ring.push(0, &vec![100; 4_800 * 2]).unwrap();
+    let recording = recording_with(
+        Box::new(Silent),
+        vec![(AudioSource::Mic, Arc::new(Mutex::new(ring)))],
+    );
+    std::thread::sleep(Duration::from_millis(700));
+    let output = run_read(
+        &recording,
+        &ReadArgs {
+            start: ReadStart::At(0),
+            end_us: None,
+            frames: frames(2.0),
+        },
+    )
+    .unwrap();
+    let header = header(&output);
+    let notes: Vec<&str> = header["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|note| note.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "no frame has been stored yet",
+            "the clip has no `mic` audio after 100000 us; it is silent there",
+        ]
+    );
+    assert_eq!(header["frames"], Value::Array(Vec::new()));
+}
+
+/// Capture of a window, whose area the test sets.
+struct Windowed;
+
+impl LiveMedia for Windowed {
+    fn encoder_status(&self) -> Option<EncoderStatus> {
+        None
+    }
+
+    fn dropped_frames(&self) -> u64 {
+        0
+    }
+
+    fn screen_area(&self) -> Option<crate::screen::ScreenArea> {
+        Some(crate::screen::ScreenArea {
+            kind: crate::screen::AreaKind::WindowFrame,
+            x: 10,
+            y: 20,
+            width: 768,
+            height: 432,
+        })
+    }
+
+    fn stop(self: Box<Self>) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_window_mapping_says_when_it_holds() {
+    let recording = recording_of(Box::new(Windowed));
+    std::thread::sleep(Duration::from_millis(20));
+    let output = run_read(
+        &recording,
+        &ReadArgs {
+            start: ReadStart::At(0),
+            end_us: None,
+            frames: frames(2.0),
+        },
+    )
+    .unwrap();
+    let header = header(&output);
+    let at_us = header["screen"]["at_us"].as_u64().unwrap();
+    assert!(at_us >= 20_000, "{at_us}");
+    assert!(
+        header["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().contains("where the window was at")),
+        "{:?}",
+        header["notes"]
+    );
+    recording.stop().unwrap();
+    assert!(recording.screen_json().is_null());
 }

@@ -43,6 +43,16 @@ pub(super) fn blob(
         .timeline
         .lock()
         .onsets_in(covered.start_us, covered.end_us);
+    let screen = recording.screen_json();
+    let mut notes = covered.notes;
+    if let Some(at_us) = screen.get("at_us").and_then(Value::as_u64)
+        && at_us > 0
+    {
+        notes.push(format!(
+            "the frame to screen mapping is where the window was at {at_us} us; frames from \
+             before the window last moved or resized may not match it"
+        ));
+    }
     let mut header = object(json!({
         "recording_id": recording.id,
         "owner": recording.owner,
@@ -50,12 +60,12 @@ pub(super) fn blob(
         "end_us": covered.end_us,
         "fps": (fps * 1_000.0).round() / 1_000.0,
         "size": size_json(recording.info.size),
-        "screen": recording.screen_json(),
+        "screen": screen,
         "frames": frame_headers,
         "skipped": skipped,
         "audio": audio,
         "audio_onsets_us": onsets,
-        "notes": covered.notes,
+        "notes": notes,
         "cancelled": cancel.was_cancelled,
     }));
     header.extend(covered.extra);

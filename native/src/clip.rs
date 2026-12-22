@@ -10,6 +10,9 @@ use crate::hot::PcmRing;
 pub const WAV_HEADER_BYTES: usize = 44;
 /// Ring frames per sample of the clip: 48 kHz to 16 kHz.
 const FRAMES_PER_SAMPLE: u64 = 3;
+/// Ring frames mixed at a time: one second, a whole number of clip samples, so the memory a
+/// mix takes beside the clip does not grow with the clip's length.
+const CHUNK_FRAMES: u64 = 48_000;
 
 /// A 16 kHz mono 16-bit WAV of `[start_us, end_us)`: the sum of the rings' audio, silence where
 /// no ring holds any. Its length is whole samples of the clip rate, rounded down.
@@ -17,25 +20,33 @@ pub fn wav_clip(rings: &[&Mutex<PcmRing>], start_us: u64, end_us: u64) -> Vec<u8
     let from_frame = ring_frame_at(start_us);
     let to_frame = ring_frame_at(end_us).max(from_frame);
     let count = (to_frame - from_frame) / FRAMES_PER_SAMPLE * FRAMES_PER_SAMPLE;
-    let mut sum = vec![0i32; count as usize * 2];
-    for ring in rings {
-        let ring = ring.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some((held_start_us, held_end_us)) = ring.span() else {
-            continue;
-        };
-        let low = from_frame.max(ring_frame_at(held_start_us));
-        let high = (from_frame + count).min(ring_frame_at(held_end_us));
-        if low >= high {
-            continue;
+    let end_frame = from_frame + count;
+    let mut mono = Vec::with_capacity((count / FRAMES_PER_SAMPLE) as usize);
+    let mut sum = Vec::new();
+    let mut chunk_start = from_frame;
+    while chunk_start < end_frame {
+        let chunk_end = (chunk_start + CHUNK_FRAMES).min(end_frame);
+        sum.clear();
+        sum.resize((chunk_end - chunk_start) as usize * 2, 0i32);
+        for ring in rings {
+            let ring = ring.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some((held_start_us, held_end_us)) = ring.span() else {
+                continue;
+            };
+            let low = chunk_start.max(ring_frame_at(held_start_us));
+            let high = chunk_end.min(ring_frame_at(held_end_us));
+            if low >= high {
+                continue;
+            }
+            let samples = ring.slice(ring_us_at(low), ring_us_at(high));
+            let offset = (low - chunk_start) as usize * 2;
+            for (total, &sample) in sum[offset..].iter_mut().zip(&samples) {
+                *total += i32::from(sample);
+            }
         }
-        let samples = ring.slice(ring_us_at(low), ring_us_at(high));
-        let offset = (low - from_frame) as usize * 2;
-        for (total, &sample) in sum[offset..].iter_mut().zip(&samples) {
-            *total += i32::from(sample);
-        }
+        mono_16k(&sum, &mut mono);
+        chunk_start = chunk_end;
     }
-    let mut mono = Vec::with_capacity(count as usize / 3);
-    mono_16k(&sum, &mut mono);
     wav(&mono)
 }
 
@@ -107,6 +118,24 @@ mod tests {
         assert_eq!(clip[7_999], 200);
         assert_eq!(clip[8_000], 1_200);
         assert_eq!(clip[15_999], 1_200);
+    }
+
+    #[test]
+    fn a_clip_longer_than_a_chunk_mixes_every_chunk() {
+        // One source from 0.7 s to 2.2 s, the other from 0 to 2.5 s; the clip covers 0.1 to
+        // 2.4 s, so both cross the one-second chunks.
+        let late = ring_with(700_000, &vec![1_000; 72_000]);
+        let early = ring_with(0, &vec![200; 120_000]);
+        let clip = samples(&wav_clip(&[&late, &early], 100_000, 2_400_000));
+        assert_eq!(clip.len(), 36_800);
+        let at = |t_us: usize| clip[(t_us - 100_000) * 16 / 1_000];
+        assert_eq!(at(100_000), 200);
+        assert_eq!(at(699_900), 200);
+        assert_eq!(at(700_000), 1_200);
+        assert_eq!(at(1_100_000), 1_200);
+        assert_eq!(at(2_199_900), 1_200);
+        assert_eq!(at(2_200_000), 200);
+        assert_eq!(*clip.last().unwrap(), 200);
     }
 
     #[test]
