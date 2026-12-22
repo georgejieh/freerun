@@ -51,7 +51,9 @@ class FreerunCommand:
         match subcommand:
             case "start":
                 target = {"target": rest or "screen"}
-                return started_text(self._tools.start_recording(target, owner=conversation))
+                return started_text(
+                    self._tools.start_recording(target, owner=conversation, session=session)
+                )
             case "stop":
                 return stopped_text(self._tools.stop_recording(owner=None))
             case "mark":

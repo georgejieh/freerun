@@ -525,3 +525,58 @@ def test_stop_latency_with_the_1_mib_out_buffer(daemons: Daemons) -> None:
         f"max {max(chunks_after_cancel)}"
     )
     assert statistics.median(latencies_ms) < 50
+
+
+class Clock:
+    """`time.monotonic` for the client, moved on by hand."""
+
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_a_request_has_its_whole_time_once_a_slow_reconnect_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock()
+    monkeypatch.setattr(daemon.time, "monotonic", clock)
+    sent: list[dict[str, object]] = []
+
+    class Channel:
+        is_gone = False
+
+        def has_pending(self, request_id: int) -> bool:
+            return False
+
+        def send(self, request_id: int, fields: dict[str, object], waiter: object) -> None:
+            sent.append(fields)
+
+    def reconnect_after_a_download(deadline: float, *, may_start: bool = True) -> Channel:
+        clock.now += 25.0
+        return Channel()
+
+    client = DaemonClient(Settings(), tmp_path)
+    monkeypatch.setattr(client, "_connect", reconnect_after_a_download)
+    pending = client.submit("start", {}, timeout_s=20.0, may_start=True)
+    assert pending.deadline == clock.now + 20.0
+    assert [fields["op"] for fields in sent] == ["start"]
+
+
+def test_connect_remakes_a_lost_connection_with_the_attach_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock()
+    monkeypatch.setattr(daemon.time, "monotonic", clock)
+    budgets: list[tuple[float, bool]] = []
+
+    def connect(deadline: float, *, may_start: bool = True) -> object:
+        budgets.append((deadline - clock.now, may_start))
+        return type("Channel", (), {"is_gone": False})()
+
+    client = DaemonClient(Settings(), tmp_path)
+    monkeypatch.setattr(client, "_connect", connect)
+    client.connect(may_start=True)
+    client.connect(may_start=True)
+    assert budgets == [(daemon.ATTACH_BUDGET_S, True)]

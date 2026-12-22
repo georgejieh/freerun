@@ -2,13 +2,14 @@
 
 import json
 import threading
+from collections.abc import Callable
 
 import pytest
 from freerun.plugin import live
 from freerun.plugin.budget import Limits
 from freerun.plugin.command import FreerunCommand
 from freerun.plugin.consent import MAX_ENTRIES, Consent
-from freerun.plugin.daemon import DaemonRequestError
+from freerun.plugin.daemon import DaemonNotRunning, DaemonRequestError
 from freerun.plugin.live import SESSION_END_MESSAGE, SHARED_NOTE, LiveTools
 from freerun.plugin.live_errors import OTHER_OWNER_START, OTHER_OWNER_STOP
 from freerun.plugin.route import RouteTable
@@ -28,6 +29,8 @@ class Recorder:
     def __init__(self) -> None:
         self.owner: str | None = None
         self.recording = False
+        self.recording_id = ""
+        self.ids = iter(["ab", "cd", "ef", "gh"])
 
     def start(self, args: dict[str, object]) -> object:
         if self.recording:
@@ -35,7 +38,9 @@ class Recorder:
                 return DaemonRequestError("not_owner", "recording ab was started by another owner")
             return DaemonRequestError("busy", "recording ab is running")
         self.recording, self.owner = True, args.get("owner")  # type: ignore[assignment]
-        return {"v": 1, "id": 1, "ok": True, "recording_id": "ab", "target": "monitor 0"}
+        self.recording_id = next(self.ids)
+        return {"v": 1, "id": 1, "ok": True, "recording_id": self.recording_id,
+                "target": "monitor 0"}  # fmt: skip
 
     def stop(self, args: dict[str, object]) -> object:
         if not self.recording:
@@ -43,13 +48,15 @@ class Recorder:
         if args.get("owner") is not None and args["owner"] != self.owner:
             return DaemonRequestError("not_owner", "recording ab was started by another owner")
         self.recording, self.owner = False, None
-        return {"v": 1, "id": 1, "ok": True, "recording_id": "ab", "duration_us": 2_000_000}
+        return {"v": 1, "id": 1, "ok": True, "recording_id": self.recording_id,
+                "duration_us": 2_000_000}  # fmt: skip
 
     def status(self, _: dict[str, object]) -> object:
         if not self.recording:
             return {"v": 1, "id": 1, "ok": True, "recording": False}
         return {"v": 1, "id": 1, "ok": True, "recording": True, "state": "running",
-                "target": "monitor 0", "owner": self.owner}  # fmt: skip
+                "recording_id": self.recording_id, "target": "monitor 0",
+                "owner": self.owner}  # fmt: skip
 
     def read(self, _: dict[str, object]) -> object:
         return read_blob(owner=self.owner)
@@ -353,3 +360,201 @@ def test_the_end_of_a_session_never_waits_for_a_first_use_download() -> None:
     starting.join(5)
     assert recorder.recording
     assert recorder.owner == "conversation-1"
+
+
+def meanwhile(
+    recorder_op: Callable[[dict[str, object]], object], then: Callable[[], None]
+) -> Callable[[dict[str, object]], object]:
+    """`recorder_op` that runs `then` after freerund acted on it and before the plugin hears it."""
+    calls: list[None] = []
+
+    def op(args: dict[str, object]) -> object:
+        answer = recorder_op(args)
+        if not calls:
+            calls.append(None)
+            then()
+        return answer
+
+    return op
+
+
+def learn(process: Process) -> None:
+    """Hermes passes conversation-1's id with session-1, so the session's grant moves to it."""
+    process.consent.conversation_of("conversation-1", "session-1")
+
+
+def test_a_grant_that_moves_while_its_start_runs_still_stops_the_recording() -> None:
+    process = Process(Recorder())
+    approve(process.consent, "", "session-1")
+    process.client.answers["start"] = meanwhile(process.recorder.start, lambda: learn(process))
+    assert "error" not in json.loads(process.tools.start({}, session_id="session-1"))
+    assert process.recorder.owner == "session-1"
+    child = {"conversation_id": "conversation-1", "session_id": "child-session"}
+    assert json.loads(process.tools.status({}, **child))["owner"] == "this conversation"
+    assert process.tools.on_session_finalize(session_id="session-1") == SESSION_END_MESSAGE
+    assert not process.recorder.recording
+    assert process.client.released
+
+
+def test_a_subagent_stops_a_recording_whose_grant_moved_while_it_started() -> None:
+    process = Process(Recorder())
+    approve(process.consent, "", "session-1")
+    process.client.answers["start"] = meanwhile(process.recorder.start, lambda: learn(process))
+    process.tools.start({}, session_id="session-1")
+    child = {"conversation_id": "conversation-1", "session_id": "child-session"}
+    assert json.loads(process.tools.stop({}, **child))["recording_id"] == "ab"
+    assert not process.recorder.recording
+
+
+def test_grants_made_while_a_start_runs_never_evict_its_owner() -> None:
+    process = Process(Recorder())
+    process.approve(OWNER)
+
+    def approve_many() -> None:
+        for index in range(MAX_ENTRIES + 10):
+            approve(process.consent, f"conversation-x{index}", f"session-x{index}")
+
+    process.client.answers["start"] = meanwhile(process.recorder.start, approve_many)
+    assert "error" not in json.loads(process.tools.start({}, **OWNER))
+    assert process.tools.on_session_finalize(session_id="session-1") == SESSION_END_MESSAGE
+    assert not process.recorder.recording
+
+
+def test_a_stop_answered_after_another_start_keeps_the_new_owner() -> None:
+    process = started()
+    approve(process.consent, "", "session-3")
+    starting = threading.Thread(
+        target=process.tools.start, args=({},), kwargs={"session_id": "session-3"}
+    )
+    process.client.answers["stop"] = meanwhile(
+        process.recorder.stop, lambda: (starting.start(), starting.join(0.3))
+    )
+    assert process.run("stop", "session-9") == "freerun stopped recording after 2.0 s."
+    starting.join(5)
+    assert process.recorder.owner == "session-3"
+    process.consent.conversation_of("conversation-3", "session-3")
+    child = {"conversation_id": "conversation-3", "session_id": "child-session"}
+    assert json.loads(process.tools.stop({}, **child))["recording_id"] == "cd"
+    assert not process.recorder.recording
+
+
+def test_a_session_end_whose_stop_and_status_fail_stops_the_recording_on_the_next_request() -> None:
+    process = started()
+    failing = {
+        op: TimeoutError(f"freerund did not answer `{op}` in time") for op in ("stop", "status")
+    }
+    answers = dict(process.client.answers)
+    process.client.answers.update(failing)
+    assert process.tools.on_session_finalize(session_id="session-1") is None
+    assert process.recorder.recording
+    assert not process.client.released
+    process.client.answers.update(answers)
+    process.tools.status({}, **OTHER)
+    assert not process.recorder.recording
+    assert process.client.args_of("stop") == {"owner": "conversation-1"}
+
+
+def test_a_session_end_whose_stop_and_status_fail_is_retried_at_the_next_session_end() -> None:
+    process = started()
+    answers = dict(process.client.answers)
+    process.client.answers.update(stop=TimeoutError("late"), status=TimeoutError("late"))
+    process.tools.on_session_finalize(session_id="session-1")
+    process.client.answers.update(answers)
+    process.tools.on_session_finalize(session_id="session-2")
+    assert not process.recorder.recording
+    assert process.client.released
+
+
+def test_a_start_whose_answer_is_lost_keeps_a_recording_status_says_is_its_own() -> None:
+    process = Process(Recorder())
+    process.approve(OWNER)
+
+    def start_then_time_out(args: dict[str, object]) -> object:
+        process.recorder.start(args)
+        return TimeoutError("freerund did not answer `start` in time")
+
+    process.client.answers["start"] = start_then_time_out
+    started_answer = json.loads(process.tools.start({}, **OWNER))
+    assert "error" not in started_answer
+    assert started_answer["recording_id"] == "ab"
+    assert process.tools.on_session_finalize(session_id="session-1") == SESSION_END_MESSAGE
+    assert not process.recorder.recording
+
+
+def test_a_start_whose_answer_and_status_are_lost_is_stopped() -> None:
+    process = Process(Recorder())
+    process.approve(OWNER)
+
+    def start_then_time_out(args: dict[str, object]) -> object:
+        process.recorder.start(args)
+        return TimeoutError("freerund did not answer `start` in time")
+
+    process.client.answers["start"] = start_then_time_out
+    process.client.answers["status"] = TimeoutError("freerund did not answer `status` in time")
+    assert json.loads(process.tools.start({}, **OWNER))["code"] == "timeout"
+    assert not process.recorder.recording
+    assert process.client.args_of("stop") == {"owner": "conversation-1"}
+
+
+def test_a_reconnect_before_a_start_holds_up_no_session_end() -> None:
+    process = started()
+    process.tools.stop({}, **OWNER)
+    downloading, downloaded = threading.Event(), threading.Event()
+
+    def download() -> None:
+        downloading.set()
+        assert downloaded.wait(5)
+
+    process.client.reconnect = download
+    process.client.is_connected = False
+    starting = threading.Thread(target=process.tools.start, args=({},), kwargs=OWNER)
+    starting.start()
+    assert downloading.wait(5)
+    ending = threading.Thread(target=end_session, args=(process, "session-2"))
+    ending.start()
+    ending.join(5)
+    assert not ending.is_alive()
+    downloaded.set()
+    starting.join(5)
+    assert process.recorder.recording
+
+
+def test_a_session_that_ends_while_its_start_attaches_leaves_no_client_attached() -> None:
+    attaching, attached = threading.Event(), threading.Event()
+    process = Process(Recorder())
+    process.approve(OWNER)
+
+    def attach_slowly(_: Settings, *, may_start: bool = True) -> FakeClient:
+        attaching.set()
+        assert attached.wait(5)
+        return process.client
+
+    process.tools._attach = attach_slowly
+    starting = threading.Thread(target=process.tools.start, args=({},), kwargs=OWNER)
+    starting.start()
+    assert attaching.wait(5)
+    end_session(process, "session-1")
+    attached.set()
+    starting.join(5)
+    assert not process.recorder.recording
+    assert process.client.released
+    assert not process.tools.is_attached()
+
+
+def test_a_grant_moved_from_its_session_keeps_the_client_when_another_session_ends() -> None:
+    process = Process(Recorder())
+    approve(process.consent, "", "session-1")
+    process.tools.start({}, session_id="session-1")
+    process.consent.conversation_of("conversation-1", "session-1")
+    process.approve(OTHER)
+    assert process.tools.on_session_finalize(session_id="session-2") is None
+    assert process.recorder.recording
+    assert not process.client.released
+
+
+def test_a_release_check_that_finds_no_freerund_releases() -> None:
+    process = started()
+    process.recorder.recording = False
+    process.client.answers["status"] = DaemonNotRunning("freerund is not running")
+    process.tools.on_session_finalize(session_id="session-2")
+    assert process.client.released

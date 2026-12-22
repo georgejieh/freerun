@@ -102,6 +102,19 @@ class FakeClient:
         self.may_start: list[bool] = []
         self.submitted = threading.Event()
         self.released = False
+        # Called by `connect` and by the first request after `is_connected` is set False, as a
+        # reconnect that may download freerund; None connects at once.
+        self.reconnect: Callable[[], None] | None = None
+        self.is_connected = True
+
+    def connect(self, *, may_start: bool = True) -> None:
+        self.may_start.append(may_start)
+        self._reconnect()
+
+    def _reconnect(self) -> None:
+        if not self.is_connected and self.reconnect is not None:
+            self.reconnect()
+        self.is_connected = True
 
     def answer(self, op: str, args: dict[str, object]) -> object:
         self.requests.append((op, dict(args)))
@@ -117,6 +130,7 @@ class FakeClient:
         may_start: bool = True,
     ) -> object:
         self.may_start.append(may_start)
+        self._reconnect()
         answer = self.answer(op, args or {})
         if isinstance(answer, Exception):
             raise answer

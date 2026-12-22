@@ -250,9 +250,9 @@ def test_a_watch_cut_short_by_the_end_of_the_recording_says_so() -> None:
     assert "full time" not in header
 
 
-def test_start_may_start_freerund(live: Fixture) -> None:
+def test_start_may_start_freerund_before_it_sends_the_start(live: Fixture) -> None:
     live.tools.start({}, **IDS)
-    assert live.client.may_start == [True]
+    assert live.client.may_start == [True, False]
 
 
 def test_start_records_the_screen_with_the_screen_audio_by_default(live: Fixture) -> None:

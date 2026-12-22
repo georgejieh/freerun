@@ -248,7 +248,8 @@ class PendingRequest:
         self.id = request_id
         self._client = client
         self._channel = channel
-        self._deadline = deadline
+        # The `time.monotonic` time at which `wait` gives up.
+        self.deadline = deadline
         self.waiter = _Waiter()
 
     def wait(self) -> dict[str, object] | wire.Blob:
@@ -258,7 +259,7 @@ class PendingRequest:
         ended first and `TimeoutError` at the deadline, after asking freerund to cancel a read
         or watch.
         """
-        if not self.waiter.done.wait(max(0.0, self._deadline - time.monotonic())):
+        if not self.waiter.done.wait(max(0.0, self.deadline - time.monotonic())):
             self._channel.forget(self.id)
             if self.op in CANCELLABLE_OPS:
                 with contextlib.suppress(DaemonError):
@@ -323,9 +324,10 @@ class DaemonClient:
 
         With `may_start` False a lost connection is only remade to a daemon that is still
         running; otherwise `DaemonError` is raised at once and no daemon is started or retired.
+        `timeout_s` runs from when the connection is ready.
         """
-        deadline = time.monotonic() + timeout_s
         channel = self._live_channel(may_start=may_start)
+        deadline = time.monotonic() + timeout_s
         request_id = self._next_id(channel)
         fields: dict[str, object] = {**(args or {}), "v": 1, "id": request_id, "op": op}
         if op in DEDUPLICATED_OPS:
@@ -348,7 +350,9 @@ class DaemonClient:
         """
         deadline = time.monotonic() + timeout_s
         try:
-            return self.submit(op, args, timeout_s=timeout_s, may_start=may_start).wait()
+            pending = self.submit(op, args, timeout_s=timeout_s, may_start=may_start)
+            deadline = pending.deadline
+            return pending.wait()
         except DaemonGone:
             if op not in IDEMPOTENT_OPS:
                 raise
@@ -397,15 +401,23 @@ class DaemonClient:
                 if request_id != 0 and not channel.has_pending(request_id):
                     return request_id
 
-    def _live_channel(self, *, may_start: bool = True) -> _Channel:
-        """The current connection, or a new one made within `RECONNECT_BUDGET_S`."""
+    def connect(self, *, may_start: bool = True) -> None:
+        """Makes sure the connection is open, remaking a lost one within `ATTACH_BUDGET_S`.
+
+        `may_start` is as for `submit`; with it, a daemon is started, and downloaded first when
+        needed, if none runs.
+        """
+        self._live_channel(may_start=may_start, budget_s=ATTACH_BUDGET_S)
+
+    def _live_channel(
+        self, *, may_start: bool = True, budget_s: float = RECONNECT_BUDGET_S
+    ) -> _Channel:
+        """The current connection, or a new one made within `budget_s`."""
         with self._lock:
             if self._is_released:
                 raise DaemonError("this client has released freerund")
             if self._channel is None or self._channel.is_gone:
-                self._channel = self._connect(
-                    time.monotonic() + RECONNECT_BUDGET_S, may_start=may_start
-                )
+                self._channel = self._connect(time.monotonic() + budget_s, may_start=may_start)
             return self._channel
 
     def _connect(self, deadline: float, *, may_start: bool = True) -> _Channel:
