@@ -138,6 +138,13 @@ def test_status_shows_the_indicator_hotkeys_input_and_exclusions() -> None:
     ]
 
 
+def test_status_counts_the_excluded_apps_it_does_not_list() -> None:
+    exclusions = {"apps": ["a.exe", "b.exe"], "app_count": 5, "applies": False}
+    fixture = Fixture({"status": {**STATUS, "exclusions": exclusions}})
+    fixture.approve()
+    assert fixture.run("status").splitlines()[-1] == "Excluded apps: a.exe, b.exe and 3 more."
+
+
 def test_status_after_a_hotkey_stop_says_the_user_stopped_it() -> None:
     fixture = Fixture(
         {"status": {**OK, "recording": False, "user_stop": {"recording_id": "ab",

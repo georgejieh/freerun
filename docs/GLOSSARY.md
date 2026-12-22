@@ -57,7 +57,7 @@ Each name used in more than one file means one thing in Python, Rust, the wire p
 | screen area | The rectangle a recording's target covers on the virtual desktop, in screen pixels with the primary monitor's top-left corner at (0, 0), physical only when freerund is per-monitor DPI aware: `monitor`, or `window_frame` (a window's frame as the compositor draws it, title bar and borders included, so not its client area; that capture takes the same rectangle is assumed). `ScreenArea` in Rust |
 | `screen` | The field of `metadata` and of each read header that maps frame pixels to screen pixels: the screen area, the rectangle the area's picture fills in the frame (`content`) and the screen pixels per frame pixel (`scale_x`, `scale_y`). It is the mapping at the time of the report, not a record per frame, and can be null. It gives virtual-desktop pixels, not the window-relative `coordinate` of `computer_use`. `ScreenTransform` in Rust and Python |
 | `started_unix_ms` | When a recording started, in milliseconds since the Unix epoch, in `start` and `metadata` |
-| `mark_count` | The number of marks a recording holds, in `metadata`, whose `marks` lists only the newest 32 |
+| `mark_count` | The number of marks a recording holds, in `metadata`, whose `marks` lists only the 32 latest in time |
 | indicator | The dot freerund shows near a corner of the recorded monitor while a recording runs, left out of captures where Windows allows. `status` reports it under `indicator` |
 | `hotkey_mark`, `hotkey_stop` | The settings for the global hotkeys that mark and stop the recording, such as `ctrl+alt+m`; empty turns one off. Registered only while a recording runs |
 | `stop_on_double_esc` | The setting that lets two Esc presses within 400 ms stop the recording |
@@ -71,7 +71,7 @@ Each name used in more than one file means one thing in Python, Rust, the wire p
 | timeline | The ordered list of events for a source. For a recording, freerund keeps it in `Timeline`, which capture and audio report to and reads wait on |
 | action event | An event the plugin adds with the `event` op around something the agent does: `action_start` or `action_end`, with an optional label and delivery. The `event` op places it now, at `t_us`, or `ago_us` before now |
 | change burst | Stored access units with a change score of 0.02 or more, each less than 1 s after the one before, joined into one `change` event with its start, end and peak score |
-| `since` | Where a read's range starts instead of `start_us`: `last_mark` (the newest mark) or `last_action` (the newest `action_start`) |
+| `since` | Where a read's range starts instead of `start_us`: `last_mark` (the mark latest in time) or `last_action` (the newest `action_start`) |
 | change score | How much a frame differs from the one before, from 0.0 (same) to 1.0 (all different). Computed from the luma of the two frames' thumbnails: a pixel that moved less than 2 counts for nothing, one that moved 64 or more counts fully |
 | thumbnail | The 64x36 luma image of a captured frame that its change score is computed from |
 | read size | The size frames are captured at for the hot tier: the target's aspect, the long edge 768 px or the target's own when smaller, both sides even |

@@ -130,8 +130,9 @@ pub struct Recording {
     /// Who started it, as the `start` request named them; only they may stop it by owner.
     pub owner: Option<String>,
     media: Mutex<Option<Box<dyn LiveMedia>>>,
-    /// Held while the recording's threads stop, so every stop returns only once they have.
-    stopping: Mutex<()>,
+    /// The result of stopping the recording's threads, once they have stopped. Held while they
+    /// stop, so every stop returns only once they have, with the result of the first.
+    stopped: Mutex<Option<Result<(), String>>>,
     /// Set once its threads have stopped.
     has_stopped: AtomicBool,
 }
@@ -172,7 +173,7 @@ impl Recording {
             workers: parts.workers,
             owner: None,
             media: Mutex::new(Some(parts.media)),
-            stopping: Mutex::new(()),
+            stopped: Mutex::new(None),
             has_stopped: AtomicBool::new(false),
         })
     }
@@ -241,17 +242,22 @@ impl Recording {
     }
 
     /// Stops capture, audio and the controls. Returns once they have, also when another end
-    /// is stopping them.
+    /// is stopping them, and every caller gets the result of the first stop, so a failure to
+    /// stop is never lost to the caller that came second.
     fn stop_threads(&self) -> Result<(), String> {
-        let _stopping = self.stopping.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut stopped = self.stopped.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(result) = stopped.as_ref() {
+            return result.clone();
+        }
         let media = self
             .media
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let stopped = media.map_or(Ok(()), LiveMedia::stop);
+        let result = media.map_or(Ok(()), LiveMedia::stop);
+        *stopped = Some(result.clone());
         self.has_stopped.store(true, Ordering::Release);
-        stopped
+        result
     }
 
     /// The ring of `audio_source`, if the recording captures it.
@@ -312,12 +318,14 @@ impl Recording {
             .map(|media| media.controls_status())
             .unwrap_or_default();
         drop(media);
-        let (state, cursor_taken, ended_us, audio_sources) = {
+        let span = self.video_span();
+        let (state, cursor_taken, ended_us, duration_us, audio_sources) = {
             let timeline = self.timeline.lock();
             (
                 timeline.capture_state(),
                 timeline.cursor_taken_count(),
                 timeline.ended_us(),
+                duration_of(&timeline, &self.clock),
                 self.audio_states(&timeline),
             )
         };
@@ -338,8 +346,8 @@ impl Recording {
             "recording": true,
             "state": state_name,
             "reason": reason,
-            "duration_us": ended_us.unwrap_or_else(|| self.clock.now_us()),
-            "span": span_json(self.video_span()),
+            "duration_us": duration_us,
+            "span": span_json(span, duration_us),
             "encoder": encoder.as_ref().map(encoder_json),
             "decoder": decoder,
             "audio_sources": audio_sources,
@@ -357,7 +365,7 @@ impl Recording {
     /// marks, oldest first, and `mark_count` counts every mark.
     pub fn metadata(&self) -> Map<String, Value> {
         let span = self.video_span();
-        let (marks, mark_count, ended_us) = {
+        let (marks, mark_count, duration_us) = {
             let timeline = self.timeline.lock();
             let mark_count = timeline.marks().len();
             let marks: Vec<Value> = timeline
@@ -365,13 +373,13 @@ impl Recording {
                 .skip(mark_count.saturating_sub(MAX_METADATA_MARKS))
                 .map(|(t_us, label)| json!({"t_us": t_us, "label": label}))
                 .collect();
-            (marks, mark_count, timeline.ended_us())
+            (marks, mark_count, duration_of(&timeline, &self.clock))
         };
         let mut fields = self.identity();
         fields.extend(object(json!({
             "started_unix_ms": self.started_unix_ms,
-            "duration_us": ended_us.unwrap_or_else(|| self.clock.now_us()),
-            "span": span_json(span),
+            "duration_us": duration_us,
+            "span": span_json(span, duration_us),
             "source_size": size_json(self.info.source_size),
             "has_audio": !self.pcm.is_empty(),
             "marks": marks,
@@ -462,20 +470,27 @@ pub fn end_with_capture(recording: Weak<Recording>) {
             has_ended = true;
         }
         if has_ended {
-            // Nobody waits for this stop; a failure to stop leaves the recording ended all the
-            // same.
+            // A failure to stop leaves the recording ended all the same, and a stop that waits
+            // for this one returns it.
             let _ = held.stop_threads();
             return;
         }
     }
 }
 
-/// The span of the hot tier as `{"start_us", "end_us"}`, or null while it holds nothing.
-fn span_json(span: Option<(u64, u64)>) -> Value {
-    span.map_or(
-        Value::Null,
-        |(start_us, end_us)| json!({"start_us": start_us, "end_us": end_us}),
-    )
+/// The recording's duration: when it ended, once it has, else the time on its clock now. Read
+/// under the timeline's lock, so the end cannot be set between the two.
+fn duration_of(timeline: &TimelineState, clock: &RecordingClock) -> u64 {
+    timeline.ended_us().unwrap_or_else(|| clock.now_us())
+}
+
+/// The span of the hot tier as `{"start_us", "end_us"}`, cut at `duration_us`, or null while it
+/// holds nothing. The span is read before the duration, so a unit stored meanwhile never lies
+/// past it, and the cut drops a unit capture stored after the recording ended.
+fn span_json(span: Option<(u64, u64)>, duration_us: u64) -> Value {
+    span.map_or(Value::Null, |(start_us, end_us)| {
+        json!({"start_us": start_us.min(duration_us), "end_us": end_us.min(duration_us)})
+    })
 }
 
 /// A size as `{"width", "height"}`.

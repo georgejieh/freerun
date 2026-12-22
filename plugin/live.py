@@ -76,8 +76,8 @@ OWNER_LEFT_NOTE = (
     "freerund."
 )
 MARKS_NOTE = (
-    "marks lists only the newest {listed} of {count} marks; freerun_read's timeline lists every "
-    "mark in the range it reads."
+    "marks lists only the {listed} latest in time of {count} marks; read a range with "
+    "freerun_read to see the marks in it on its timeline."
 )
 FAILURES = (DaemonError, TimeoutError)
 

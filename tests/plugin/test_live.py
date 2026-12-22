@@ -514,13 +514,13 @@ def test_a_read_while_nothing_records_says_so(live: Fixture) -> None:
     assert "read" not in live.client.ops()
 
 
-def test_metadata_says_when_it_lists_only_the_newest_marks(live: Fixture) -> None:
+def test_metadata_says_when_it_lists_only_the_latest_marks(live: Fixture) -> None:
     live.client.answers["metadata"] = {
         **METADATA, "marks": [{"t_us": 2_000_000, "label": "late"}], "mark_count": 40,
     }  # fmt: skip
     described = json.loads(live.tools.metadata({}, **IDS))
     assert described["mark_count"] == 40
-    assert "newest 1 of 40 marks" in described["note"]
+    assert "only the 1 latest in time of 40 marks" in described["note"]
 
 
 def test_a_timeline_of_another_recording_is_left_out_with_a_note(live: Fixture) -> None:

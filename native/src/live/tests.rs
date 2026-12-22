@@ -847,3 +847,4 @@ fn a_stop_returns_only_once_an_end_already_under_way_has_stopped_everything() {
 }
 
 mod ending;
+mod reports;
