@@ -58,12 +58,37 @@ UNREACHABLE = (
     "stops any recording it holds, and that closing the Hermes process that started the "
     "recording stops it too."
 )
+OUTCOME_UNKNOWN = {
+    "start": (
+        "freerun cannot tell whether the recording started: {cause}. It closed its connection "
+        "to freerund, so freerund stopped any recording this Hermes process had started. Call "
+        "freerun_start to try again."
+    ),
+    "stop": (
+        "freerun cannot tell whether the recording stopped: {cause}. It closed its connection "
+        "to freerund, so freerund stopped any recording this Hermes process had started. Call "
+        "freerun_status to see whether a recording still runs."
+    ),
+}
 # The codes of a freerund that may be recording and cannot be used.
 UNUSABLE_CODES = frozenset({"daemon_unreachable", "daemon_refused"})
 OFF_WINDOWS = (
     "freerun records the screen on Windows only so far. Pass the absolute path of a video file as "
     "`source` to read a file."
 )
+
+
+class OutcomeUnknown(DaemonError):  # noqa: N818 (the name says what happened)
+    """freerund gave no answer to a `start` or `stop`, so freerun closed the connection it went on.
+
+    freerund stops the recording a connection started when that connection ends, so whatever
+    the request did, no recording of this process outlives it.
+    """
+
+    def __init__(self, op: str, cause: DaemonError | TimeoutError) -> None:
+        super().__init__(f"freerund did not answer `{op}`: {cause}")
+        self.op = op
+        self.cause = cause
 
 
 def tool_error(message: str, code: str, **fields: object) -> str:
@@ -78,6 +103,9 @@ def daemon_failure(error: DaemonError | TimeoutError, op: str) -> str:
     """
     if isinstance(error, DaemonRequestError):
         return tool_error(request_error_message(error, op), error.code)
+    if isinstance(error, OutcomeUnknown):
+        logger.warning("freerun %s: %s", op, error)
+        return tool_error(OUTCOME_UNKNOWN[error.op].format(cause=error.cause), "outcome_unknown")
     message, code = failure_message(error, op)
     reason = unusable_reason(error)
     return tool_error(message, code, **({} if reason is None else {"reason": reason}))

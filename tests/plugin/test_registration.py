@@ -81,8 +81,13 @@ def test_registered_handlers_take_the_ids_hermes_passes_and_ask_consent(
     requests: list[str] = []
 
     class Client:
+        is_gone = False
+
+        def connect(self, *, may_start: bool = True) -> object:
+            return self
+
         def request(
-            self, op: str, args: object, *, timeout_s: float, may_start: bool = True
+            self, op: str, args: object, *, timeout_s: float, **_: object
         ) -> dict[str, object]:
             requests.append(op)
             return {"v": 1, "id": 1, "ok": True, "recording_id": "ab", "duration_us": 1_000_000}

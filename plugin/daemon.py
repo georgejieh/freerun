@@ -9,7 +9,9 @@ another protocol version, the client asks it to shut down and starts its own bui
 Requests share one connection. One lock serialises sends, and one reader thread routes every
 response to its waiter by id, so `status` and `cancel` never wait behind a watch or a blob. When
 the connection ends, every waiter gets `DaemonGone`; the next request reconnects within
-`RECONNECT_BUDGET_S`, and `request` repeats an idempotent op once on the new connection.
+`RECONNECT_BUDGET_S`, and `request` repeats an idempotent op once on the new connection. A
+connection is made without the lock that requests on an open connection take, so they never
+wait for a reconnect, and a request may name the connection it must go on.
 """
 
 import contextlib
@@ -34,6 +36,7 @@ from .settings import Settings
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "Channel",
     "DaemonClient",
     "DaemonError",
     "DaemonGone",
@@ -160,8 +163,11 @@ class _Waiter:
         self.error: DaemonError | None = None
 
 
-class _Channel:
-    """One authenticated connection: the send lock, the waiters by id and the reader thread."""
+class Channel:
+    """One authenticated connection: the send lock, the waiters by id and the reader thread.
+
+    freerund stops the recording a connection started when that connection ends.
+    """
 
     def __init__(self, connection: Connection, info: DaemonInfo) -> None:
         self.info = info
@@ -178,8 +184,8 @@ class _Channel:
 
     @property
     def is_gone(self) -> bool:
-        """Whether the connection has ended."""
-        return self._gone is not None
+        """Whether the connection has ended or is closing; no request is sent on it then."""
+        return self._gone is not None or self._is_closing
 
     def has_pending(self, request_id: int) -> bool:
         """Whether request `request_id` is waiting for its response."""
@@ -192,6 +198,8 @@ class _Channel:
         with self._lock:
             if self._gone is not None:
                 raise self._gone
+            if self._is_closing:
+                raise DaemonGone("freerun closed the connection to freerund")
             if waiter is not None:
                 self._waiters[request_id] = waiter
         try:
@@ -207,7 +215,10 @@ class _Channel:
             self._waiters.pop(request_id, None)
 
     def close(self) -> None:
-        """Asks the reader to close the connection the next time it wakes."""
+        """Takes no more requests and asks the reader to close the connection when it wakes.
+
+        The waiters still pending then get `DaemonGone`.
+        """
         self._is_closing = True
 
     def _read_loop(self) -> None:
@@ -227,6 +238,8 @@ class _Channel:
             if not daemon_pipe.is_disconnect(error):
                 gone = DaemonGone(f"the connection to freerund failed: {error}")
         finally:
+            if self._is_closing:
+                gone = DaemonGone("freerun closed the connection to freerund")
             self._end(gone)
 
     def _deliver(self, output: wire.Control | wire.Blob | wire.BlobError) -> None:
@@ -268,7 +281,7 @@ class PendingRequest:
     """A request that has been sent; `wait` returns its response."""
 
     def __init__(
-        self, client: "DaemonClient", channel: _Channel, op: str, request_id: int, deadline: float
+        self, client: "DaemonClient", channel: Channel, op: str, request_id: int, deadline: float
     ) -> None:
         self.op = op
         self.id = request_id
@@ -307,8 +320,11 @@ class DaemonClient:
         self._token = secrets.token_hex(8)
         self._keys = itertools.count(1)
         self._ids = itertools.count(1)
+        # Guards the fields below; never held while a connection is made.
         self._lock = threading.Lock()
-        self._channel: _Channel | None = None
+        # Held while a connection is made, which may download and start freerund.
+        self._connecting = threading.Lock()
+        self._channel: Channel | None = None
         self._is_released = False
         self.spawned: list[SpawnedDaemon] = []
 
@@ -326,10 +342,7 @@ class DaemonClient:
         if sys.platform != "win32":
             raise DaemonUnsupported("freerund runs on Windows only for now")
         client = cls(settings, runtime_dir or default_runtime_dir())
-        with client._lock:
-            client._channel = client._connect(
-                time.monotonic() + ATTACH_BUDGET_S, may_start=may_start
-            )
+        client.connect(may_start=may_start)
         return client
 
     @property
@@ -345,14 +358,16 @@ class DaemonClient:
         *,
         timeout_s: float,
         may_start: bool = True,
+        connection: Channel | None = None,
     ) -> PendingRequest:
         """Sends request `op` with `args` and returns it pending, reconnecting first if needed.
 
         With `may_start` False a lost connection is only remade to a daemon that is still
         running; otherwise `DaemonError` is raised at once and no daemon is started or retired.
-        `timeout_s` runs from when the connection is ready.
+        `timeout_s` runs from when the connection is ready. With `connection`, the request goes
+        on it or nowhere: `DaemonGone` is raised at once when it has ended.
         """
-        channel = self._live_channel(may_start=may_start)
+        channel = self._live_channel(may_start=may_start) if connection is None else connection
         deadline = time.monotonic() + timeout_s
         request_id = self._next_id(channel)
         fields: dict[str, object] = {**(args or {}), "v": 1, "id": request_id, "op": op}
@@ -369,18 +384,22 @@ class DaemonClient:
         *,
         timeout_s: float,
         may_start: bool = True,
+        connection: Channel | None = None,
     ) -> dict[str, object] | wire.Blob:
         """The response to `op`. An idempotent op is sent once more if the connection ends.
 
-        `may_start` is as for `submit`.
+        `may_start` and `connection` are as for `submit`; with `connection` nothing is sent
+        again.
         """
         deadline = time.monotonic() + timeout_s
         try:
-            pending = self.submit(op, args, timeout_s=timeout_s, may_start=may_start)
+            pending = self.submit(
+                op, args, timeout_s=timeout_s, may_start=may_start, connection=connection
+            )
             deadline = pending.deadline
             return pending.wait()
         except DaemonGone:
-            if op not in IDEMPOTENT_OPS:
+            if op not in IDEMPOTENT_OPS or connection is not None:
                 raise
         remaining = max(0.0, deadline - time.monotonic())
         return self.submit(op, args, timeout_s=remaining, may_start=may_start).wait()
@@ -395,7 +414,7 @@ class DaemonClient:
         )
         return isinstance(result, dict) and result.get("found") is True
 
-    def send_cancel(self, channel: _Channel, request_id: int) -> None:
+    def send_cancel(self, channel: Channel, request_id: int) -> None:
         """Sends `cancel` for `request_id` on `channel` without waiting for the answer."""
         cancel_id = self._next_id(channel)
         fields: dict[str, object] = {"v": 1, "id": cancel_id, "op": "cancel"}
@@ -419,7 +438,7 @@ class DaemonClient:
         finally:
             channel.close()
 
-    def _next_id(self, channel: _Channel) -> int:
+    def _next_id(self, channel: Channel) -> int:
         """A request id from 1 to 4294967295 that no pending request on `channel` uses."""
         with self._lock:
             while True:
@@ -427,26 +446,53 @@ class DaemonClient:
                 if request_id != 0 and not channel.has_pending(request_id):
                     return request_id
 
-    def connect(self, *, may_start: bool = True) -> None:
-        """Makes sure the connection is open, remaking a lost one within `ATTACH_BUDGET_S`.
+    def connect(self, *, may_start: bool = True) -> Channel:
+        """The open connection, remaking a lost one within `ATTACH_BUDGET_S`.
 
         `may_start` is as for `submit`; with it, a daemon is started, and downloaded first when
         needed, if none runs.
         """
-        self._live_channel(may_start=may_start, budget_s=ATTACH_BUDGET_S)
+        return self._live_channel(may_start=may_start, budget_s=ATTACH_BUDGET_S)
+
+    def close(self, connection: Channel) -> None:
+        """Closes `connection`, so freerund stops the recording it started.
+
+        Requests still pending on it get `DaemonGone`, and the next request connects again.
+        """
+        with self._lock:
+            if self._channel is connection:
+                self._channel = None
+        connection.close()
 
     def _live_channel(
         self, *, may_start: bool = True, budget_s: float = RECONNECT_BUDGET_S
-    ) -> _Channel:
-        """The current connection, or a new one made within `budget_s`."""
-        with self._lock:
-            if self._is_released:
-                raise DaemonError("this client has released freerund")
-            if self._channel is None or self._channel.is_gone:
-                self._channel = self._connect(time.monotonic() + budget_s, may_start=may_start)
-            return self._channel
+    ) -> Channel:
+        """The current connection, or a new one made within `budget_s`.
 
-    def _connect(self, deadline: float, *, may_start: bool = True) -> _Channel:
+        One connection is made at a time, under `_connecting` and without `_lock`. Only a
+        request that needs a connection waits for it, since none is open meanwhile.
+        """
+        with self._connecting:
+            with self._lock:
+                channel = self._open_channel()
+            if channel is not None:
+                return channel
+            channel = self._connect(time.monotonic() + budget_s, may_start=may_start)
+            with self._lock:
+                if not self._is_released:
+                    self._channel = channel
+                    return channel
+            channel.close()
+            raise DaemonError("this client has released freerund")
+
+    def _open_channel(self) -> Channel | None:
+        """The current connection while it is open; the caller holds `_lock`."""
+        if self._is_released:
+            raise DaemonError("this client has released freerund")
+        channel = self._channel
+        return None if channel is None or channel.is_gone else channel
+
+    def _connect(self, deadline: float, *, may_start: bool = True) -> Channel:
         """A connection to a daemon of this protocol version, starting one when needed.
 
         With `may_start` False it connects only to a running daemon that `daemon.json`
@@ -486,7 +532,7 @@ class DaemonClient:
 
     def _open(
         self, info: DaemonInfo, deadline: float, retired: set[str], *, may_retire: bool = True
-    ) -> tuple[_Channel | None, str | None]:
+    ) -> tuple[Channel | None, str | None]:
         """A channel to the daemon `info` describes, or None and why it could not be used.
 
         The reason is None when no pipe has the name `info` gives, so no daemon runs there, and
@@ -516,7 +562,7 @@ class DaemonClient:
         retired: set[str],
         *,
         may_retire: bool,
-    ) -> tuple[_Channel | None, str | None]:
+    ) -> tuple[Channel | None, str | None]:
         """`_open` once the pipe is open: the handshake and `hello` on `connection`.
 
         Closes `connection` unless it returns a channel on it. A handshake that fails its proof
@@ -528,7 +574,7 @@ class DaemonClient:
             daemon_pipe.handshake(connection, info.key, handshake_deadline)
             hello = daemon_pipe.call(connection, {"v": 1, "id": 0, "op": "hello"}, deadline)
             if hello.get("protocol") == PROTOCOL_VERSION:
-                return _Channel(connection, info), None
+                return Channel(connection, info), None
             problem = (
                 f"it speaks protocol {hello.get('protocol')!r}, and this plugin speaks "
                 f"{PROTOCOL_VERSION}"

@@ -9,7 +9,7 @@ from typing import TypeAlias
 
 from freerun.plugin import wire
 from freerun.plugin.consent import Consent
-from freerun.plugin.daemon import DaemonError
+from freerun.plugin.daemon import DaemonError, DaemonGone
 from freerun.plugin.live_read import CONTENT_TYPE
 
 WAV = base64.b64encode(b"RIFF....WAVEfmt " + bytes(64)).decode()
@@ -87,10 +87,19 @@ class FakePending:
         return self.answer
 
 
+class FakeConnection:
+    """One connection of a `FakeClient`."""
+
+    def __init__(self) -> None:
+        self.is_gone = False
+
+
 class FakeClient:
     """Answers each op from `answers` and records every request.
 
-    A request whose op is in `held` waits until `cancel` names it.
+    A request whose op is in `held` waits until `cancel` names it. `connection` is the open
+    connection; `using` is the one the request being answered went on. A connection that ends,
+    by `close`, `release` or `lose_connection`, is passed to `on_end`, as freerund sees it end.
     """
 
     def __init__(self, answers: dict[str, Answer], held: frozenset[str] = frozenset()) -> None:
@@ -102,22 +111,41 @@ class FakeClient:
         self.may_start: list[bool] = []
         self.submitted = threading.Event()
         self.released = False
-        # Called by `connect` and by the first request after `is_connected` is set False, as a
-        # reconnect that may download freerund; None connects at once.
+        self.connection = FakeConnection()
+        self.using = self.connection
+        self.on_end: Callable[[FakeConnection], None] | None = None
+        # Called by a reconnect, which holds `connecting` as a real one does, as a reconnect
+        # that may download freerund; None connects at once.
         self.reconnect: Callable[[], None] | None = None
-        self.is_connected = True
+        self.connecting = threading.Lock()
 
-    def connect(self, *, may_start: bool = True) -> None:
+    def connect(self, *, may_start: bool = True) -> FakeConnection:
         self.may_start.append(may_start)
-        self._reconnect()
+        return self._live()
 
-    def _reconnect(self) -> None:
-        if not self.is_connected and self.reconnect is not None:
-            self.reconnect()
-        self.is_connected = True
+    def _live(self) -> FakeConnection:
+        with self.connecting:
+            if self.connection.is_gone:
+                if self.reconnect is not None:
+                    self.reconnect()
+                self.connection = FakeConnection()
+            return self.connection
 
-    def answer(self, op: str, args: dict[str, object]) -> object:
+    def lose_connection(self) -> None:
+        """End the open connection, as when freerund exits."""
+        self.close(self.connection)
+
+    def close(self, connection: FakeConnection) -> None:
+        if not connection.is_gone:
+            connection.is_gone = True
+            if self.on_end is not None:
+                self.on_end(connection)
+
+    def answer(
+        self, op: str, args: dict[str, object], connection: FakeConnection | None = None
+    ) -> object:
         self.requests.append((op, dict(args)))
+        self.using = connection or self.connection
         answer = self.answers.get(op, {"v": 1, "id": 1, "ok": True})
         return answer(args) if callable(answer) else answer
 
@@ -128,10 +156,13 @@ class FakeClient:
         *,
         timeout_s: float,
         may_start: bool = True,
+        connection: FakeConnection | None = None,
     ) -> object:
         self.may_start.append(may_start)
-        self._reconnect()
-        answer = self.answer(op, args or {})
+        connection = connection or self._live()
+        if connection.is_gone:
+            raise DaemonGone("the connection to freerund ended")
+        answer = self.answer(op, args or {}, connection)
         if isinstance(answer, Exception):
             raise answer
         return answer
@@ -161,6 +192,7 @@ class FakeClient:
 
     def release(self) -> None:
         self.released = True
+        self.close(self.connection)
 
     def ops(self) -> list[str]:
         return [op for op, _ in self.requests]

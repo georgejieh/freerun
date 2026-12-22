@@ -1,31 +1,37 @@
 """The recording this Hermes process started, and the keys of the conversation that owns it.
 
-A start reserves the record before it is sent: the exact owner id freerund will hold, and the
-conversation and session keys that owner answers to. The start's answer commits it with the
-recording id, or a refusal rolls it back. A grant that moves from a session id to a conversation
-id while the record exists adds the new key, so the record never depends on what the consent
-cache keeps. Only an answer about the recording it holds clears the record: a stop that names
-it, a stop by its owner id that freerund refuses because that owner runs nothing, or a `status`
-that shows it is gone.
-
-When the owner's conversation ends, the record owes a stop. It keeps owing it until freerund
-confirms the recording stopped or is gone, so a stop that fails is sent again later.
+freerund stops a recording when the connection that started it ends, so the record names that
+connection and holds only while it is open. A start reserves the record before it is sent: the
+exact owner id freerund will hold, and the conversation and session keys that owner answers to.
+The start's answer commits it with the recording id and the connection, replacing any held
+record, since freerund runs one recording at a time; a refusal drops the reservation and leaves
+the held record as it was. A grant that moves from a session id to a conversation id while the
+record exists adds the new key, so the record never depends on what the consent cache keeps.
 """
 
 import threading
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Protocol
+
+
+class Connection(Protocol):
+    """A connection to freerund, as the record needs it."""
+
+    @property
+    def is_gone(self) -> bool:
+        """Whether the connection has ended or is closing."""
+        ...
 
 
 @dataclass(slots=True)
-class _Record:
-    """One owner: its id at freerund, its keys, and what is known of its recording."""
+class Record:
+    """One owner: its id at freerund, its keys, and the recording it started on `connection`."""
 
     owner_id: str
     keys: set[str]
-    # None until an answer names the recording, as after a start whose answer was lost.
     recording_id: str | None = None
-    is_owed_stop: bool = False
+    connection: Connection | None = None
 
 
 class Ownership:
@@ -37,109 +43,70 @@ class Ownership:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._held: _Record | None = None
-        self._pending: _Record | None = None
+        self._held: Record | None = None
+        self._pending: Record | None = None
 
     def reserve(self, owner_id: str, keys: Iterable[str]) -> None:
         """Reserve the record of a start about to be sent with `owner_id`."""
         with self._lock:
-            self._pending = _Record(owner_id, {key for key in keys if key})
+            self._pending = Record(owner_id, {key for key in keys if key})
 
-    def commit(self, recording_id: str | None, *, is_owed_stop: bool = False) -> None:
-        """Make the reserved record the held one, for `recording_id`.
-
-        A start freerund accepted means any earlier recording has ended, so it replaces the
-        held record. `is_owed_stop` marks a recording the start's caller could not keep.
-        """
+    def commit(self, recording_id: str | None, connection: Connection) -> None:
+        """Make the reserved record the held one, for the recording started on `connection`."""
         with self._lock:
-            if self._pending is None:
-                return
-            self._pending.recording_id = recording_id
-            self._pending.is_owed_stop = is_owed_stop
-            self._held, self._pending = self._pending, None
+            if self._pending is not None:
+                self._pending.recording_id = recording_id
+                self._pending.connection = connection
+                self._held, self._pending = self._pending, None
 
     def roll_back(self) -> None:
-        """Drop the reserved record of a start that started nothing."""
+        """Drop the reserved record of a start that left no recording."""
         with self._lock:
             self._pending = None
 
     def alias(self, key: str, new_key: str) -> None:
         """Let every record that answers to `key` answer to `new_key` too."""
         with self._lock:
-            for record in (self._held, self._pending):
+            for record in (self._live(), self._pending):
                 if record is not None and key in record.keys:
                     record.keys.add(new_key)
 
     def answers_to(self, key: object) -> bool:
         """Whether the held or reserved record answers to `key`."""
         with self._lock:
-            return any(
-                record is not None and key in record.keys for record in (self._held, self._pending)
-            )
+            records = (self._live(), self._pending)
+            return any(record is not None and key in record.keys for record in records)
 
     def owner_id_for(self, key: str) -> str | None:
         """The owner id of the held record when it answers to `key`, else None."""
         with self._lock:
-            held = self._held
+            held = self._live()
             return held.owner_id if held is not None and key in held.keys else None
 
-    def is_owner_id(self, owner_id: object) -> bool:
-        """Whether `owner_id` is the held record's owner id."""
-        with self._lock:
-            return self._held is not None and self._held.owner_id == owner_id
-
     def is_held(self) -> bool:
-        """Whether a record is held, so the connection that started it must stay open."""
+        """Whether a record is held, so its connection holds a recording and must stay open."""
         with self._lock:
-            return self._held is not None
+            return self._live() is not None
 
-    def end(self, keys: Iterable[str]) -> None:
-        """Mark the held record as owing a stop when it answers to any of `keys`."""
+    def take(self, keys: Iterable[str]) -> Record | None:
+        """The held record, dropped, when it answers to any of `keys`; else None."""
         with self._lock:
-            if self._held is not None and not self._held.keys.isdisjoint(keys):
-                self._held.is_owed_stop = True
+            held = self._live()
+            if held is None or held.keys.isdisjoint(keys):
+                return None
+            self._held = None
+            return held
 
-    def owed_stop(self) -> str | None:
-        """The owner id of a held record that owes a stop, or None."""
+    def stopped(self, recording_id: object) -> None:
+        """Drop the held record when a stop's answer names its recording."""
         with self._lock:
-            held = self._held
-            return held.owner_id if held is not None and held.is_owed_stop else None
-
-    def stopped(self, recording_id: object, owner_id: str | None = None) -> None:
-        """Clear the held record when a stop answer names its recording.
-
-        A stop sent with `owner_id` stopped that owner's recording, so it also clears a held
-        record of that owner whose recording id was never learned.
-        """
-        with self._lock:
-            held = self._held
-            if held is None:
-                return
-            is_named = held.recording_id is not None and held.recording_id == recording_id
-            is_owners = owner_id == held.owner_id and held.recording_id is None
-            if is_named or is_owners:
+            held = self._live()
+            if held is not None and recording_id is not None and held.recording_id == recording_id:
                 self._held = None
 
-    def runs_nothing(self, owner_id: str) -> None:
-        """Clear the held record of `owner_id`: freerund says that owner runs no recording."""
-        with self._lock:
-            if self._held is not None and self._held.owner_id == owner_id:
-                self._held = None
-
-    def confirm(self, status: Mapping[str, object]) -> bool:
-        """Whether `status` shows the held recording still held; clears the record if not."""
-        with self._lock:
-            held = self._held
-            if held is None:
-                return False
-            recording_id = status.get("recording_id")
-            is_running = (
-                status.get("recording") is True
-                and status.get("owner") == held.owner_id
-                and held.recording_id in {None, recording_id}
-            )
-            if not is_running:
-                self._held = None
-            elif held.recording_id is None and isinstance(recording_id, str):
-                held.recording_id = recording_id
-            return is_running
+    def _live(self) -> Record | None:
+        """The held record, dropped once its connection has ended; the caller holds the lock."""
+        held = self._held
+        if held is not None and (held.connection is None or held.connection.is_gone):
+            self._held = held = None
+        return held

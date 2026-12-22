@@ -585,6 +585,69 @@ def test_connect_remakes_a_lost_connection_with_the_attach_budget(
     assert budgets == [(daemon.ATTACH_BUDGET_S, True)]
 
 
+class FakeChannel:
+    """A connection whose requests the test sees; `close` ends it at once."""
+
+    def __init__(self, *, is_gone: bool = False) -> None:
+        self.is_gone = is_gone
+        self.sent: list[str] = []
+
+    def has_pending(self, request_id: int) -> bool:
+        return False
+
+    def send(self, request_id: int, fields: dict[str, object], waiter: object) -> None:
+        if self.is_gone:
+            raise DaemonGone("the connection ended")
+        self.sent.append(str(fields["op"]))
+
+    def close(self) -> None:
+        self.is_gone = True
+
+
+def test_a_request_on_a_lost_connection_never_waits_for_a_reconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connecting, connected = threading.Event(), threading.Event()
+
+    def connect_slowly(deadline: float, *, may_start: bool = True) -> FakeChannel:
+        connecting.set()
+        assert connected.wait(WAIT_S)
+        return FakeChannel()
+
+    client = DaemonClient(Settings(), tmp_path)
+    lost = FakeChannel(is_gone=True)
+    client._channel = lost  # type: ignore[assignment]
+    monkeypatch.setattr(client, "_connect", connect_slowly)
+    reconnecting = threading.Thread(target=client.connect, kwargs={"may_start": True})
+    reconnecting.start()
+    assert connecting.wait(WAIT_S)
+    began = time.monotonic()
+    with pytest.raises(DaemonGone):
+        client.request("stop", {}, timeout_s=WAIT_S, may_start=False, connection=lost)
+    client.close(lost)
+    assert time.monotonic() - began < 1.0
+    connected.set()
+    reconnecting.join(WAIT_S)
+
+
+def test_the_request_after_a_closed_connection_connects_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    channels: list[FakeChannel] = []
+
+    def connect(deadline: float, *, may_start: bool = True) -> FakeChannel:
+        channels.append(FakeChannel())
+        return channels[-1]
+
+    client = DaemonClient(Settings(), tmp_path)
+    monkeypatch.setattr(client, "_connect", connect)
+    first = client.connect(may_start=False)
+    client.close(first)  # type: ignore[arg-type]
+    client.submit("stop", {}, timeout_s=WAIT_S, may_start=False)
+    assert channels == [first, channels[1]]
+    assert (first.sent, channels[1].sent) == ([], ["stop"])
+
+
 def unusable_status(runtime_dir: Path) -> DaemonError:
     """What a `status` that may not start freerund raises for the daemon `runtime_dir` names."""
     with pytest.raises(DaemonError) as raised:
