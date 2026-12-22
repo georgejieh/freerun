@@ -126,9 +126,11 @@ class ForegroundPause:
         deadline = started + MAX_WAIT_S
         recording_id = ""
         has_waited = False
-        while True:
+        idle: Idle | None = None
+        failure: Exception | None = None
+        while (remaining := deadline - self._clock()) > 0:
             try:
-                idle, failure = self._idle(), None
+                idle, failure = self._idle(min(HOOK_TIMEOUT_S, remaining)), None
             except FAILURES as error:
                 idle, failure = None, error
             else:
@@ -158,7 +160,7 @@ class ForegroundPause:
             return Held(USER_ACTIVE.format(action=action, seconds=seconds), "user_active")
         return None
 
-    def _idle(self) -> Idle | None:
+    def _idle(self, timeout_s: float) -> Idle | None:
         """How long the user has been idle and the recording that watches their input.
 
         None when nothing needs a wait: no freerund runs, no recording runs or is paused, or
@@ -166,7 +168,7 @@ class ForegroundPause:
         when this process has not, and raises what that request raised when it cannot say.
         """
         try:
-            status = self._live.request("status", {}, HOOK_TIMEOUT_S)
+            status = self._live.request("status", {}, timeout_s)
         except (DaemonNotRunning, DaemonUnsupported):
             return None
         if not isinstance(status, dict):
