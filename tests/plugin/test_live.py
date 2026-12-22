@@ -322,6 +322,20 @@ def test_an_explicit_null_target_is_refused_not_taken_for_the_screen(live: Fixtu
     assert "start" not in live.client.ops()
 
 
+@pytest.mark.parametrize("name", ["target", "audio_sources", "something_else"])
+def test_an_explicit_null_start_argument_is_refused_not_taken_for_its_default(
+    live: Fixture, name: str
+) -> None:
+    result = json.loads(live.tools.start({name: None}, **IDS))
+    assert name in result["error"]
+    assert "start" not in live.client.ops()
+
+
+def test_an_empty_audio_sources_list_starts_a_silent_recording(live: Fixture) -> None:
+    live.tools.start({"audio_sources": []}, **IDS)
+    assert live.client.args_of("start")["audio_sources"] == []
+
+
 def test_start_finds_a_window_by_title_and_records_its_app(
     live: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:

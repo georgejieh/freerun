@@ -237,8 +237,13 @@ class LiveTools:
     def _start_fields(self, args: Mapping[str, object], owner: str) -> dict[str, object]:
         """The `start` request for `args` and `owner`. Raises ValueError for bad arguments.
 
-        A target left out is the screen; an explicit null is refused like any other bad target.
+        An argument left out takes its default: the screen, and the audio sources the settings
+        give. An explicit null is refused, so it never stands for a default that records more.
         """
+        nulls = sorted(name for name, value in args.items() if value is None)
+        if nulls:
+            names = ", ".join(nulls)
+            raise ValueError(f"{names} must not be null; leave an argument out to take its default")
         target, is_window = resolve_target(args.get("target", "screen"))
         sources = audio_sources(args.get("audio_sources"))
         if sources is None:
