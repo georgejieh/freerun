@@ -1,10 +1,13 @@
 """Tests for who owns the live recording: starts, stops, reads and the end of a conversation."""
 
 import json
+import threading
 
+import pytest
+from freerun.plugin import live
 from freerun.plugin.budget import Limits
 from freerun.plugin.command import FreerunCommand
-from freerun.plugin.consent import Consent
+from freerun.plugin.consent import MAX_ENTRIES, Consent
 from freerun.plugin.daemon import DaemonRequestError
 from freerun.plugin.live import SESSION_END_MESSAGE, SHARED_NOTE, LiveTools
 from freerun.plugin.live_errors import OTHER_OWNER_START, OTHER_OWNER_STOP
@@ -205,3 +208,37 @@ def test_a_released_process_attaches_again_on_its_next_tool_call() -> None:
     assert "error" not in json.loads(process.tools.start({}, **OTHER))
     assert process.attached == [True, True]
     assert process.recorder.owner == "conversation-2"
+
+
+def end_session(process: Process, session_id: str) -> None:
+    """Hermes's session hooks for the end of `session_id`, in the order freerun registers them."""
+    process.tools.on_session_finalize(session_id=session_id)
+    process.consent.on_session_finalize(session_id=session_id)
+
+
+def test_a_start_that_meets_the_end_of_its_conversation_never_outlives_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = Process(Recorder())
+    process.approve(OWNER)
+    ending = threading.Thread(target=end_session, args=(process, OWNER["session_id"]))
+
+    def resolve_while_the_session_ends(target: object) -> tuple[str, bool]:
+        ending.start()
+        ending.join(0.2)
+        return str(target), False
+
+    monkeypatch.setattr(live, "resolve_target", resolve_while_the_session_ends)
+    process.tools.start({}, **OWNER)
+    ending.join(5)
+    assert not ending.is_alive()
+    assert not process.recorder.recording
+    assert not process.consent.holds_grant("conversation-1")
+
+
+def test_the_owner_is_found_after_many_other_sessions() -> None:
+    process = started()
+    for index in range(MAX_ENTRIES + 10):
+        process.consent.conversation_of(f"conversation-x{index}", f"session-x{index}")
+    assert process.tools.on_session_finalize(session_id="session-1") == SESSION_END_MESSAGE
+    assert not process.recorder.recording

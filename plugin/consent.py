@@ -3,7 +3,7 @@
 import json
 import os
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -228,11 +228,11 @@ class Consent:
             return
         with self._lock:
             conversation = self._conversations.get(old_session_id, old_session_id)
-            remember(self._conversations, session_id, conversation)
+            remember(self._conversations, session_id, conversation, keep=self._is_granted)
 
     def on_session_finalize(self, *, session_id: str = "", **_: object) -> None:
         """Drop the grant of a conversation whose session was closed."""
-        self._end(session_id)
+        self.end(session_id)
 
     def on_session_reset(self, *, old_session_id: str = "", **_: object) -> None:
         """Drop the grant of the session a reset replaced.
@@ -240,7 +240,7 @@ class Consent:
         A reset that names no replaced session, such as the TUI rebuilding its agent, leaves the
         conversation as it was.
         """
-        self._end(old_session_id)
+        self.end(old_session_id)
 
     def command_refusal(
         self, session_id: str, platform: str, *, needs_grant: bool = True
@@ -326,19 +326,32 @@ class Consent:
             if known != conversation_id and known in self._grants:
                 del self._grants[known]
                 remember(self._grants, conversation_id)
-            remember(self._conversations, session_id, conversation_id)
+            remember(self._conversations, session_id, conversation_id, keep=self._is_granted)
         return conversation_id
 
-    def _end(self, session_id: str) -> None:
-        """Drop the grant and pending starts of the conversation `session_id` belongs to."""
+    def _is_granted(self, conversation: object) -> bool:
+        """Whether `conversation` holds a grant; the caller holds the lock.
+
+        A session's conversation is kept while it holds a grant, however many other sessions
+        come later, so the end of an owner's session still finds the owner.
+        """
+        return conversation in self._grants
+
+    def end(self, session_id: str) -> str:
+        """Forget `session_id`, and drop the grant and pending starts of its conversation.
+
+        Returns the conversation, which is `session_id` itself when none was known. Ending the
+        same session again finds nothing left to drop.
+        """
         if not session_id:
-            return
+            return ""
         with self._lock:
             conversation = self._conversations.pop(session_id, session_id)
             self._grants.pop(conversation, None)
             self._other_prompt.pop(conversation, None)
             for key in [key for key in self._requests if key[0] == session_id]:
                 del self._requests[key]
+        return conversation
 
     def _find(self, turn_id: str, tool_call_id: str, session_id: str) -> Request | None:
         """The pending start an approval hook is about; the caller holds the lock."""
@@ -352,12 +365,25 @@ class Consent:
         return None
 
 
-def remember(table: dict[object, object], key: object, value: object = None) -> None:
-    """Set `key` as the newest entry of `table`, keeping the `MAX_ENTRIES` newest."""
+def remember(
+    table: dict[object, object],
+    key: object,
+    value: object = None,
+    *,
+    keep: Callable[[object], bool] | None = None,
+) -> None:
+    """Set `key` as the newest entry of `table`, keeping the `MAX_ENTRIES` newest.
+
+    An entry whose value `keep` is true for is never dropped, so the table may hold more.
+    """
     table.pop(key, None)
     table[key] = value
-    while len(table) > MAX_ENTRIES:
-        del table[next(iter(table))]
+    excess = len(table) - MAX_ENTRIES
+    if excess <= 0:
+        return
+    droppable = [name for name, held in table.items() if keep is None or not keep(held)]
+    for name in droppable[:excess]:
+        del table[name]
 
 
 def refusal_error(message: str) -> str:

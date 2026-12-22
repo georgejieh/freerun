@@ -56,8 +56,8 @@ def register(ctx: object) -> None:
     ctx.register_hook("post_tool_call", guard.on_post_tool_call)
     ctx.register_hook("pre_llm_call", acting.on_pre_llm_call)
     ctx.register_hook("post_compaction", consent.on_post_compaction)
-    # The recording hooks look up the ending session's conversation, so they run before Consent
-    # forgets it.
+    # The recording hooks look up the ending session's conversation and end it in Consent, so they
+    # run before Consent's own hooks, which then find nothing left to drop.
     ctx.register_hook("on_session_finalize", tools.on_session_finalize)
     ctx.register_hook("on_session_reset", tools.on_session_reset)
     ctx.register_hook("on_session_finalize", consent.on_session_finalize)

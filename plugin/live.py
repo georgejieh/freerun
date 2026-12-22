@@ -17,7 +17,7 @@ import threading
 from collections.abc import Callable, Iterator, Mapping
 
 from .budget import Limits
-from .consent import Consent, remember
+from .consent import CONSENT_REQUIRED, Consent, refusal_error, remember
 from .daemon import (
     DaemonClient,
     DaemonError,
@@ -113,6 +113,9 @@ class LiveTools:
         self._files = FileTools(settings, routes, limits)
         self._attach = attach
         self._lock = threading.Lock()
+        # Held by a start and by the end of a session, so a conversation that ends while its
+        # start runs has its recording stopped, and one that has ended starts nothing.
+        self._lifetime = threading.Lock()
         self._client: DaemonClient | None = None
         # Requests running on `_client`; it is released only when none runs.
         self._users = 0
@@ -142,8 +145,16 @@ class LiveTools:
         """`start` for `owner` once consent is settled: the tool result as JSON.
 
         freerund refuses it with `not_owner` while another owner's recording runs. While a privacy
-        setting holds an invalid value, nothing starts.
+        setting holds an invalid value, nothing starts. The owner's grant is checked again while
+        no session of this process can end, so a start never outlives its conversation.
         """
+        with self._lifetime:
+            if owner and not self._consent.holds_grant(owner):
+                return refusal_error(CONSENT_REQUIRED)
+            return self._start(args, owner)
+
+    def _start(self, args: Mapping[str, object], owner: str) -> str:
+        """`start_recording` once the owner's grant has been checked."""
         if self._settings.capture_refusals:
             reasons = "; ".join(self._settings.capture_refusals)
             return tool_error(INVALID_SETTING.format(reasons=reasons), "invalid_setting")
@@ -360,8 +371,8 @@ class LiveTools:
         """Stop the recording the closed session's conversation started, and release freerund.
 
         Returns the line Hermes shows the user when a recording stopped. Hermes calls the hooks
-        in the order they were registered, and this one comes before `Consent` forgets the
-        session's conversation.
+        in the order they were registered, and this one comes before `Consent`'s, so it still
+        finds the session's conversation; it ends the conversation in `Consent` itself.
         """
         return SESSION_END_MESSAGE if self._end_session(session_id) else None
 
@@ -375,21 +386,25 @@ class LiveTools:
     def _end_session(self, session_id: str) -> bool:
         """Stop the recording of `session_id`'s conversation and release freerund when unused.
 
-        Returns whether a recording stopped. Never starts freerund: it does nothing while this
-        process has not attached.
+        Returns whether a recording stopped. The conversation's grant is dropped first, while no
+        start runs, so a start that waited for this one starts nothing. Never starts freerund: it
+        stops nothing while this process has not attached.
         """
-        if not session_id or not self.is_attached():
+        if not session_id:
             return False
-        conversation = self._consent.conversation_of("", session_id)
-        try:
-            self.request("stop", {"owner": conversation}, CONTROL_TIMEOUT_S, may_start=False)
-            stopped = True
-        except DaemonRequestError:
-            # `not_owner` or `not_recording`: this conversation runs no recording.
-            stopped = False
-        except FAILURES as error:
-            logger.debug("freerun could not stop the recording of %s: %s", conversation, error)
-            stopped = False
+        with self._lifetime:
+            conversation = self._consent.end(session_id)
+            if not self.is_attached():
+                return False
+            try:
+                self.request("stop", {"owner": conversation}, CONTROL_TIMEOUT_S, may_start=False)
+                stopped = True
+            except DaemonRequestError:
+                # `not_owner` or `not_recording`: this conversation runs no recording.
+                stopped = False
+            except FAILURES as error:
+                logger.debug("freerun could not stop the recording of %s: %s", conversation, error)
+                stopped = False
         self._release_unless_needed(conversation)
         return stopped
 
