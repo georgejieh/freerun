@@ -14,6 +14,7 @@ from .daemon import (
     DaemonUnsupported,
 )
 from .live_result import in_seconds
+from .settings import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -60,16 +61,22 @@ UNREACHABLE = (
 )
 OUTCOME_UNKNOWN = {
     "start": (
-        "freerun cannot tell whether the recording started: {cause}. It closed its connection "
-        "to freerund, so freerund stopped any recording this Hermes process had started. Call "
-        "freerun_start to try again."
+        "freerun cannot tell whether the recording started: {cause}. freerun closed its "
+        "connection to freerund, and freerund stops a recording when the connection that started "
+        "it closes, unless freerund has stopped responding. Call freerun_start to try again; "
+        "freerund may answer busy for a moment while it stops the recording. If freerund keeps "
+        "failing, tell the user how to stop any recording: {stop}"
     ),
     "stop": (
-        "freerun cannot tell whether the recording stopped: {cause}. It closed its connection "
-        "to freerund, so freerund stopped any recording this Hermes process had started. Call "
-        "freerun_status to see whether a recording still runs."
+        "freerun cannot tell whether the recording stopped: {cause}. freerun closed its "
+        "connection to freerund, and freerund stops a recording when the connection that started "
+        "it closes, so a recording this Hermes process started stops unless freerund has stopped "
+        "responding; a recording another Hermes process started keeps running. Call "
+        "freerun_status to see whether a recording still runs, and tell the user how to stop "
+        "any recording: {stop}"
     ),
 }
+DEFAULT_STOP_HOTKEY = Settings().hotkey_stop
 # The codes of a freerund that may be recording and cannot be used.
 UNUSABLE_CODES = frozenset({"daemon_unreachable", "daemon_refused"})
 OFF_WINDOWS = (
@@ -91,21 +98,40 @@ class OutcomeUnknown(DaemonError):  # noqa: N818 (the name says what happened)
         self.cause = cause
 
 
+def stop_advice(hotkey: str) -> str:
+    """How a person stops any recording, given the stop hotkey the settings give, as a sentence.
+
+    The stop hotkey acts in freerund itself, so it works when no request does; with it off,
+    ending freerund stops the recording.
+    """
+    if hotkey:
+        return f"freerun's stop hotkey ({hotkey}) stops it."
+    return (
+        "freerun's stop hotkey is off in the hotkey_stop setting, so end freerund.exe in Task "
+        "Manager to stop it."
+    )
+
+
 def tool_error(message: str, code: str, **fields: object) -> str:
     """A tool error the model can read and act on, with freerund's error code."""
     return json.dumps({"error": message, "code": code, **fields})
 
 
-def daemon_failure(error: DaemonError | TimeoutError, op: str) -> str:
+def daemon_failure(
+    error: DaemonError | TimeoutError, op: str, *, hotkey: str = DEFAULT_STOP_HOTKEY
+) -> str:
     """The tool error for `error`, met while running freerund's `op`.
 
     For a freerund that may be recording and cannot be used, `reason` says why, for `/freerun`.
+    `hotkey` is the stop hotkey the settings give, named when freerun cannot tell whether a
+    start or stop took effect.
     """
     if isinstance(error, DaemonRequestError):
         return tool_error(request_error_message(error, op), error.code)
     if isinstance(error, OutcomeUnknown):
         logger.warning("freerun %s: %s", op, error)
-        return tool_error(OUTCOME_UNKNOWN[error.op].format(cause=error.cause), "outcome_unknown")
+        message = OUTCOME_UNKNOWN[error.op].format(cause=error.cause, stop=stop_advice(hotkey))
+        return tool_error(message, "outcome_unknown")
     message, code = failure_message(error, op)
     reason = unusable_reason(error)
     return tool_error(message, code, **({} if reason is None else {"reason": reason}))

@@ -12,7 +12,7 @@ import json
 
 from .consent import START_FROM_CONVERSATION, Consent
 from .live import OWNER_LEFT_NOTE, LiveTools
-from .live_errors import UNUSABLE_CODES
+from .live_errors import UNUSABLE_CODES, stop_advice
 
 NAME = "freerun"
 DESCRIPTION = "Start, stop, mark or check freerun's recording of your screen"
@@ -23,6 +23,19 @@ UNUSABLE = (
     "tell. Press freerun's stop hotkey (hotkey_stop, ctrl+alt+shift+x by default) to stop any "
     "recording it holds. Closing the Hermes process that started the recording also stops it."
 )
+NO_ANSWER = {
+    "start": (
+        "freerun cannot tell whether the recording started: freerund did not answer. freerun "
+        "closed its connection to freerund, which stops the recording unless freerund has stopped "
+        "responding. Check with /freerun status. If a recording still runs, {stop}"
+    ),
+    "stop": (
+        "freerun cannot tell whether the recording stopped: freerund did not answer. freerun "
+        "closed its connection to freerund, which stops a recording this Hermes process started "
+        "unless freerund has stopped responding; a recording another process started keeps "
+        "running. Check with /freerun status. If a recording still runs, {stop}"
+    ),
+}
 
 
 class FreerunCommand:
@@ -57,9 +70,11 @@ class FreerunCommand:
         match subcommand:
             case "start":
                 target = {"target": rest or "screen"}
-                return started_text(self._tools.start_recording(target, session_id=session))
+                result = self._tools.start_recording(target, session_id=session)
+                return started_text(result, self._tools.stop_hotkey)
             case "stop":
-                return stopped_text(self._tools.stop_recording(owner=None))
+                result = self._tools.stop_recording(owner=None)
+                return stopped_text(result, self._tools.stop_hotkey)
             case "mark":
                 return marked_text(self._tools.put_mark(rest))
             case _:
@@ -89,18 +104,33 @@ def error_text(answer: dict[str, object]) -> str | None:
     return f"freerun: {error}"
 
 
-def started_text(result: str) -> str:
-    """What `/freerun start` shows."""
+def no_answer_text(answer: dict[str, object], op: str, hotkey: str) -> str | None:
+    """What `/freerun` shows when freerund did not answer `op`, a start or stop, or None.
+
+    freerun then cannot tell what happened, so the user reads what freerun did and how to stop
+    a recording that still runs.
+    """
+    if answer.get("code") != "outcome_unknown":
+        return None
+    return NO_ANSWER[op].format(stop=stop_advice(hotkey))
+
+
+def started_text(result: str, hotkey: str = "") -> str:
+    """What `/freerun start` shows; `hotkey` is the stop hotkey the settings give."""
     answer = parsed(result)
-    return error_text(answer) or f"freerun is recording {answer.get('target', 'the screen')}."
+    return (
+        no_answer_text(answer, "start", hotkey)
+        or error_text(answer)
+        or f"freerun is recording {answer.get('target', 'the screen')}."
+    )
 
 
-def stopped_text(result: str) -> str:
-    """What `/freerun stop` shows."""
+def stopped_text(result: str, hotkey: str = "") -> str:
+    """What `/freerun stop` shows; `hotkey` is the stop hotkey the settings give."""
     answer = parsed(result)
     if answer.get("code") == "not_recording":
         return "freerun is not recording."
-    failed = error_text(answer)
+    failed = no_answer_text(answer, "stop", hotkey) or error_text(answer)
     if failed is not None:
         return failed
     duration = answer.get("duration_s")
