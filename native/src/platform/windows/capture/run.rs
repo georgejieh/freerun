@@ -6,7 +6,7 @@ use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
 use super::blackout::{Blackout, RESCAN_INTERVAL};
-use super::pool::SlotPool;
+use super::pool::{SlotLease, SlotPool};
 use super::probe;
 use super::scaler::Scaler;
 use super::target::{Reopen, Target};
@@ -203,13 +203,20 @@ impl Running {
         let Some(source) = self.source.as_mut() else {
             return true;
         };
+        // The slot is taken before the source is asked, so a new picture is never taken and
+        // then dropped for want of one: while every slot is held, the source keeps its newest
+        // picture for a later tick, and no older picture is repeated in its place.
+        let Some((slot, lease)) = self.pool.lease() else {
+            CaptureCounters::add(&self.counters.dropped);
+            return true;
+        };
         match source.acquire() {
             Ok(Some(frame)) => {
-                if self.take(frame, sink).is_err() {
+                if self.take(frame, slot, lease, sink).is_err() {
                     self.lose();
                 }
             }
-            Ok(None) => self.repeat(t_us, sink),
+            Ok(None) => self.repeat(t_us, slot, lease, sink),
             Err(SourceError::Lost(_)) => self.lose(),
         }
         true
@@ -308,14 +315,16 @@ impl Running {
         self.target.reopen(&self.gpu, self.method)
     }
 
-    /// Scales a new picture and hands it to the sink.
-    fn take<S: FrameSink>(&mut self, frame: SourceFrame, sink: &mut S) -> Result<(), CaptureError> {
+    /// Scales a new picture into `slot` and hands it to the sink.
+    fn take<S: FrameSink>(
+        &mut self,
+        frame: SourceFrame,
+        slot: usize,
+        lease: SlotLease,
+        sink: &mut S,
+    ) -> Result<(), CaptureError> {
         let taken_hns = qpc_now_hns();
         let now_us = self.clock.now_us();
-        let Some((slot, lease)) = self.pool.lease() else {
-            CaptureCounters::add(&self.counters.dropped);
-            return Ok(());
-        };
         let blackout = self
             .blackout
             .as_mut()
@@ -370,13 +379,9 @@ impl Running {
         Ok(())
     }
 
-    /// Hands the last picture over again, in a new slot, at the tick's time.
-    fn repeat<S: FrameSink>(&mut self, tick_us: u64, sink: &mut S) {
+    /// Hands the last picture over again, in `slot`, at the tick's time.
+    fn repeat<S: FrameSink>(&mut self, tick_us: u64, slot: usize, lease: SlotLease, sink: &mut S) {
         let Some(last) = self.last_slot else {
-            return;
-        };
-        let Some((slot, lease)) = self.pool.lease() else {
-            CaptureCounters::add(&self.counters.dropped);
             return;
         };
         {
