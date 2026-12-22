@@ -485,12 +485,14 @@ fn duration_of(timeline: &TimelineState, clock: &RecordingClock) -> u64 {
 }
 
 /// The span of the hot tier as `{"start_us", "end_us"}`, cut at `duration_us`, or null while it
-/// holds nothing. The span is read before the duration, so a unit stored meanwhile never lies
-/// past it, and the cut drops a unit capture stored after the recording ended.
+/// holds nothing before `duration_us`, so a read of the span always has a unit to start from.
+/// The span is read before the duration, so a unit stored meanwhile never lies past it, and the
+/// cut drops a unit capture stored after the recording ended.
 fn span_json(span: Option<(u64, u64)>, duration_us: u64) -> Value {
-    span.map_or(Value::Null, |(start_us, end_us)| {
-        json!({"start_us": start_us.min(duration_us), "end_us": end_us.min(duration_us)})
-    })
+    span.filter(|&(start_us, _)| start_us < duration_us).map_or(
+        Value::Null,
+        |(start_us, end_us)| json!({"start_us": start_us, "end_us": end_us.min(duration_us)}),
+    )
 }
 
 /// A size as `{"width", "height"}`.
