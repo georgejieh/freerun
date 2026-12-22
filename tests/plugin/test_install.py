@@ -302,6 +302,32 @@ def test_a_mismatched_attestation_refuses(
     refused(tmp_path, "attestation")
 
 
+SOURCE_URI = "git+https://github.com/georgejieh/freerun@refs/heads/main"
+
+
+@pytest.mark.parametrize(
+    "dependencies",
+    [
+        [{"uri": SOURCE_URI, "digest": {"gitCommit": "f" * 40}},
+         {"uri": "git+https://github.com/someone/tool@refs/heads/main",
+          "digest": {"gitCommit": COMMIT}}],
+        [{"uri": "git+https://github.com/someone/tool@refs/heads/main",
+          "digest": {"gitCommit": COMMIT}}],
+        [{"uri": SOURCE_URI, "digest": {"gitCommit": COMMIT}},
+         {"uri": SOURCE_URI, "digest": {"gitCommit": "f" * 40}}],
+        [],
+    ],
+)  # fmt: skip
+def test_the_commit_must_be_on_the_one_dependency_that_is_this_repository(
+    release: Release, tmp_path: Path, dependencies: list[dict[str, object]]
+) -> None:
+    statement = provenance_statement(release.digest)
+    statement["predicate"]["buildDefinition"]["resolvedDependencies"] = dependencies
+    release.statements = [statement]
+    release.serve()
+    refused(tmp_path, "attestation")
+
+
 def test_one_matching_attestation_among_others_is_enough(release: Release, tmp_path: Path) -> None:
     other = provenance_statement(release.digest, predicate_type="https://example.com/other")
     release.statements = [other, provenance_statement(release.digest)]
