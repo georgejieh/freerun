@@ -16,8 +16,13 @@ from freerun.plugin.daemon import (
     DaemonUnreachable,
 )
 from freerun.plugin.handlers import FileTools
-from freerun.plugin.live import START_NOTE, LiveTools
-from freerun.plugin.live_errors import FULL_RESOLUTION, NOT_RECORDING_READ
+from freerun.plugin.live import ENDED_NOTE, START_NOTE, LiveTools
+from freerun.plugin.live_errors import (
+    ENDED_START_OTHER,
+    ENDED_START_OWN,
+    FULL_RESOLUTION,
+    NOT_RECORDING_READ,
+)
 from freerun.plugin.results import JPEG_DATA_URL_PREFIX, LIVE_UNTRUSTED_NOTE
 from freerun.plugin.route import RouteTable
 from freerun.plugin.settings import Settings
@@ -180,6 +185,56 @@ def test_a_freerund_that_cannot_be_used_is_never_called_not_recording(tool: str)
         shown = command(words, session_id=SESSION, platform="cli")
         assert "not recording" not in shown
         assert "may be recording" in shown
+
+
+ENDED_STATUS = {
+    "v": 1, "id": 1, "ok": True, "recording": True, "recording_id": "ab", "state": "ended",
+    "reason": "target_closed", "duration_us": 4_000_000, "target": "window 0x10",
+}  # fmt: skip
+
+
+def test_status_of_an_ended_recording_says_nothing_records() -> None:
+    fixture = fixture_with({"status": ENDED_STATUS})
+    fixture.grant()
+    status = json.loads(fixture.tools.status({}, **IDS))
+    assert status["recording"] is False
+    assert status["state"] == "ended"
+    assert status["note"] == ENDED_NOTE
+    shown = FreerunCommand(fixture.tools, fixture.consent)("status", session_id=SESSION,
+                                                           platform="cli")  # fmt: skip
+    assert "is recording" not in shown
+    assert "ended after 4.0 s (target_closed)" in shown
+    assert "/freerun stop" in shown
+
+
+@pytest.mark.parametrize(
+    ("code", "message"), [("busy", ENDED_START_OWN), ("not_owner", ENDED_START_OTHER)]
+)
+def test_a_start_refused_for_an_ended_recording_says_it_ended(code: str, message: str) -> None:
+    fixture = fixture_with(
+        {"status": ENDED_STATUS, "start": DaemonRequestError(code, "recording ab has ended")}
+    )
+    fixture.grant()
+    assert error_of(fixture.tools.start({}, **IDS)) == {"error": message, "code": code}
+
+
+def test_a_mark_on_an_ended_recording_says_it_ended() -> None:
+    refused = DaemonRequestError("recording_ended", "recording ab ended at 4000000 us")
+    fixture = fixture_with({"mark": refused})
+    fixture.grant()
+    result = error_of(fixture.tools.mark({"label": "late"}, **IDS))
+    assert result["code"] == "recording_ended"
+    assert "ended at 4.00 s" in result["error"]
+    assert "freerun_stop" in result["error"]
+
+
+def test_a_watch_cut_short_by_the_end_of_the_recording_says_so() -> None:
+    fixture = fixture_with({"watch": read_blob(ended_by="recording_ended")})
+    fixture.grant()
+    fixture.codex()
+    header = header_of(fixture.tools.watch({"seconds": 5}, **IDS))
+    assert "The watch ended early: the recording ended." in header
+    assert "full time" not in header
 
 
 def test_start_may_start_freerund(live: Fixture) -> None:

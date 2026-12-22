@@ -240,6 +240,16 @@ def test_act_and_watch_without_a_recording_says_to_start_one(acting: Fixture) ->
     assert acting.dispatched == []
 
 
+def test_act_and_watch_on_an_ended_recording_acts_on_nothing(acting: Fixture) -> None:
+    acting.client.answers["status"] = {**STATUS, "state": "ended", "reason": "target_closed"}
+    result = json.loads(acting.acting.act_and_watch({"action": "click", "element": 1}, **IDS))
+    assert result["code"] == "recording_ended"
+    assert "target_closed" in result["error"]
+    assert "freerun_stop" in result["error"]
+    assert acting.dispatched == []
+    assert acting.client.ops() == ["status"]
+
+
 def test_act_and_watch_needs_consent_before_anything_runs() -> None:
     fixture = Fixture()
     result = json.loads(fixture.acting.act_and_watch({"action": "click", "element": 1}, **IDS))

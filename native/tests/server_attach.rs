@@ -175,7 +175,7 @@ mod on_windows {
         let daemon = Daemon::start("second", &[]);
         let info = daemon.info();
         assert_eq!(info["pid"], daemon.child.id());
-        assert_eq!(info["protocol"], 3);
+        assert_eq!(info["protocol"], 4);
         assert!(
             info["endpoint"]
                 .as_str()

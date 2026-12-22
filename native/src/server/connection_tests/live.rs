@@ -288,6 +288,52 @@ fn a_request_that_names_another_recording_is_refused() {
     assert_eq!(error_code(&bad), "bad_request");
 }
 
+#[test]
+fn an_ended_recording_takes_no_marks_events_or_watches_and_no_source_is_live() {
+    let client = recording();
+    std::thread::sleep(Duration::from_millis(200));
+    let recording = client.daemon.live().current().unwrap();
+    recording.timeline.capture_event(crate::capture::CaptureEvent {
+        t_us: recording.clock.now_us(),
+        kind: crate::capture::CaptureEventKind::Ended(crate::capture::EndReason::TargetClosed),
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while recording.ended_us().is_none() {
+        assert!(Instant::now() < deadline, "the recording did not end with its capture");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = client.request(1, "status", json!({}));
+    assert_eq!(status["state"], "ended");
+    assert_eq!(
+        status["audio_sources"],
+        json!([{"source": "system", "state": "ended"}])
+    );
+    for (index, (op, arguments)) in [
+        ("mark", json!({"label": "late"})),
+        ("event", json!({"kind": "action_start"})),
+        ("watch", json!({"seconds": 1, "fps": 1})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let answer = client.request(2 + index as u32, op, arguments);
+        assert_eq!(error_code(&answer), "recording_ended", "{op}: {answer:?}");
+    }
+    let ended_us = recording.ended_us().unwrap();
+    let events = client.request(9, "events", json!({"start_us": 0}));
+    let events = events["events"].as_array().unwrap();
+    assert!(
+        events.iter().all(|event| event["t_us"].as_u64() <= Some(ended_us)),
+        "{events:?}"
+    );
+    assert_eq!(
+        events.last().unwrap(),
+        &json!({"t_us": ended_us, "kind": "capture_ended", "reason": "target_closed"})
+    );
+    let read = client.request(10, "metadata", json!({}));
+    assert_eq!(read["duration_us"], ended_us);
+}
+
 /// Asks `client` for `status` until the recording has stopped.
 fn wait_until_stopped(client: &TestClient) {
     let deadline = Instant::now() + Duration::from_secs(5);

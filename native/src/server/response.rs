@@ -30,6 +30,9 @@ pub enum ErrorCode {
     NotOwner,
     /// The request names a recording that is no longer the running one.
     RecordingChanged,
+    /// The recording has ended: it is held for reads, and takes no new marks, events or
+    /// watches.
+    RecordingEnded,
     /// The daemon failed.
     Internal,
 }
@@ -48,6 +51,7 @@ impl ErrorCode {
             Self::Cancelled => "cancelled",
             Self::NotOwner => "not_owner",
             Self::RecordingChanged => "recording_changed",
+            Self::RecordingEnded => "recording_ended",
             Self::Internal => "internal",
         }
     }

@@ -79,6 +79,15 @@ impl Session {
             parse_event(fields)?
         };
         let recording = self.recording(fields)?;
+        if let Some(ended_us) = recording.ended_us() {
+            return Err(Failure::new(
+                ErrorCode::RecordingEnded,
+                format!(
+                    "recording {} ended at {ended_us} us; its timeline takes nothing more",
+                    recording.id
+                ),
+            ));
+        }
         let t_us = event_time(&recording, &args)?;
         let label = args.label.clone();
         let timeline = &recording.timeline;

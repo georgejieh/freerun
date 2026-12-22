@@ -32,6 +32,21 @@ OTHER_OWNER_START = (
     "freerun_read if you need to see it, or ask the user to stop it with /freerun stop or the "
     "stop hotkey first."
 )
+ENDED_START_OWN = (
+    "This conversation's last recording has ended: capture stopped, and nothing is being "
+    "recorded. It is kept for freerun_read until it is stopped. Call freerun_stop to end it, then "
+    "freerun_start to record again."
+)
+ENDED_START_OTHER = (
+    "Another conversation's recording has ended: capture stopped, and nothing is being recorded. "
+    "It is kept for that conversation's reads until it is stopped, and freerun keeps one "
+    "recording at a time. Ask the user to end it with /freerun stop, or wait until that "
+    "conversation stops it."
+)
+RECORDING_ENDED = (
+    "The recording has ended: {message}. Nothing is being recorded; it is kept for freerun_read "
+    "until freerun_stop or /freerun stop. To record again, call freerun_stop, then freerun_start."
+)
 OTHER_OWNER_STOP = (
     "Another conversation started this recording, so only that conversation can stop it with "
     "freerun_stop. The user can stop it from anywhere with /freerun stop or the stop hotkey."
@@ -83,8 +98,8 @@ def request_error_message(error: DaemonRequestError, op: str) -> str:
         return FULL_RESOLUTION
     if error.code == "busy" and op == "start":
         return (
-            f"A recording is already running ({message}). Call freerun_status to see it, or "
-            "freerun_stop to end it before starting another."
+            f"freerun cannot start a recording: {message}. Call freerun_status to see the "
+            "recording, or freerun_stop to end it before starting another."
         )
     templates = {
         "busy": "freerund is busy: {message}. Try again when the running read or watch ends.",
@@ -98,6 +113,7 @@ def request_error_message(error: DaemonRequestError, op: str) -> str:
             "the recording that runs now."
         ),
         "consent_required": CONSENT_REQUIRED,
+        "recording_ended": RECORDING_ENDED,
     }
     verb = "read" if op in READ_OPS else "used"
     return templates.get(error.code, "{message}").format(message=message, op=op, verb=verb)

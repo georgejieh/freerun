@@ -154,7 +154,7 @@ pub fn watch(
     let sources = audio_rings(recording, &args.frames)?;
     if let Some(ended_us) = recording.ended_us() {
         return Err(Failure::new(
-            ErrorCode::NotRecording,
+            ErrorCode::RecordingEnded,
             format!("the recording ended at {ended_us} us; there is nothing left to watch"),
         ));
     }
@@ -198,6 +198,12 @@ pub fn watch(
     }
     if cancel.was_cancelled {
         ended_by = "cancelled";
+    } else if ended_by == "end"
+        && recording
+            .ended_us()
+            .is_some_and(|ended_us| ended_us < covered.end_us)
+    {
+        ended_by = "recording_ended";
     }
     covered.extra.insert("ended_by".into(), json!(ended_by));
     end_at_recording_end(recording, &mut covered)?;

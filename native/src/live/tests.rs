@@ -412,7 +412,32 @@ fn a_watch_ends_when_its_recording_stops() {
         Cancel::new(StopSignal::new(), &mut renew),
     )
     .unwrap_err();
-    assert_eq!(refused.code, ErrorCode::NotRecording);
+    assert_eq!(refused.code, ErrorCode::RecordingEnded);
+}
+
+#[test]
+fn a_watch_cut_short_by_the_end_of_its_recording_says_so() {
+    let live = Arc::new(Live::new(Box::new(Unsupported)));
+    let recording = live.start(&pattern_args()).unwrap();
+    let stopper = Arc::clone(&live);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = stopper.stop(None);
+    });
+    let mut renew = StopSignal::new;
+    let output = watch(
+        &recording,
+        &WatchArgs {
+            duration_us: 10_000_000,
+            until_event: false,
+            frames: frames(10.0),
+        },
+        Cancel::new(StopSignal::new(), &mut renew),
+    )
+    .unwrap();
+    let header = header(&output);
+    assert_eq!(header["ended_by"], "recording_ended");
+    assert_eq!(header["end_us"], recording.ended_us().unwrap());
 }
 
 #[test]

@@ -20,6 +20,7 @@ ENDED_BY = {
     "change": "The watch ended 1 s after the screen changed.",
     "audio_onset": "The watch ended 1 s after a sound started.",
     "cancelled": "The watch was cancelled.",
+    "recording_ended": "The watch ended early: the recording ended.",
 }
 CANCELLED_NOTE = "This read was cancelled; it holds what was read before the cancel."
 

@@ -360,7 +360,9 @@ impl Recording {
     }
 
     /// Each audio source and whether it is `live`, `lost` or `ended`, from its newest event.
+    /// Once the recording has ended, no source is live.
     fn audio_states(&self) -> Vec<Value> {
+        let has_ended = self.ended_us().is_some();
         let timeline = self.timeline.lock();
         self.info
             .audio_sources
@@ -377,6 +379,11 @@ impl Recording {
                     })
                     .last()
                     .unwrap_or("live");
+                let state = if has_ended && state == "live" {
+                    "ended"
+                } else {
+                    state
+                };
                 json!({"source": source.as_str(), "state": state})
             })
             .collect()

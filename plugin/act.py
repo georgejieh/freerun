@@ -51,6 +51,8 @@ ACTING_ACTIONS = (
 )
 WATCH_KEYS = frozenset({"seconds", "fps", "max_frames", "skip_unchanged", "audio_sources"})
 DELIVERY_MODES = frozenset({"background", "foreground"})
+# The states of a recording that still captures; `ended` is held for reads only.
+LIVE_STATES = frozenset({"running", "paused"})
 # Hermes gives `ok` for a call that returned without an error; a missing status counts too.
 OK_STATUS = frozenset({None, "", "ok"})
 DEFAULT_SECONDS = 2.0
@@ -461,13 +463,21 @@ class Acting:
             return False
         if not isinstance(status, dict) or status.get("recording") is not True:
             return False
-        return status.get("state") in {"running", "paused"}
+        return status.get("state") in LIVE_STATES
 
     def _now(self, timeout_s: float) -> dict[str, object]:
-        """The running recording's id and its clock now, as `recording_id` and `t_us`."""
+        """The running recording's id and its clock now, as `recording_id` and `t_us`.
+
+        A recording that has ended and is only held for reads is refused, so no action runs
+        while nothing records it.
+        """
         status = self._live.request("status", {}, timeout_s)
         if not isinstance(status, dict) or status.get("recording") is not True:
             raise DaemonRequestError("not_recording", "no recording is running")
+        if status.get("state") not in LIVE_STATES:
+            reason = status.get("reason")
+            why = f"capture ended ({reason})" if isinstance(reason, str) else "capture ended"
+            raise DaemonRequestError("recording_ended", why)
         recording_id, now_us = status.get("recording_id"), status.get("duration_us")
         if not isinstance(recording_id, str) or not isinstance(now_us, int):
             raise DaemonError(f"freerund's status gives no recording time: {status!r}")

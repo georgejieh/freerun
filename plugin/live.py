@@ -27,7 +27,7 @@ from .daemon import (
     PendingRequest,
 )
 from .handlers import FileTools, error_result
-from .live_errors import daemon_failure, tool_error
+from .live_errors import ENDED_START_OTHER, ENDED_START_OWN, daemon_failure, tool_error
 from .live_read import LiveRead, to_live_read
 from .live_request import (
     DEFAULT_SPAN_US,
@@ -67,6 +67,10 @@ INVALID_SETTING = (
     "freerun."
 )
 SESSION_END_MESSAGE = "freerun stopped the recording this conversation started."
+ENDED_NOTE = (
+    "This recording has ended: capture stopped, and nothing is being recorded. It is kept for "
+    "freerun_read until freerun_stop or /freerun stop."
+)
 FAILURES = (DaemonError, TimeoutError)
 
 logger = logging.getLogger(__name__)
@@ -181,9 +185,27 @@ class LiveTools:
         }
         try:
             started = report(self.request("start", fields, START_TIMEOUT_S, may_start=True))
+        except DaemonRequestError as error:
+            return self._start_refusal(error)
         except FAILURES as error:
             return daemon_failure(error, "start")
         return json.dumps({**started, "note": START_NOTE})
+
+    def _start_refusal(self, error: DaemonRequestError) -> str:
+        """The tool error for a start freerund refused, worded for a recording that has ended.
+
+        freerund keeps an ended recording for reads until it is stopped, and refuses a start
+        meanwhile: `busy` when the start's own conversation owns it, `not_owner` otherwise.
+        """
+        if error.code in {"busy", "not_owner"}:
+            try:
+                status = self.request("status", {}, CONTROL_TIMEOUT_S)
+            except FAILURES:
+                status = None
+            if isinstance(status, dict) and status.get("state") == "ended":
+                message = ENDED_START_OWN if error.code == "busy" else ENDED_START_OTHER
+                return tool_error(message, error.code)
+        return daemon_failure(error, "start")
 
     def stop(
         self,
@@ -245,7 +267,9 @@ class LiveTools:
     def recording_status(self, session_id: str, conversation: str) -> str:
         """`status` for `conversation` once consent is settled: the tool result as JSON.
 
-        Without a running freerund nothing records, and none is started to say so.
+        Without a running freerund nothing records, and none is started to say so. A recording
+        whose capture has ended is reported as not recording, with a note that it is still kept
+        for reads.
         """
         try:
             status = report(self.request("status", {}, CONTROL_TIMEOUT_S))
@@ -263,6 +287,9 @@ class LiveTools:
                 recording_id, count = self._cursor_taken.get(session_id, ("", 0))
             same = recording_id == status.get("recording_id")
             status["cursor_taken_in_session"] = count if same else 0
+        if status.get("state") == "ended":
+            status["recording"] = False
+            status["note"] = ENDED_NOTE
         return json.dumps(status)
 
     def mark(
