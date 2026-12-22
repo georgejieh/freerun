@@ -187,6 +187,16 @@ pub fn parse_owner(fields: &Map<String, Value>) -> Result<Option<String>, Failur
     }
 }
 
+/// The `recording_id` of a `stop`: non-empty text, or `None` when it is left out. A null is
+/// refused, so a stop that lost its recording id never stops another recording.
+pub fn parse_recording_id(fields: &Map<String, Value>) -> Result<Option<String>, Failure> {
+    match fields.get("recording_id") {
+        None => Ok(None),
+        Some(Value::String(id)) if !id.is_empty() => Ok(Some(id.clone())),
+        Some(_) => Err(bad("`recording_id` must be non-empty text")),
+    }
+}
+
 fn label(fields: &Map<String, Value>) -> Result<Option<String>, Failure> {
     match fields.get("label") {
         None | Some(Value::Null) => Ok(None),

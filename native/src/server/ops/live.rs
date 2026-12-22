@@ -12,7 +12,7 @@ use super::{Session, complete, object};
 use crate::live::ReadSlot;
 use crate::live::args::{
     EventArgs, EventEntry, EventTime, ReadArgs, WatchArgs, parse_event, parse_events, parse_mark,
-    parse_owner, parse_read, parse_start, parse_watch,
+    parse_owner, parse_read, parse_recording_id, parse_start, parse_watch,
 };
 use crate::live::read::{self, CONTENT_TYPE, Cancel};
 use crate::live::recording::{Recording, size_json};
@@ -66,10 +66,15 @@ impl Session {
         Ok(answer)
     }
 
-    /// Stops the recording; with an `owner`, only a recording that owner started.
+    /// Stops the recording; with an `owner`, only a recording that owner started, and with a
+    /// `recording_id`, only that recording.
     pub(super) fn stop(&self, fields: &Map<String, Value>) -> Outcome {
         let owner = parse_owner(fields)?;
-        let recording = self.daemon.live().stop(owner.as_deref())?;
+        let recording_id = parse_recording_id(fields)?;
+        let recording = self
+            .daemon
+            .live()
+            .stop_named(owner.as_deref(), recording_id.as_deref())?;
         Ok(object(json!({
             "recording_id": recording.id,
             "duration_us": recording.now_us(),
