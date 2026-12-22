@@ -247,14 +247,17 @@ def run_gh(command: list[str]) -> subprocess.CompletedProcess[str]:
 
 
 def gh_command(gh: str, path: Path, commit: str, help_text: str) -> list[str]:
-    """`gh attestation verify` for `path`, with each constraint this gh's `help_text` lists."""
+    """`gh attestation verify` for `path`, with each constraint this gh's `help_text` lists.
+
+    gh runs from its own folder, so `path` is passed as an absolute path.
+    """
     constraints = (
         ("--signer-workflow", f"{REPOSITORY}/{WORKFLOW_PATH}"),
         ("--source-ref", RELEASE_REF),
         ("--source-digest", commit),
         ("--deny-self-hosted-runners", None),
     )
-    command = [gh, "attestation", "verify", str(path), "--repo", REPOSITORY]
+    command = [gh, "attestation", "verify", str(path.resolve()), "--repo", REPOSITORY]
     for flag, value in constraints:
         if flag in help_text:
             command += [flag] if value is None else [flag, value]
