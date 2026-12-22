@@ -11,6 +11,7 @@ use super::args::StartArgs;
 use super::controls::UserCommand;
 use super::workers::DecodeWorkers;
 use crate::audio::{AudioEventKind, AudioSource};
+use crate::capture::EndReason;
 use crate::clock::RecordingClock;
 use crate::encoder::EncoderStatus;
 use crate::hot::{HotRing, PcmRing};
@@ -62,6 +63,10 @@ pub trait LiveMedia: Send {
     /// The `status` fields of the indicator, hotkeys, user input and excluded apps.
     fn controls_status(&self) -> Map<String, Value> {
         Map::new()
+    }
+    /// Whether capture has stopped running, whatever the reason.
+    fn capture_finished(&self) -> bool {
+        false
     }
     /// Stops every thread and waits for them.
     fn stop(self: Box<Self>) -> Result<(), String>;
@@ -172,6 +177,15 @@ impl Recording {
     /// the recording started with.
     pub fn is_owned_by(&self, owner: &str) -> bool {
         self.owner.as_deref() == Some(owner)
+    }
+
+    /// Whether capture stopped running while the recording had not been stopped.
+    fn capture_finished(&self) -> bool {
+        self.media
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|media| media.capture_finished())
     }
 
     /// Whether `stop` has not yet run.
@@ -418,7 +432,19 @@ pub fn end_with_capture(recording: Weak<Recording>) {
                 capture_ended_us.is_some()
             },
         );
-        if let (Some(t_us), Some(held)) = (capture_ended_us, recording.upgrade()) {
+        let Some(held) = recording.upgrade() else {
+            return;
+        };
+        // Capture reports its end before its thread finishes, so a thread that finished without
+        // a report stopped unexpectedly, and the recording ends now. A stop sets `ended_us`
+        // before it stops capture, so it is never taken for one.
+        let capture_ended_us = capture_ended_us.or_else(|| {
+            (held.capture_finished() && held.ended_us().is_none()).then(|| {
+                held.timeline
+                    .end_capture(held.clock.now_us(), EndReason::CaptureFailed)
+            })
+        });
+        if let Some(t_us) = capture_ended_us {
             // Nobody waits for this end; a failure to stop leaves the recording ended all the
             // same.
             let _ = held.end_at(t_us);

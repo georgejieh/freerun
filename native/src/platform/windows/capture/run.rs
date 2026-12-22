@@ -14,7 +14,9 @@ use super::{
     CaptureCounters, CaptureError, CaptureInfo, CaptureOptions, CaptureTarget, FrameSink,
     FrameSource, ScaledFrame, SourceError, SourceFrame,
 };
-use crate::capture::{CaptureEvent, CaptureTracker, Observation, SourceMethod, Verdict};
+use crate::capture::{
+    CaptureEvent, CaptureEventKind, CaptureTracker, EndReason, Observation, SourceMethod, Verdict,
+};
 use crate::change::{THUMB_PIXELS, Thumbnail, change_score};
 use crate::clock::RecordingClock;
 use crate::platform::windows::com::ComApartment;
@@ -152,10 +154,23 @@ impl Running {
         })
     }
 
+    /// Takes a picture at every tick until `stop` is set or capture ends. A timer that fails
+    /// ends capture, with the reason `capture_failed`.
     fn run<S: FrameSink>(mut self, mut sink: S, stop: &StopSignal) -> S {
         let period = Duration::from_secs(1) / self.info.fps;
         let mut next_tick = Instant::now();
-        while let Ok(Wake::Tick) = self.timer.wait_until(next_tick, stop) {
+        loop {
+            match self.timer.wait_until(next_tick, stop) {
+                Ok(Wake::Tick) => {}
+                Ok(Wake::Stop) => break,
+                Err(_) => {
+                    sink.event(CaptureEvent {
+                        t_us: self.clock.now_us(),
+                        kind: CaptureEventKind::Ended(EndReason::CaptureFailed),
+                    });
+                    break;
+                }
+            }
             next_tick += period;
             let now = Instant::now();
             if next_tick <= now {

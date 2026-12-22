@@ -43,6 +43,9 @@ pub enum EndReason {
     SourceFailed,
     /// The encoder failed, so captured frames could no longer be kept.
     EncoderFailed,
+    /// Capture stopped for another reason, such as its timer failing or its thread ending
+    /// unexpectedly.
+    CaptureFailed,
 }
 
 impl EndReason {
@@ -52,6 +55,7 @@ impl EndReason {
             Self::TargetClosed => "target_closed",
             Self::SourceFailed => "source_failed",
             Self::EncoderFailed => "encoder_failed",
+            Self::CaptureFailed => "capture_failed",
         }
     }
 }

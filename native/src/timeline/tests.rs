@@ -325,3 +325,19 @@ fn a_wait_ends_on_a_report_on_a_stop_or_at_its_deadline() {
     assert_eq!(end, WaitEnd::TimedOut);
     assert!(started.elapsed() >= Duration::from_millis(30));
 }
+
+#[test]
+fn capture_ends_once_and_the_first_end_stands() {
+    let timeline = Timeline::new();
+    assert_eq!(timeline.end_capture(500, EndReason::TargetClosed), 500);
+    assert_eq!(timeline.end_capture(900, EndReason::CaptureFailed), 500);
+    let state = timeline.lock();
+    let ended: Vec<_> = state
+        .capture_events()
+        .map(|event| (event.t_us, event.kind))
+        .collect();
+    assert_eq!(
+        ended,
+        [(500, CaptureEventKind::Ended(EndReason::TargetClosed))]
+    );
+}

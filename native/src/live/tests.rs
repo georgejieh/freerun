@@ -107,10 +107,12 @@ fn recording_with(
     .unwrap()
 }
 
-/// Capture that never delivers, with user input sent by the test.
+/// Capture that never delivers, with user input sent by the test, and that has finished once
+/// the test sets `finished`.
 struct Commanded {
     commands: Option<std::sync::mpsc::Receiver<UserCommand>>,
     stopped: Arc<std::sync::atomic::AtomicBool>,
+    finished: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl LiveMedia for Commanded {
@@ -124,6 +126,10 @@ impl LiveMedia for Commanded {
 
     fn take_commands(&mut self) -> Option<std::sync::mpsc::Receiver<UserCommand>> {
         self.commands.take()
+    }
+
+    fn capture_finished(&self) -> bool {
+        self.finished.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn stop(self: Box<Self>) -> Result<(), String> {
@@ -150,6 +156,7 @@ fn user_commands_mark_note_activity_and_stop_the_recording() {
     let live = Live::new(Box::new(CommandedBackend(Mutex::new(Some(Commanded {
         commands: Some(receiver),
         stopped: Arc::clone(&stopped),
+        finished: Arc::default(),
     })))));
     let screen = StartArgs {
         target: TargetSpec::Screen,
@@ -441,11 +448,51 @@ fn a_watch_cut_short_by_the_end_of_its_recording_says_so() {
 }
 
 #[test]
+fn capture_that_stops_without_saying_why_ends_the_whole_recording() {
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let live = Live::new(Box::new(CommandedBackend(Mutex::new(Some(Commanded {
+        commands: None,
+        stopped: Arc::clone(&stopped),
+        finished: Arc::clone(&finished),
+    })))));
+    let screen = StartArgs {
+        target: TargetSpec::Screen,
+        ..pattern_args()
+    };
+    let recording = live.start(&screen).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let finished_us = recording.clock.now_us();
+    finished.store(true, std::sync::atomic::Ordering::Release);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !stopped.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        stopped.load(std::sync::atomic::Ordering::Acquire),
+        "audio, capture and the controls stop once capture has stopped"
+    );
+    let ended_us = recording.ended_us().unwrap();
+    assert!(ended_us >= finished_us, "{ended_us} < {finished_us}");
+    let status = recording.status();
+    assert_eq!(status["state"], "ended");
+    assert_eq!(status["reason"], "capture_failed");
+    let ended = recording
+        .timeline
+        .lock()
+        .capture_events()
+        .filter(|event| matches!(event.kind, CaptureEventKind::Ended(_)))
+        .count();
+    assert_eq!(ended, 1);
+}
+
+#[test]
 fn capture_that_ends_by_itself_ends_the_whole_recording() {
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let live = Live::new(Box::new(CommandedBackend(Mutex::new(Some(Commanded {
         commands: None,
         stopped: Arc::clone(&stopped),
+        finished: Arc::default(),
     })))));
     let screen = StartArgs {
         target: TargetSpec::Screen,

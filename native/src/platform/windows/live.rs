@@ -235,6 +235,10 @@ impl LiveMedia for WindowsMedia {
         self.controls.status(self.recorder.capture_counters())
     }
 
+    fn capture_finished(&self) -> bool {
+        self.recorder.is_finished()
+    }
+
     /// Tells capture and audio to stop before waiting for either, so neither runs on while the
     /// other stops, and hides the indicator only once both have stopped.
     fn stop(self: Box<Self>) -> Result<(), String> {
