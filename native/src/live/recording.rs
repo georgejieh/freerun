@@ -15,7 +15,7 @@ use crate::audio::{AudioEventKind, AudioSource};
 use crate::capture::EndReason;
 use crate::clock::RecordingClock;
 use crate::encoder::EncoderStatus;
-use crate::hot::{HotRing, PcmRing};
+use crate::hot::{HotRing, PcmRing, can_pick_before};
 use crate::scale::Size;
 use crate::screen::{ScreenArea, ScreenTransform};
 use crate::server::handshake::{random_bytes, to_hex};
@@ -318,7 +318,12 @@ impl Recording {
             .map(|media| media.controls_status())
             .unwrap_or_default();
         drop(media);
-        let span = self.video_span();
+        // The span and the ring's counters are read in one hold of its lock, before the
+        // duration.
+        let (span, ring_bytes, in_flight_bytes) = {
+            let ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
+            (ring.span(), ring.ring_bytes(), ring.in_flight_bytes())
+        };
         let (state, cursor_taken, ended_us, duration_us, audio_sources) = {
             let timeline = self.timeline.lock();
             (
@@ -336,10 +341,6 @@ impl Recording {
             _ if ended_us.is_some() => ("stopped", None),
             CaptureState::Running => ("running", None),
             CaptureState::Paused(reason) => ("paused", Some(reason.as_str())),
-        };
-        let (ring_bytes, in_flight_bytes) = {
-            let ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
-            (ring.ring_bytes(), ring.in_flight_bytes())
         };
         let mut fields = self.identity();
         fields.extend(object(json!({
@@ -484,15 +485,16 @@ fn duration_of(timeline: &TimelineState, clock: &RecordingClock) -> u64 {
     timeline.ended_us().unwrap_or_else(|| clock.now_us())
 }
 
-/// The span of the hot tier as `{"start_us", "end_us"}`, cut at `duration_us`, or null while it
-/// holds nothing before `duration_us`, so a read of the span always has a unit to start from.
-/// The span is read before the duration, so a unit stored meanwhile never lies past it, and the
-/// cut drops a unit capture stored after the recording ended.
+/// The span of the hot tier as `{"start_us", "end_us"}`, cut at `duration_us`, or null while a
+/// read that ends at `duration_us` could pick no unit of it, so a read of the span always has a
+/// unit to start from. The span is read before the duration, so a unit stored meanwhile never
+/// lies past it, and the cut drops a unit capture stored after the recording ended.
 fn span_json(span: Option<(u64, u64)>, duration_us: u64) -> Value {
-    span.filter(|&(start_us, _)| start_us < duration_us).map_or(
-        Value::Null,
-        |(start_us, end_us)| json!({"start_us": start_us, "end_us": end_us.min(duration_us)}),
-    )
+    span.filter(|&(start_us, _)| can_pick_before(start_us, duration_us))
+        .map_or(
+            Value::Null,
+            |(start_us, end_us)| json!({"start_us": start_us, "end_us": end_us.min(duration_us)}),
+        )
 }
 
 /// A size as `{"width", "height"}`.

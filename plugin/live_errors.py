@@ -12,6 +12,8 @@ from .daemon import (
     DaemonRequestError,
     DaemonUnreachable,
     DaemonUnsupported,
+    NotEncoded,
+    NotSent,
 )
 from .live_result import in_seconds
 from .settings import Settings
@@ -55,9 +57,10 @@ OTHER_OWNER_STOP = (
 )
 UNREACHABLE = (
     "freerun cannot use freerund: {reason}. It may be recording the screen, and freerun cannot "
-    "tell. Tell the user that freerun's stop hotkey (hotkey_stop, ctrl+alt+shift+x by default) "
-    "stops any recording it holds, and that closing the Hermes process that started the "
-    "recording stops it too."
+    "tell. Tell the user to press freerun's stop hotkey (hotkey_stop, ctrl+alt+shift+x by "
+    "default) to stop any recording it holds, or to close the Hermes process that started the "
+    "recording, and that if neither stops it, ending freerund.exe in Task Manager stops the "
+    "recording."
 )
 OUTCOME_UNKNOWN = {
     "start": (
@@ -68,10 +71,11 @@ OUTCOME_UNKNOWN = {
         "failing, tell the user how to stop any recording: {stop}"
     ),
     "stop": (
-        "freerun cannot tell whether the recording stopped: {cause}. freerun closed its "
-        "connection to freerund, and freerund stops a recording when the connection that started "
-        "it closes, so a recording this Hermes process started stops unless freerund has stopped "
-        "responding; a recording another Hermes process started keeps running. Call "
+        "freerun cannot tell whether the recording stopped: {cause}. freerund may have stopped it "
+        "before the answer was lost. freerun closed its connection to freerund, and freerund "
+        "stops a recording when the connection that started it closes, so a recording this "
+        "Hermes process started stops unless freerund has stopped responding; closing the "
+        "connection does not stop a recording another Hermes process started. Call "
         "freerun_status to see whether a recording still runs, and tell the user how to stop "
         "any recording: {stop}"
     ),
@@ -101,11 +105,16 @@ class OutcomeUnknown(DaemonError):  # noqa: N818 (the name says what happened)
 def stop_advice(hotkey: str) -> str:
     """How a person stops any recording, given the stop hotkey the settings give, as a sentence.
 
-    The stop hotkey acts in freerund itself, so it works when no request does; with it off,
-    ending freerund stops the recording.
+    The stop hotkey acts in freerund itself, so it can stop a recording when no request
+    reaches freerund. It does nothing while freerund is stalled, or when Windows did not
+    register it, so the advice ends with what always works: ending freerund stops the
+    recording.
     """
     if hotkey:
-        return f"freerun's stop hotkey ({hotkey}) stops it."
+        return (
+            f"press freerun's stop hotkey ({hotkey}); if the hotkey does nothing, end "
+            "freerund.exe in Task Manager, which stops the recording."
+        )
     return (
         "freerun's stop hotkey is off in the hotkey_stop setting, so end freerund.exe in Task "
         "Manager to stop it."
@@ -132,6 +141,8 @@ def daemon_failure(
         logger.warning("freerun %s: %s", op, error)
         message = OUTCOME_UNKNOWN[error.op].format(cause=error.cause, stop=stop_advice(hotkey))
         return tool_error(message, "outcome_unknown")
+    if isinstance(error, NotSent):
+        return tool_error(*not_sent_message(error, op))
     message, code = failure_message(error, op)
     reason = unusable_reason(error)
     return tool_error(message, code, **({} if reason is None else {"reason": reason}))
@@ -166,6 +177,14 @@ def failure_message(error: DaemonError | TimeoutError, op: str) -> tuple[str, st
     if isinstance(error, DaemonGone):
         return f"{error}; try again.", "daemon_gone"
     return str(error), "daemon_failed"
+
+
+def not_sent_message(error: NotSent, op: str) -> tuple[str, str]:
+    """What the model reads, and the code, for `op` when freerun sent none of it."""
+    if isinstance(error, NotEncoded):
+        return f"{error}. Change the arguments that cannot be sent.", "bad_request"
+    code = "daemon_gone" if isinstance(error, DaemonGone) else "timeout"
+    return f"{error}. freerund never received `{op}`; try again.", code
 
 
 def request_error_message(error: DaemonRequestError, op: str) -> str:

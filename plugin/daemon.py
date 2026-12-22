@@ -28,7 +28,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import daemon_pipe, wire
-from .daemon_pipe import Connection, DaemonError, DaemonGone, DaemonRefused
+from .daemon_pipe import (
+    Connection,
+    DaemonError,
+    DaemonGone,
+    DaemonRefused,
+    NotEncoded,
+    NotSent,
+    NotSentGone,
+    NotSentLate,
+)
 from .daemon_spawn import SpawnedDaemon, spawn_daemon
 from .install import ensure_daemon
 from .settings import Settings
@@ -45,6 +54,10 @@ __all__ = [
     "DaemonRequestError",
     "DaemonUnreachable",
     "DaemonUnsupported",
+    "NotEncoded",
+    "NotSent",
+    "NotSentGone",
+    "NotSentLate",
     "PendingRequest",
 ]
 
@@ -204,41 +217,78 @@ class Channel:
     ) -> None:
         """Sends a request by `deadline`, registering `waiter` for its response first.
 
-        Raises `TimeoutError` when another request's write holds the connection until the
-        deadline, which sends nothing, or when freerund does not take the request by then. A
-        request it did not take may be partly written, so the connection is closed.
+        Raises `NotSent` when nothing was written, so freerund never saw the request: it could
+        not be encoded, the connection had ended or was closing, or the deadline passed first,
+        as when another request's write held the connection. Raises `TimeoutError` when freerund
+        did not take the request by the deadline, and `DaemonGone` when the write failed; the
+        request may then be partly written, so the connection is closed, and retired before
+        any other request is written.
         """
         op = fields.get("op")
-        message = wire.encode(wire.Control(fields))
+        try:
+            message = wire.encode(wire.Control(fields))
+        except wire.WireError as error:
+            raise NotEncoded(f"freerun could not encode `{op}`: {error}") from None
         with self._lock:
-            if self._gone is not None:
-                raise self._gone
-            if self._is_closing:
-                raise DaemonGone("freerun closed the connection to freerund")
+            self._check_open()
             if waiter is not None:
                 self._waiters[request_id] = waiter
-        if not self._send_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
-            self.forget(request_id)
-            raise TimeoutError(f"freerun could not send `{op}` in time: another request held it")
         try:
-            self._connection.send_bytes_by(message, deadline)
-        except TimeoutError:
+            failure = self._write(message, deadline, op)
+        except NotSent:
             self.forget(request_id)
-            is_stuck = True
-        except (EOFError, OSError) as error:
+            raise
+        if failure is not None:
             self.forget(request_id)
-            if self._is_closing:
-                raise DaemonGone("freerun closed the connection to freerund") from None
-            raise DaemonGone(f"the connection to freerund ended: {error}") from None
-        else:
-            is_stuck = False
+            self.close()
+            raise failure
+
+    def _write(
+        self, message: bytes, deadline: float, op: object
+    ) -> DaemonGone | TimeoutError | None:
+        """Writes `message` under the send lock: None once it is written.
+
+        Raises `NotSent` when it wrote nothing. When the write failed or was not taken in time,
+        retires the connection before releasing the lock, so no request is written after one
+        that may be partly written, and returns the error for the caller to raise.
+        """
+        if not self._send_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise NotSentLate(
+                f"freerun could not send `{op}` in time: another request held the connection"
+            )
+        try:
+            with self._lock:
+                self._check_open()
+            if time.monotonic() >= deadline:
+                raise NotSentLate(f"freerun could not send `{op}` before its deadline")
+            try:
+                self._connection.send_bytes_by(message, deadline)
+            except NotSent:
+                raise
+            except TimeoutError:
+                failure: DaemonGone | TimeoutError = TimeoutError(
+                    f"freerund did not take `{op}` in time"
+                )
+            except (EOFError, OSError) as error:
+                failure = DaemonGone(f"the connection to freerund ended: {error}")
+            else:
+                return None
+            with self._lock:
+                if self._gone is not None:
+                    failure = DaemonGone(str(self._gone))
+                elif self._is_closing:
+                    failure = DaemonGone("freerun closed the connection to freerund")
+            self._retire(DaemonGone("freerun closed the connection to freerund"), is_closing=True)
+            return failure
         finally:
             self._send_lock.release()
-        if is_stuck:
-            if self._is_closing:
-                raise DaemonGone("freerun closed the connection to freerund")
-            self.close()
-            raise TimeoutError(f"freerund did not take `{op}` in time")
+
+    def _check_open(self) -> None:
+        """Raises `NotSentGone` once the connection has ended or is closing; holds `_lock`."""
+        if self._gone is not None:
+            raise NotSentGone(str(self._gone))
+        if self._is_closing:
+            raise NotSentGone("freerun closed the connection to freerund")
 
     def forget(self, request_id: int) -> None:
         """Stops waiting for request `request_id`; a late response is dropped."""

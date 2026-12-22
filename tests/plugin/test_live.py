@@ -189,7 +189,8 @@ def test_a_freerund_that_cannot_be_used_is_never_called_not_recording(tool: str)
     assert "may be recording" in result["error"]
     assert "stop hotkey" in result["error"]
     assert "Tell the user" in result["error"]
-    assert "closing the Hermes process" in result["error"]
+    assert "close the Hermes process" in result["error"]
+    assert "ending freerund.exe in Task Manager stops the recording" in result["error"]
     command = FreerunCommand(fixture.tools, fixture.consent)
     for words in ("stop", "status"):
         shown = command(words, session_id=SESSION, platform="cli")
@@ -197,7 +198,8 @@ def test_a_freerund_that_cannot_be_used_is_never_called_not_recording(tool: str)
             "freerun cannot use freerund: it speaks protocol 2, and this plugin speaks 3. It may "
             "be recording your screen, and freerun cannot tell. Press freerun's stop hotkey "
             "(hotkey_stop, ctrl+alt+shift+x by default) to stop any recording it holds. Closing "
-            "the Hermes process that started the recording also stops it."
+            "the Hermes process that started the recording also stops it. If neither does, end "
+            "freerund.exe in Task Manager, which stops the recording."
         )
 
 

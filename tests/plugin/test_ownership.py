@@ -2,141 +2,26 @@
 
 import json
 import threading
-from collections.abc import Callable
 
 import pytest
-from freerun.plugin import live, wire
-from freerun.plugin.budget import Limits
-from freerun.plugin.command import FreerunCommand
-from freerun.plugin.consent import MAX_ENTRIES, Consent
-from freerun.plugin.daemon import DaemonGone, DaemonRequestError
-from freerun.plugin.live import SESSION_END_MESSAGE, SESSION_END_UNANSWERED, SHARED_NOTE, LiveTools
+from freerun.plugin import live
+from freerun.plugin.consent import MAX_ENTRIES
+from freerun.plugin.daemon import DaemonGone, DaemonRequestError, NotEncoded, NotSentLate
+from freerun.plugin.live import SESSION_END_MESSAGE, SESSION_END_UNANSWERED, SHARED_NOTE
 from freerun.plugin.live_errors import OTHER_OWNER_START, OTHER_OWNER_STOP
-from freerun.plugin.route import RouteTable
 from freerun.plugin.settings import Settings
-from live_fakes import FakeClient, FakeConnection, LocalTurn, approve, read_blob
-
-OWNER = {"conversation_id": "conversation-1", "session_id": "session-1"}
-OTHER = {"conversation_id": "conversation-2", "session_id": "session-2"}
-EVENTS = {"v": 1, "id": 1, "ok": True, "recording_id": "ab", "truncated": False, "events": []}
-METADATA = {"v": 1, "id": 1, "ok": True, "recording_id": "ab", "duration_us": 5_000_000,
-            "span": {"start_us": 0, "end_us": 5_000_000}}  # fmt: skip
-
-
-class Recorder:
-    """freerund's one recording and its owner, as `start`, `stop`, `status` and reads see it.
-
-    The recording stops when the connection that started it ends.
-    """
-
-    def __init__(self) -> None:
-        self.owner: str | None = None
-        self.recording = False
-        self.recording_id = ""
-        self.connection: FakeConnection | None = None
-        self.ids = iter(["ab", "cd", "ef", "gh"])
-        self.user_stop: dict[str, object] | None = None
-
-    def start(self, args: dict[str, object], connection: FakeConnection | None) -> object:
-        if self.recording:
-            if args.get("owner") is not None and args["owner"] != self.owner:
-                return DaemonRequestError("not_owner", "recording ab was started by another owner")
-            return DaemonRequestError("busy", "recording ab is running")
-        self.recording, self.owner = True, args.get("owner")  # type: ignore[assignment]
-        self.recording_id, self.connection = next(self.ids), connection
-        self.user_stop = None
-        return {"v": 1, "id": 1, "ok": True, "recording_id": self.recording_id,
-                "target": "monitor 0"}  # fmt: skip
-
-    def connection_ended(self, connection: FakeConnection) -> None:
-        if self.recording and self.connection is connection:
-            self.recording, self.owner = False, None
-
-    def stop_by_user(self, trigger: str = "hotkey") -> None:
-        """The stop hotkey or two Esc presses, which stop the recording inside freerund."""
-        self.recording, self.owner = False, None
-        self.user_stop = {"recording_id": self.recording_id, "trigger": trigger}
-
-    def stop(self, args: dict[str, object]) -> object:
-        if not self.recording:
-            return DaemonRequestError("not_recording", "no recording is running")
-        named = args.get("recording_id")
-        if named is not None and named != self.recording_id:
-            return DaemonRequestError("recording_changed", f"recording {named} has ended")
-        if args.get("owner") is not None and args["owner"] != self.owner:
-            return DaemonRequestError("not_owner", "recording ab was started by another owner")
-        self.recording, self.owner = False, None
-        return {"v": 1, "id": 1, "ok": True, "recording_id": self.recording_id,
-                "duration_us": 2_000_000}  # fmt: skip
-
-    def status(self, _: dict[str, object]) -> object:
-        if not self.recording:
-            stopped = {} if self.user_stop is None else {"user_stop": self.user_stop}
-            return {"v": 1, "id": 1, "ok": True, "recording": False, **stopped}
-        return {"v": 1, "id": 1, "ok": True, "recording": True, "state": "running",
-                "recording_id": self.recording_id, "target": "monitor 0", "owner": self.owner,
-                "duration_us": 5_000_000, "span": {"start_us": 0, "end_us": 5_000_000}}  # fmt: skip
-
-    def read(self, _: dict[str, object]) -> object:
-        return read_blob(owner=self.owner, recording_id=self.recording_id)
-
-    def mark(self, args: dict[str, object]) -> object:
-        if not self.recording:
-            return DaemonRequestError("not_recording", "no recording is running")
-        return {"v": 1, "id": 1, "ok": True, "recording_id": self.recording_id, "t_us": 1_000,
-                "label": args.get("label")}  # fmt: skip
-
-
-class Process:
-    """One Hermes process: live tools and `/freerun` on a client of the shared recorder."""
-
-    def __init__(
-        self, recorder: Recorder, turn: LocalTurn | None = None, settings: Settings | None = None
-    ) -> None:
-        self.recorder = recorder
-        self.client = FakeClient(
-            {
-                "start": self.start_answer,
-                "stop": recorder.stop,
-                "status": recorder.status,
-                "read": recorder.read,
-                "watch": recorder.read,
-                "mark": recorder.mark,
-                "events": EVENTS,
-                "metadata": METADATA,
-            }
-        )
-        self.client.on_end = recorder.connection_ended
-        self.consent = Consent(turn or LocalTurn())
-        self.attached: list[bool] = []
-
-        def attach(_: Settings, *, may_start: bool = True) -> FakeClient:
-            self.attached.append(may_start)
-            return self.client
-
-        self.tools = LiveTools(
-            settings or Settings(), RouteTable(), Limits(), self.consent, attach=attach
-        )
-        self.command = FreerunCommand(self.tools, self.consent)
-
-    def start_answer(self, args: dict[str, object]) -> object:
-        """The answer freerund gives a start this process sent."""
-        return self.recorder.start(args, self.client.using)
-
-    def approve(self, ids: dict[str, str]) -> None:
-        approve(self.consent, ids["conversation_id"], ids["session_id"])
-
-    def run(self, text: str, session_id: str) -> str:
-        return self.command(text, session_id=session_id, session_key=session_id, platform="cli")
-
-
-def started(recorder: Recorder | None = None) -> Process:
-    """A process whose first conversation started a recording; the second is approved too."""
-    process = Process(recorder or Recorder())
-    process.approve(OWNER)
-    process.approve(OTHER)
-    assert "error" not in json.loads(process.tools.start({}, **OWNER))
-    return process
+from live_fakes import FakeClient, FakeConnection, LocalTurn, approve
+from ownership_fakes import (
+    OTHER,
+    OWNER,
+    Process,
+    Recorder,
+    answered_late,
+    end_session,
+    learn,
+    meanwhile,
+    started,
+)
 
 
 def test_the_conversation_that_starts_a_recording_owns_it_and_may_stop_it() -> None:
@@ -252,12 +137,6 @@ def test_a_released_process_attaches_again_on_its_next_tool_call() -> None:
     assert process.recorder.owner == "conversation-2"
 
 
-def end_session(process: Process, session_id: str) -> None:
-    """Hermes's session hooks for the end of `session_id`, in the order freerun registers them."""
-    process.tools.on_session_finalize(session_id=session_id)
-    process.consent.on_session_finalize(session_id=session_id)
-
-
 def test_a_start_that_meets_the_end_of_its_conversation_never_outlives_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -367,27 +246,6 @@ def test_the_end_of_a_session_never_waits_for_a_first_use_download() -> None:
     starting.join(5)
     assert recorder.recording
     assert recorder.owner == "conversation-1"
-
-
-def meanwhile(
-    recorder_op: Callable[[dict[str, object]], object], then: Callable[[], None]
-) -> Callable[[dict[str, object]], object]:
-    """`recorder_op` that runs `then` after freerund acted on it and before the plugin hears it."""
-    calls: list[None] = []
-
-    def op(args: dict[str, object]) -> object:
-        answer = recorder_op(args)
-        if not calls:
-            calls.append(None)
-            then()
-        return answer
-
-    return op
-
-
-def learn(process: Process) -> None:
-    """Hermes passes conversation-1's id with session-1, so the session's grant moves to it."""
-    process.consent.conversation_of("conversation-1", "session-1")
 
 
 def test_a_grant_that_moves_while_its_start_runs_still_stops_the_recording() -> None:
@@ -508,16 +366,6 @@ def test_a_stop_by_tool_drops_the_record_and_the_client() -> None:
     assert process.client.released
 
 
-def answered_late(answer: Callable[[dict[str, object]], object], error: BaseException) -> object:
-    """`answer` as freerund acts on the request, then `error` as the plugin hears it."""
-
-    def lost(args: dict[str, object]) -> object:
-        answer(args)
-        return error
-
-    return lost
-
-
 @pytest.mark.parametrize(
     "error",
     [TimeoutError("freerund did not answer `start` in time"), DaemonGone("the pipe broke")],
@@ -579,7 +427,8 @@ def test_a_session_end_whose_stop_gets_no_answer_closes_the_connection() -> None
     process.client.answers["status"] = TimeoutError("freerund did not answer `status` in time")
     message = process.tools.on_session_finalize(session_id="session-1")
     assert message == SESSION_END_UNANSWERED.format(
-        stop="freerun's stop hotkey (ctrl+alt+shift+x) stops it."
+        stop="press freerun's stop hotkey (ctrl+alt+shift+x); if the hotkey does nothing, end "
+        "freerund.exe in Task Manager, which stops the recording."
     )
     assert not process.recorder.recording
     assert process.client.ops() == ["start", "stop"]
@@ -690,8 +539,8 @@ def test_an_interrupt_after_a_stop_was_sent_closes_the_connection_and_is_raised_
 
 def test_a_start_that_could_not_be_encoded_leaves_the_connection_open() -> None:
     process = started()
-    process.client.answers["start"] = wire.WireError("control_too_large", "70000 bytes")
-    with pytest.raises(wire.WireError):
+    process.client.answers["start"] = NotEncoded("freerun could not encode `start`: too large")
+    with pytest.raises(NotEncoded):
         process.tools._send(
             process.client, process.client.connection, "start", {}, live.START_TIMEOUT_S
         )
@@ -821,12 +670,19 @@ def test_the_owners_session_end_during_the_commands_stop_sends_no_second_stop() 
 def test_a_start_sent_while_the_owner_stops_by_tool_waits_for_the_stop() -> None:
     process = started()
     results: list[str] = []
+    starts_while_stopping: list[int] = []
     starting = threading.Thread(target=lambda: results.append(process.tools.start({}, **OTHER)))
-    process.client.answers["stop"] = meanwhile(
-        process.recorder.stop, lambda: (starting.start(), starting.join(0.3))
-    )
+
+    def start_meanwhile() -> None:
+        starting.start()
+        starting.join(0.3)
+        starts_while_stopping.append(process.client.ops().count("start"))
+
+    process.client.answers["stop"] = meanwhile(process.recorder.stop, start_meanwhile)
     assert json.loads(process.tools.stop({}, **OWNER))["recording_id"] == "ab"
     starting.join(5)
+    assert starts_while_stopping == [1]
+    assert process.client.ops()[-2:] == ["stop", "start"]
     assert "error" not in json.loads(results[0])
     assert process.recorder.owner == "conversation-2"
     assert process.tools.on_session_finalize(session_id="session-1") is None
@@ -870,3 +726,257 @@ def test_with_the_stop_hotkey_off_the_advice_names_another_way_to_stop() -> None
     assert "stop hotkey is off" in shown
     assert "end freerund.exe in Task Manager" in shown
     assert not process.recorder.recording
+
+
+def test_an_interrupt_after_a_start_was_answered_before_its_record_commits_stops_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = Process(Recorder())
+    process.approve(OWNER)
+    process.approve(OTHER)
+
+    def interrupted(*_: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(process.tools._ownership, "commit", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        process.tools.start({}, **OWNER)
+    assert process.client.ops() == ["start"]
+    assert not process.recorder.recording
+    assert process.client.connection.is_gone
+    assert not process.tools._ownership.is_held()
+    assert not process.tools._ownership.answers_to("conversation-1")
+    monkeypatch.undo()
+    assert "error" not in json.loads(process.tools.start({}, **OTHER))
+    assert process.recorder.owner == "conversation-2"
+
+
+def test_a_start_that_was_never_sent_leaves_the_connection_and_the_recording() -> None:
+    process = started()
+    process.client.answers["start"] = NotSentLate("freerun could not send `start` in time")
+    failed = json.loads(process.tools.start({}, **OTHER))
+    assert failed["code"] == "timeout"
+    assert "freerund never received `start`" in failed["error"]
+    assert not process.client.connection.is_gone
+    assert process.recorder.recording
+    assert process.tools._ownership.is_held()
+    assert not process.tools._ownership.answers_to("conversation-2")
+
+
+def test_a_stop_that_was_never_sent_leaves_the_connection_and_the_recording() -> None:
+    process = started()
+    process.client.answers["stop"] = NotSentLate("freerun could not send `stop` in time")
+    failed = json.loads(process.tools.stop({}, **OWNER))
+    assert failed["code"] == "timeout"
+    assert not process.client.connection.is_gone
+    assert process.recorder.recording
+    assert process.tools._ownership.is_held()
+
+
+def test_a_session_end_whose_stop_was_never_sent_closes_the_connection() -> None:
+    process = started()
+    process.client.answers["stop"] = NotSentLate("freerun could not send `stop` in time")
+    message = process.tools.on_session_finalize(session_id="session-1")
+    assert message is not None and message.startswith("freerun cannot tell")
+    assert not process.recorder.recording
+    assert process.client.released
+
+
+def test_a_start_on_a_connection_that_ended_before_it_was_sent_says_freerund_is_gone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = started()
+    process.recorder.stop_by_user()
+    reserve = process.consent.reserve_start
+
+    def reserve_as_freerund_exits(conversation_id: str, session_id: str) -> str | None:
+        process.client.lose_connection()
+        return reserve(conversation_id, session_id)
+
+    monkeypatch.setattr(process.consent, "reserve_start", reserve_as_freerund_exits)
+    failed = json.loads(process.tools.start({}, **OTHER))
+    assert failed["code"] == "daemon_gone"
+    assert "freerund never received `start`" in failed["error"]
+    assert process.client.ops() == ["start"]
+    assert not process.tools._ownership.answers_to("conversation-2")
+
+
+CUSTOM_HOTKEY = Settings.from_mapping({"hotkey_stop": "ctrl+alt+f9"})
+CUSTOM_ADVICE = (
+    "press freerun's stop hotkey (ctrl+alt+f9); if the hotkey does nothing, end freerund.exe in "
+    "Task Manager, which stops the recording."
+)
+
+
+def started_with_custom_hotkey() -> Process:
+    process = Process(Recorder(), settings=CUSTOM_HOTKEY)
+    process.approve(OWNER)
+    assert "error" not in json.loads(process.tools.start({}, **OWNER))
+    process.client.answers["stop"] = TimeoutError("freerund did not answer `stop` in time")
+    return process
+
+
+def test_every_unknown_outcome_names_the_configured_hotkey_and_task_manager() -> None:
+    process = Process(Recorder(), settings=CUSTOM_HOTKEY)
+    process.approve(OWNER)
+    process.client.answers["start"] = answered_late(process.start_answer, TimeoutError("late"))
+    assert json.loads(process.tools.start({}, **OWNER))["error"].endswith(CUSTOM_ADVICE)
+    process = Process(Recorder(), settings=CUSTOM_HOTKEY)
+    process.approve(OWNER)
+    process.client.answers["start"] = answered_late(process.start_answer, TimeoutError("late"))
+    assert process.run("start", "session-1").endswith(CUSTOM_ADVICE)
+    process = started_with_custom_hotkey()
+    assert json.loads(process.tools.stop({}, **OWNER))["error"].endswith(CUSTOM_ADVICE)
+    assert started_with_custom_hotkey().run("stop", "session-9").endswith(CUSTOM_ADVICE)
+    process = started_with_custom_hotkey()
+    shown = process.tools.on_session_finalize(session_id="session-1")
+    assert shown == SESSION_END_UNANSWERED.format(stop=CUSTOM_ADVICE)
+
+
+def test_a_lost_answer_to_a_stop_of_another_processs_recording_claims_nothing_it_cannot_know() -> (
+    None
+):
+    recorder = Recorder()
+    started(recorder)
+    elsewhere = Process(recorder)
+    elsewhere.client.answers["stop"] = answered_late(recorder.stop, TimeoutError("late"))
+    shown = elsewhere.run("stop", "session-9")
+    assert not recorder.recording
+    assert "keeps running" not in shown
+    assert "may have stopped the recording before the answer was lost" in shown
+    assert "it does not stop a recording another process started" in shown
+    elsewhere = Process(recorder)
+    elsewhere.approve(OWNER)
+    elsewhere.client.answers["stop"] = TimeoutError("late")
+    failed = json.loads(elsewhere.tools.stop({}, **OWNER))["error"]
+    assert "keeps running" not in failed
+    assert "freerund may have stopped it before the answer was lost" in failed
+
+
+def test_a_status_answered_before_a_later_start_commits_keeps_the_later_record() -> None:
+    process = started()
+
+    def stop_and_start_again() -> None:
+        process.recorder.stop_by_user()
+        assert "error" not in json.loads(process.tools.start({}, **OWNER))
+
+    # freerund answers `status` with recording "ab"; before the plugin hears it, the user stops
+    # "ab" and this process starts "cd", whose record is the held one when the answer arrives.
+    process.client.answers["status"] = meanwhile(process.recorder.status, stop_and_start_again)
+    assert json.loads(process.tools.status({}, **OTHER))["recording_id"] == "ab"
+    assert process.recorder.recording_id == "cd"
+    assert process.tools._ownership.is_held()
+    assert not process.client.released
+    assert process.tools.on_session_finalize(session_id="session-1") == SESSION_END_MESSAGE
+    assert not process.recorder.recording
+
+
+def test_a_refusal_that_names_an_earlier_recording_keeps_the_record() -> None:
+    process = started()
+    process.recorder.stop_by_user()
+    assert "error" not in json.loads(process.tools.start({}, **OWNER))
+    assert process.recorder.recording_id == "cd"
+    process.client.answers["events"] = DaemonRequestError(
+        "recording_changed", "recording ab has ended; recording cd runs now"
+    )
+    # A read that began with "ab" asks for its events; freerund says "ab" is gone.
+    events, notes = process.tools._events(0, 1_000_000, "ab")
+    assert events == ()
+    assert notes
+    assert process.tools._ownership.is_held()
+    assert not process.client.released
+    assert process.recorder.recording
+
+
+def test_a_refusal_that_names_the_records_recording_drops_the_record() -> None:
+    process = started()
+    process.recorder.stop_by_user()
+    process.client.answers["events"] = DaemonRequestError(
+        "recording_changed", "recording ab has ended; recording zz runs now"
+    )
+    events, notes = process.tools._events(0, 1_000_000, "ab")
+    assert events == ()
+    assert notes
+    assert not process.tools._ownership.is_held()
+    assert process.client.released
+
+
+def test_the_owners_stop_is_sent_again_by_owner_when_its_record_names_an_ended_recording() -> None:
+    recorder = Recorder()
+    process = Process(recorder)
+    approve(process.consent, "", "session-1")
+    process.approve(OTHER)
+    process.tools.start({}, session_id="session-1")
+    learn(process)
+    assert Process(recorder).run("stop", "session-9") == "freerun stopped recording after 2.0 s."
+    resumed = Process(recorder)
+    resumed.approve(OWNER)
+    assert "error" not in json.loads(resumed.tools.start({}, **OWNER))
+    # The stop is the first request this process sends since its recording was replaced.
+    assert json.loads(process.tools.stop({}, **OWNER))["recording_id"] == "cd"
+    assert [args for op, args in process.client.requests if op == "stop"] == [
+        {"owner": "session-1", "recording_id": "ab"},
+        {"owner": "conversation-1"},
+    ]
+    assert not recorder.recording
+    assert not process.tools._ownership.is_held()
+
+
+def test_a_watch_of_another_recording_drops_the_record() -> None:
+    recorder = Recorder()
+    process = started(recorder)
+    assert Process(recorder).run("stop", "session-9") == "freerun stopped recording after 2.0 s."
+    other = Process(recorder)
+    other.approve(OTHER)
+    assert "error" not in json.loads(other.tools.start({}, **OTHER))
+    assert process.tools._ownership.is_held()
+    result = process.tools.watch({"seconds": 1}, **OWNER)
+    assert isinstance(result, dict), result
+    assert not process.tools._ownership.is_held()
+    assert process.client.released
+    assert recorder.recording
+    assert recorder.recording_id == "cd"
+
+
+def test_a_watch_refused_for_no_recording_drops_the_record() -> None:
+    process = started()
+    process.recorder.stop_by_user()
+    process.client.answers["watch"] = DaemonRequestError("not_recording", "no recording is running")
+    assert json.loads(process.tools.watch({"seconds": 1}, **OWNER))["code"] == "not_recording"
+    assert not process.tools._ownership.is_held()
+    assert process.client.released
+
+
+@pytest.mark.parametrize("op", ["mark", "event", "metadata", "events"])
+def test_an_answer_naming_another_recording_drops_the_record(op: str) -> None:
+    recorder = Recorder()
+    process = started(recorder)
+    assert Process(recorder).run("stop", "session-9") == "freerun stopped recording after 2.0 s."
+    other = Process(recorder)
+    other.approve(OTHER)
+    assert "error" not in json.loads(other.tools.start({}, **OTHER))
+    assert process.tools._ownership.is_held()
+    process.client.answers[op] = {"v": 1, "id": 1, "ok": True, "recording_id": "cd", "t_us": 1}
+    answer = process.tools.request(op, {}, 5.0)
+    assert isinstance(answer, dict)
+    assert answer["recording_id"] == "cd"
+    assert not process.tools._ownership.is_held()
+    assert process.client.released
+    assert recorder.recording
+    assert recorder.recording_id == "cd"
+
+
+def test_a_session_end_whose_stop_was_never_sent_stops_the_recording_while_a_read_runs() -> None:
+    process = started()
+    process.client.held = frozenset({"watch"})
+    watching = threading.Thread(target=process.tools.watch, args=({"seconds": 1},), kwargs=OTHER)
+    watching.start()
+    assert process.client.submitted.wait(5)
+    process.client.answers["stop"] = NotSentLate("freerun could not send `stop` in time")
+    assert process.tools.on_session_finalize(session_id="session-1") is not None
+    assert not process.recorder.recording
+    assert not process.client.released
+    for pending in process.client.pending.values():
+        pending.released.set()
+    watching.join(5)
+    assert process.client.released
