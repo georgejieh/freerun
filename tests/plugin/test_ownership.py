@@ -4,9 +4,9 @@ import json
 import threading
 
 import pytest
-from freerun.plugin import live, wire
+from freerun.plugin import live
 from freerun.plugin.consent import MAX_ENTRIES
-from freerun.plugin.daemon import DaemonGone
+from freerun.plugin.daemon import DaemonGone, NotEncoded, NotSentLate
 from freerun.plugin.live import SESSION_END_MESSAGE, SESSION_END_UNANSWERED, SHARED_NOTE
 from freerun.plugin.live_errors import OTHER_OWNER_START, OTHER_OWNER_STOP
 from freerun.plugin.settings import Settings
@@ -538,8 +538,8 @@ def test_an_interrupt_after_a_stop_was_sent_closes_the_connection_and_is_raised_
 
 def test_a_start_that_could_not_be_encoded_leaves_the_connection_open() -> None:
     process = started()
-    process.client.answers["start"] = wire.WireError("control_too_large", "70000 bytes")
-    with pytest.raises(wire.WireError):
+    process.client.answers["start"] = NotEncoded("freerun could not encode `start`: too large")
+    with pytest.raises(NotEncoded):
         process.tools._send(
             process.client, process.client.connection, "start", {}, live.START_TIMEOUT_S
         )
@@ -741,3 +741,53 @@ def test_an_interrupt_after_a_start_was_answered_before_its_record_commits_stops
     monkeypatch.undo()
     assert "error" not in json.loads(process.tools.start({}, **OTHER))
     assert process.recorder.owner == "conversation-2"
+
+
+def test_a_start_that_was_never_sent_leaves_the_connection_and_the_recording() -> None:
+    process = started()
+    process.client.answers["start"] = NotSentLate("freerun could not send `start` in time")
+    failed = json.loads(process.tools.start({}, **OTHER))
+    assert failed["code"] == "timeout"
+    assert "freerund never received `start`" in failed["error"]
+    assert not process.client.connection.is_gone
+    assert process.recorder.recording
+    assert process.tools._ownership.is_held()
+    assert not process.tools._ownership.answers_to("conversation-2")
+
+
+def test_a_stop_that_was_never_sent_leaves_the_connection_and_the_recording() -> None:
+    process = started()
+    process.client.answers["stop"] = NotSentLate("freerun could not send `stop` in time")
+    failed = json.loads(process.tools.stop({}, **OWNER))
+    assert failed["code"] == "timeout"
+    assert not process.client.connection.is_gone
+    assert process.recorder.recording
+    assert process.tools._ownership.is_held()
+
+
+def test_a_session_end_whose_stop_was_never_sent_closes_the_connection() -> None:
+    process = started()
+    process.client.answers["stop"] = NotSentLate("freerun could not send `stop` in time")
+    message = process.tools.on_session_finalize(session_id="session-1")
+    assert message is not None and message.startswith("freerun cannot tell")
+    assert not process.recorder.recording
+    assert process.client.released
+
+
+def test_a_start_on_a_connection_that_ended_before_it_was_sent_says_freerund_is_gone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = started()
+    process.recorder.stop_by_user()
+    reserve = process.consent.reserve_start
+
+    def reserve_as_freerund_exits(conversation_id: str, session_id: str) -> str | None:
+        process.client.lose_connection()
+        return reserve(conversation_id, session_id)
+
+    monkeypatch.setattr(process.consent, "reserve_start", reserve_as_freerund_exits)
+    failed = json.loads(process.tools.start({}, **OTHER))
+    assert failed["code"] == "daemon_gone"
+    assert "freerund never received `start`" in failed["error"]
+    assert process.client.ops() == ["start"]
+    assert not process.tools._ownership.answers_to("conversation-2")

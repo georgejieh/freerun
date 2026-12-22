@@ -47,6 +47,22 @@ class DaemonGone(DaemonError):  # noqa: N818 (the name says what happened)
     """The connection to freerund ended, or there was no daemon at the endpoint."""
 
 
+class NotSent(DaemonError):  # noqa: N818 (the name says what happened)
+    """freerun wrote no part of a request, so freerund never saw it."""
+
+
+class NotSentGone(NotSent, DaemonGone):
+    """The connection had ended or was closing before the request was written."""
+
+
+class NotSentLate(NotSent, TimeoutError):  # noqa: N818 (the name says what happened)
+    """The request's deadline passed before it could be written."""
+
+
+class NotEncoded(NotSent):
+    """The request breaks the wire format, so it could not be written."""
+
+
 class DaemonRefused(DaemonError):  # noqa: N818 (the name says what happened)
     """The endpoint did not prove it holds the key, so nothing was sent to it."""
 
@@ -70,7 +86,8 @@ class Connection(Protocol):
         """Writes one whole message by `deadline`, a `time.monotonic` time.
 
         Raises `TimeoutError` when the other end has not taken it by then; part of it may have
-        been written, so the connection must be closed.
+        been written, so the connection must be closed. Raises `NotSent` when nothing was
+        written.
         """
         ...
 
@@ -224,16 +241,20 @@ class Pipe:
 
     Reads go through the `PipeConnection` it wraps. `send_bytes_by` writes with an overlapped
     `WriteFile` and cancels the write when the deadline passes, since `PipeConnection` waits
-    for a write without limit. `close` cancels a write in progress and waits for it to finish
-    before the handle is closed, so no write uses a closed handle.
+    for a write without limit. A write is issued and published under the same lock `close`
+    takes to mark the pipe closing, so `close` either sees the write and cancels it, or comes
+    first and the write is refused. `close` then waits for a write in progress to finish before
+    the handle is closed, so no write uses a closed handle.
     """
 
     def __init__(self, connection: Handle) -> None:
         self._connection = connection
         # Held while a write runs; `close` takes it before closing the handle.
         self._write_lock = threading.Lock()
+        # Guards the fields below.
         self._lock = threading.Lock()
         self._writing: object | None = None
+        self._is_closing = False
 
     def poll(self, timeout: float = 0.0) -> bool:
         """Whether a message can be read, waiting up to `timeout` seconds."""
@@ -249,13 +270,18 @@ class Pipe:
             self._connection.send_bytes(buf)
 
     def send_bytes_by(self, buf: bytes, deadline: float) -> None:
-        """Writes one whole message by `deadline`; see `Connection.send_bytes_by`."""
+        """Writes one whole message by `deadline`; see `Connection.send_bytes_by`.
+
+        Raises `NotSentGone` when the pipe is closing, before anything is written.
+        """
         import _winapi  # noqa: PLC0415
 
         with self._write_lock:
-            handle = self._connection.fileno()
-            overlapped, error = _winapi.WriteFile(handle, buf, overlapped=True)
             with self._lock:
+                if self._is_closing:
+                    raise NotSentGone("freerun closed the connection to freerund")
+                handle = self._connection.fileno()
+                overlapped, error = _winapi.WriteFile(handle, buf, overlapped=True)
                 self._writing = overlapped
             try:
                 if error == _winapi.ERROR_IO_PENDING:
@@ -274,13 +300,18 @@ class Pipe:
             raise BrokenPipeError(f"the pipe took {written} of {len(buf)} bytes")
 
     def close(self) -> None:
-        """Cancels a write in progress, waits for it to end, and closes the handle."""
-        with self._lock:
-            writing = self._writing
-        if writing is not None:
-            writing.cancel()  # type: ignore[attr-defined]
-        with self._write_lock:
-            self._connection.close()
+        """Refuses later writes, cancels a write in progress, and closes the handle once it ends.
+
+        The handle is closed even when the cancel fails.
+        """
+        try:
+            with self._lock:
+                self._is_closing = True
+                if self._writing is not None:
+                    self._writing.cancel()  # type: ignore[attr-defined]
+        finally:
+            with self._write_lock:
+                self._connection.close()
 
 
 def call(connection: Connection, fields: dict[str, object], deadline: float) -> dict[str, object]:

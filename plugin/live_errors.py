@@ -12,6 +12,8 @@ from .daemon import (
     DaemonRequestError,
     DaemonUnreachable,
     DaemonUnsupported,
+    NotEncoded,
+    NotSent,
 )
 from .live_result import in_seconds
 from .settings import Settings
@@ -132,6 +134,8 @@ def daemon_failure(
         logger.warning("freerun %s: %s", op, error)
         message = OUTCOME_UNKNOWN[error.op].format(cause=error.cause, stop=stop_advice(hotkey))
         return tool_error(message, "outcome_unknown")
+    if isinstance(error, NotSent):
+        return tool_error(*not_sent_message(error, op))
     message, code = failure_message(error, op)
     reason = unusable_reason(error)
     return tool_error(message, code, **({} if reason is None else {"reason": reason}))
@@ -166,6 +170,14 @@ def failure_message(error: DaemonError | TimeoutError, op: str) -> tuple[str, st
     if isinstance(error, DaemonGone):
         return f"{error}; try again.", "daemon_gone"
     return str(error), "daemon_failed"
+
+
+def not_sent_message(error: NotSent, op: str) -> tuple[str, str]:
+    """What the model reads, and the code, for `op` when freerun sent none of it."""
+    if isinstance(error, NotEncoded):
+        return f"{error}. Change the arguments that cannot be sent.", "bad_request"
+    code = "daemon_gone" if isinstance(error, DaemonGone) else "timeout"
+    return f"{error}. freerund never received `{op}`; try again.", code
 
 
 def request_error_message(error: DaemonRequestError, op: str) -> str:

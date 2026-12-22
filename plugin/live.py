@@ -22,7 +22,6 @@ import threading
 from collections.abc import Callable, Iterator, Mapping
 from typing import cast
 
-from . import wire
 from .budget import Limits
 from .consent import CONSENT_REQUIRED, Consent, refusal_error, remember
 from .daemon import (
@@ -32,6 +31,8 @@ from .daemon import (
     DaemonGone,
     DaemonNotRunning,
     DaemonRequestError,
+    NotSent,
+    NotSentGone,
     PendingRequest,
 )
 from .handlers import FileTools, error_result
@@ -244,7 +245,7 @@ class LiveTools:
         try:
             started = self._send(client, connection, "start", fields, START_TIMEOUT_S)
             self._ownership.commit(text_or_none(started.get("recording_id")), connection)
-        except (DaemonRequestError, wire.WireError):
+        except (DaemonRequestError, NotSent):
             self._ownership.roll_back()
             raise
         except BaseException:
@@ -267,18 +268,18 @@ class LiveTools:
         freerund stops the recording a connection started once it sees the connection end, so
         whatever the request did, no recording of this process outlives it while freerund
         responds, and the owner record of a recording on it goes with it. Any other exit before
-        an answer, such as an interrupt, closes the connection too and is raised again; only a
-        request that could not be encoded, so was never sent, leaves it open. A request never
-        reconnects, so it never waits for a reconnect.
+        an answer, such as an interrupt, closes the connection too and is raised again. Only a
+        request known never to have been sent, `NotSent`, leaves it open, since freerund never
+        saw it. A request never reconnects, so it never waits for a reconnect.
         """
         if connection.is_gone:
-            raise DaemonGone("the connection to freerund ended")
+            raise NotSentGone("the connection to freerund ended")
         try:
             answer = client.request(
                 op, fields, timeout_s=timeout_s, may_start=False, connection=connection
             )
             return report(answer)
-        except (DaemonRequestError, wire.WireError):
+        except (DaemonRequestError, NotSent):
             raise
         except FAILURES as error:
             client.close(connection)
@@ -598,8 +599,9 @@ class LiveTools:
     def _stop_ended(self, client: DaemonClient, record: Record) -> str | None:
         """Stop `record`'s recording on the connection that started it: the line for the user.
 
-        A refusal means the recording is gone, so nothing is shown. The caller holds
-        `_lifetime`.
+        A refusal means the recording is gone, so nothing is shown. A stop that was never sent
+        closes the connection here, since that is what stops the recording now. The caller
+        holds `_lifetime`.
         """
         connection = cast(Channel, record.connection)
         try:
@@ -607,6 +609,8 @@ class LiveTools:
         except DaemonRequestError:
             return None
         except FAILURES as error:
+            if isinstance(error, NotSent):
+                client.close(connection)
             logger.warning(
                 "freerund did not answer the stop of a conversation that ended, so freerun closed "
                 "the connection: %s",

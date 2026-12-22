@@ -97,16 +97,25 @@ def encode(message: Control | Chunk) -> bytes:
     """The bytes of one message: canonical JSON for a control message, header and data for a chunk.
 
     Canonical JSON has sorted keys, no spaces, UTF-8 text without escapes for non-ASCII
-    characters, and no trailing newline, so both implementations produce the same bytes.
+    characters, and no trailing newline, so both implementations produce the same bytes. Raises
+    `WireError` for a message that breaks the format: one too large, or fields that are not
+    JSON, such as text that is not valid Unicode.
     """
     if isinstance(message, Chunk):
         if len(message.data) > MAX_CHUNK_DATA_BYTES:
             raise WireError("chunk_too_large", f"{len(message.data)} bytes of chunk data")
         header = _CHUNK_HEADER.pack(_CHUNK_MARKER, message.id, message.sequence, 0)
         return header + message.data
-    encoded = json.dumps(
-        message.fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
+    try:
+        encoded = json.dumps(
+            message.fields,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise WireError("bad_control", f"not UTF-8 JSON ({error})") from None
     if len(encoded) > MAX_CONTROL_BYTES:
         raise WireError("control_too_large", f"{len(encoded)} bytes of control message")
     return encoded
