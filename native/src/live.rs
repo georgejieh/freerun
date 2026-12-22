@@ -14,7 +14,7 @@ pub mod recording;
 pub mod workers;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use self::args::{StartArgs, TargetSpec};
 use self::controls::{StopSlot, UserStop};
@@ -45,6 +45,8 @@ pub struct Live {
     /// The recording stopped because the connection that started it ended, until the next
     /// start.
     owner_left: Mutex<Option<String>>,
+    /// The newest recording started, so a start waits until its threads have stopped.
+    newest: Mutex<Weak<Recording>>,
     reads: Arc<AtomicUsize>,
 }
 
@@ -76,6 +78,7 @@ impl Live {
             started_on: Mutex::new(None),
             last_user_stop: Arc::new(Mutex::new(None)),
             owner_left: Mutex::new(None),
+            newest: Mutex::new(Weak::new()),
             reads: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -118,8 +121,10 @@ impl Live {
     }
 
     /// Starts a recording owned by `args.owner`. While one runs it answers `not_owner` when the
-    /// start names an owner other than the running recording's, and `busy` otherwise. The lock
-    /// is held while it starts, so two starts never race. When the platform watches the user's
+    /// start names an owner other than the running recording's, and `busy` otherwise; it also
+    /// answers `busy` while the last recording is still stopping, so the threads, hotkeys and
+    /// indicator of two recordings never overlap. The lock is held while it starts, so two
+    /// starts never race. When the platform watches the user's
     /// input, a controls thread turns it into marks, events and stops.
     pub fn start(&self, args: &StartArgs) -> Result<Arc<Recording>, Failure> {
         self.start_on(args, None)
@@ -158,11 +163,23 @@ impl Live {
             };
             return Err(Failure::new(ErrorCode::Busy, message));
         }
+        let mut newest = self.newest.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(stopping) = newest.upgrade().filter(|last| !last.has_stopped()) {
+            return Err(Failure::new(
+                ErrorCode::Busy,
+                format!(
+                    "recording {} is still stopping; try again in a moment",
+                    stopping.id
+                ),
+            ));
+        }
         let started = match args.target {
             TargetSpec::TestPattern => pattern::PatternBackend.start(args)?,
             _ => self.backend.start(args)?,
         };
         let recording = Arc::new(started.owned_by(args.owner.clone()));
+        *newest = Arc::downgrade(&recording);
+        drop(newest);
         *held = Some(Arc::clone(&recording));
         *self
             .started_on

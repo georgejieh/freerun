@@ -1,6 +1,7 @@
 //! A live recording: what it captures, its hot tier, audio rings and timeline on one clock, its
 //! decode workers, and the reports `status` and `metadata` give about it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -126,6 +127,10 @@ pub struct Recording {
     /// When it ended, on its clock: when it was stopped, or when capture ended by itself.
     ended_us: OnceLock<u64>,
     media: Mutex<Option<Box<dyn LiveMedia>>>,
+    /// Held while the recording's threads stop, so every stop returns only once they have.
+    stopping: Mutex<()>,
+    /// Set once its threads have stopped.
+    has_stopped: AtomicBool,
 }
 
 impl std::fmt::Debug for Recording {
@@ -165,6 +170,8 @@ impl Recording {
             owner: None,
             ended_us: OnceLock::new(),
             media: Mutex::new(Some(parts.media)),
+            stopping: Mutex::new(()),
+            has_stopped: AtomicBool::new(false),
         })
     }
 
@@ -224,18 +231,27 @@ impl Recording {
         self.end_at(self.clock.now_us())
     }
 
+    /// Whether its threads have stopped: capture, audio, the encoder and the controls.
+    pub fn has_stopped(&self) -> bool {
+        self.has_stopped.load(Ordering::Acquire)
+    }
+
     /// Ends the recording at `t_us`, unless it ended before: reads end there, and capture,
-    /// audio and the controls stop.
+    /// audio and the controls stop. Returns once they have, also when another end is stopping
+    /// them.
     fn end_at(&self, t_us: u64) -> Result<(), String> {
         // The first end stands; a stop after capture ended keeps the time capture ended.
         let _ = self.ended_us.set(t_us);
         self.timeline.notify();
+        let _stopping = self.stopping.lock().unwrap_or_else(PoisonError::into_inner);
         let media = self
             .media
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        media.map_or(Ok(()), LiveMedia::stop)
+        let stopped = media.map_or(Ok(()), LiveMedia::stop);
+        self.has_stopped.store(true, Ordering::Release);
+        stopped
     }
 
     /// The ring of `audio_source`, if the recording captures it.
