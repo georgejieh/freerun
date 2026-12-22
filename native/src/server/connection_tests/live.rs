@@ -438,6 +438,27 @@ fn a_client_that_stops_reading_frees_its_read_slots_after_the_write_limit() {
 }
 
 #[test]
+fn an_owner_that_stops_reading_loses_its_connection_and_its_recording() {
+    let owner = TestClient::handshake(TestClient::connect_with(|daemon| {
+        daemon.with_write_limit(Duration::from_millis(300))
+    }));
+    let start = owner.request(
+        1,
+        "start",
+        json!({"target": "test_pattern", "audio_sources": [], "fps": 30}),
+    );
+    assert_eq!(start["ok"], true, "{start:?}");
+    let other = owner.another();
+    owner.stall();
+    owner.send_json(json!({"v": 1, "id": 2, "op": "status"}));
+    wait_until_stopped(&other);
+    assert_eq!(
+        other.request(3, "status", json!({}))["owner_left"],
+        json!({"recording_id": start["recording_id"]})
+    );
+}
+
+#[test]
 fn another_client_leaving_keeps_the_recording() {
     let owner = recording();
     let mut other = owner.another();
