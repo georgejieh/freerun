@@ -718,3 +718,26 @@ def test_with_the_stop_hotkey_off_the_advice_names_another_way_to_stop() -> None
     assert "stop hotkey is off" in shown
     assert "end freerund.exe in Task Manager" in shown
     assert not process.recorder.recording
+
+
+def test_an_interrupt_after_a_start_was_answered_before_its_record_commits_stops_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = Process(Recorder())
+    process.approve(OWNER)
+    process.approve(OTHER)
+
+    def interrupted(*_: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(process.tools._ownership, "commit", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        process.tools.start({}, **OWNER)
+    assert process.client.ops() == ["start"]
+    assert not process.recorder.recording
+    assert process.client.connection.is_gone
+    assert not process.tools._ownership.is_held()
+    assert not process.tools._ownership.answers_to("conversation-1")
+    monkeypatch.undo()
+    assert "error" not in json.loads(process.tools.start({}, **OTHER))
+    assert process.recorder.owner == "conversation-2"

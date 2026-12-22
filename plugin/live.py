@@ -236,15 +236,21 @@ class LiveTools:
     ) -> dict[str, object]:
         """Send `start` on `connection` with the owner record reserved: the answer.
 
-        The answer commits the record; a refusal or no answer at all rolls it back. The caller
+        The answer commits the record; a refusal or no answer at all rolls it back. Any other
+        exit before the record is committed, such as an interrupt just after the answer, closes
+        `connection` too, so a recording it started never runs without a record. The caller
         holds `_lifetime`.
         """
         try:
             started = self._send(client, connection, "start", fields, START_TIMEOUT_S)
-        except BaseException:
+            self._ownership.commit(text_or_none(started.get("recording_id")), connection)
+        except (DaemonRequestError, wire.WireError):
             self._ownership.roll_back()
             raise
-        self._ownership.commit(text_or_none(started.get("recording_id")), connection)
+        except BaseException:
+            client.close(connection)
+            self._ownership.roll_back()
+            raise
         return started
 
     def _send(
