@@ -216,6 +216,35 @@ pub fn monitors() -> windows::core::Result<Vec<Monitor>> {
     Ok(monitors)
 }
 
+/// Where the monitor named `device_name` lies on the desktop now, or `None` when it is not
+/// attached or the monitors cannot be listed. It is read from DXGI, as `monitors` reads it,
+/// so it is in physical pixels whatever the process's DPI awareness.
+pub fn monitor_rect(device_name: &str) -> Option<RECT> {
+    // SAFETY: the factory and the objects it lists are released when dropped.
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    // SAFETY: each call lists one adapter or output, or fails past the last one.
+    for adapter in (0..).map_while(|index| unsafe { factory.EnumAdapters1(index) }.ok()) {
+        // SAFETY: as above.
+        for output in (0..).map_while(|index| unsafe { adapter.EnumOutputs(index) }.ok()) {
+            // SAFETY: GetDesc only reads the live output.
+            let Ok(description) = (unsafe { output.GetDesc() }) else {
+                continue;
+            };
+            let name_length = description
+                .DeviceName
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(description.DeviceName.len());
+            if description.AttachedToDesktop.as_bool()
+                && String::from_utf16_lossy(&description.DeviceName[..name_length]) == device_name
+            {
+                return Some(description.DesktopCoordinates);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

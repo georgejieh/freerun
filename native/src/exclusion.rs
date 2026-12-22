@@ -154,6 +154,41 @@ pub fn picture_rect(window: DesktopRect, monitor: DesktopRect, picture: Size) ->
     })
 }
 
+/// The pixels to black out in a picture of `picture` size that shows `monitor`, for excluded
+/// windows whose frames lie at `windows` on the desktop, written to `rects`. When the monitor's
+/// place is not known, or its size differs from the picture's, as for a picture taken just
+/// before or after a resolution change, where the windows lie in the picture cannot be told,
+/// and the whole picture is blacked out.
+pub fn blackout_rects(
+    windows: &[DesktopRect],
+    monitor: Option<DesktopRect>,
+    picture: Size,
+    rects: &mut Vec<Rect>,
+) {
+    rects.clear();
+    if picture.width == 0 || picture.height == 0 {
+        return;
+    }
+    let agrees = monitor.filter(|monitor| {
+        i64::from(monitor.right) - i64::from(monitor.left) == i64::from(picture.width)
+            && i64::from(monitor.bottom) - i64::from(monitor.top) == i64::from(picture.height)
+    });
+    let Some(monitor) = agrees else {
+        rects.push(Rect {
+            left: 0,
+            top: 0,
+            width: picture.width,
+            height: picture.height,
+        });
+        return;
+    };
+    rects.extend(
+        windows
+            .iter()
+            .filter_map(|&window| picture_rect(window, monitor, picture)),
+    );
+}
+
 /// `rect`, a rectangle of a picture of `source` size, in the pixels of `target`, the rectangle
 /// of an output picture the source is scaled into. It is rounded outward, widened by `margin`
 /// output pixels on each side, so the scaler's filter carries none of its pixels past the
@@ -300,6 +335,58 @@ mod tests {
             picture_rect(desktop(101, 101, 301, 303), monitor, picture),
             Some(rect(50, 50, 101, 102))
         );
+    }
+
+    #[test]
+    fn blackout_maps_each_window_while_the_monitor_matches_the_picture() {
+        let windows = [desktop(2020, 100, 2420, 400), desktop(0, 0, 500, 500)];
+        let mut rects = Vec::new();
+        blackout_rects(
+            &windows,
+            Some(desktop(1920, 0, 3840, 1080)),
+            Size::new(1920, 1080),
+            &mut rects,
+        );
+        assert_eq!(rects, [rect(100, 100, 400, 300)]);
+    }
+
+    #[test]
+    fn blackout_follows_a_monitor_that_moved() {
+        // The monitor moved from the right of the primary to its left; the window moved with
+        // it, so the old place would black out nothing.
+        let window = [desktop(-1820, 100, -1420, 400)];
+        let mut rects = Vec::new();
+        blackout_rects(
+            &window,
+            Some(desktop(1920, 0, 3840, 1080)),
+            Size::new(1920, 1080),
+            &mut rects,
+        );
+        assert!(rects.is_empty());
+        blackout_rects(
+            &window,
+            Some(desktop(-1920, 0, 0, 1080)),
+            Size::new(1920, 1080),
+            &mut rects,
+        );
+        assert_eq!(rects, [rect(100, 100, 400, 300)]);
+    }
+
+    #[test]
+    fn blackout_covers_a_picture_whose_size_the_monitor_does_not_have() {
+        let window = [desktop(100, 100, 200, 200)];
+        let mut rects = Vec::new();
+        blackout_rects(
+            &window,
+            Some(desktop(0, 0, 1920, 1080)),
+            Size::new(2560, 1440),
+            &mut rects,
+        );
+        assert_eq!(rects, [rect(0, 0, 2560, 1440)]);
+        blackout_rects(&window, None, Size::new(1920, 1080), &mut rects);
+        assert_eq!(rects, [rect(0, 0, 1920, 1080)]);
+        blackout_rects(&window, None, Size::new(0, 0), &mut rects);
+        assert!(rects.is_empty());
     }
 
     #[test]

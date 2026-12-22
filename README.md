@@ -78,7 +78,7 @@ A hotkey is `ctrl`, `alt` and `shift` joined by `+` with one key: a letter, a di
 
 While a recording runs, a small red dot shows near the bottom-right corner of the recorded monitor, or of the monitor that holds the recorded window; it is an amber ring while capture is paused. It never takes focus, the pointer passes through it, and Windows leaves it out of captures. Where Windows refuses that, captures show it, and `freerun_status` says so.
 
-Excluded apps have limits: a window that opens or is restored from minimised can show for up to 250 ms before it is blacked out; a window's whole rectangle is blacked out even where other windows cover it; windows of a process freerund cannot query, such as some protected or elevated processes, are not found; and a window recording does not black out other apps' windows, because it captures only its own window.
+Excluded apps have limits: a window that opens or is restored from minimised can show for up to 250 ms before it is blacked out; after a display change moves the recorded monitor, the black rectangles can be out of place for up to 250 ms, and after a change of its resolution the whole picture is black for that time; a window's whole rectangle is blacked out even where other windows cover it; windows of a process freerund cannot query, such as some protected or elevated processes, are not found; and a window recording does not black out other apps' windows, because it captures only its own window.
 
 ## Requirements
 

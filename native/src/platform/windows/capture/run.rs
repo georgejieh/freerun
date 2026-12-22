@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
-use super::blackout::Blackout;
+use super::blackout::{Blackout, RESCAN_INTERVAL};
 use super::pool::SlotPool;
 use super::probe;
 use super::scaler::Scaler;
@@ -94,6 +94,8 @@ struct Running {
     lost_since: Option<Instant>,
     next_reopen: Instant,
     next_excluded_check: Instant,
+    /// When the monitor's place on the desktop is read again for the blackout.
+    next_geometry_check: Instant,
     /// The windows of excluded apps, on a monitor target with apps to exclude.
     blackout: Option<Blackout>,
 }
@@ -145,6 +147,7 @@ impl Running {
             lost_since: None,
             next_reopen: now,
             next_excluded_check: now,
+            next_geometry_check: now + RESCAN_INTERVAL,
             blackout,
         })
     }
@@ -229,13 +232,27 @@ impl Running {
             // which opening it again tells apart.
             self.lose();
         }
-        match &self.target {
+        match &mut self.target {
             Target::Window(window) => {
                 observation.is_target_gone = window.is_gone();
                 observation.is_minimised = window.is_minimised();
                 observation.is_excluded = window.is_excluded();
             }
-            Target::Monitor { rect, .. } => {
+            Target::Monitor {
+                device_name, rect, ..
+            } => {
+                if let Some(blackout) = self.blackout.as_mut()
+                    && now >= self.next_geometry_check
+                {
+                    // A display change can move the monitor or change its resolution without
+                    // closing the source, so the blackout follows the monitor's place.
+                    self.next_geometry_check = now + RESCAN_INTERVAL;
+                    let found = probe::monitor_rect(device_name);
+                    if let Some(found) = found {
+                        *rect = found;
+                    }
+                    blackout.set_monitor(found);
+                }
                 if now >= self.next_excluded_check {
                     self.next_excluded_check = now + EXCLUDED_CHECK_INTERVAL;
                     observation.excluded_windows = Some(probe::excluded_windows(*rect));
@@ -274,6 +291,10 @@ impl Running {
         self.source = Some(source);
         self.lost_since = None;
         self.floor_t_us = self.clock.now_us();
+        if let (Target::Monitor { rect, .. }, Some(blackout)) = (&self.target, &mut self.blackout) {
+            // Opening the monitor again read its place, which a display change can move.
+            blackout.set_monitor(Some(*rect));
+        }
     }
 
     fn lose(&mut self) {
