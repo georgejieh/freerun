@@ -332,12 +332,17 @@ fn collect(
 ) -> Result<ReadOutput, Failure> {
     if let Some((first_us, _)) = recording.video_span() {
         if covered.end_us <= first_us {
-            return Err(out_of_range(format!(
-                "the range ends at {} us, before the replay buffer, which starts at {first_us} us",
-                covered.end_us
-            )));
-        }
-        if covered.start_us < first_us {
+            if !has_audio(sources, &covered) {
+                return Err(out_of_range(format!(
+                    "the range ends at {} us, before the replay buffer, which starts at \
+                     {first_us} us",
+                    covered.end_us
+                )));
+            }
+            covered.notes.push(format!(
+                "no frame: the replay buffer starts at {first_us} us, after the end of the range"
+            ));
+        } else if covered.start_us < first_us {
             covered.notes.push(format!(
                 "the replay buffer starts at {first_us} us, after the start of the range"
             ));
@@ -385,6 +390,20 @@ fn collect(
         blob: blob(recording, covered, fps, &selection, &entries, wav, &cancel),
         stop: cancel.signal,
     })
+}
+
+/// Whether the clip of the covered range holds audio from any of `sources`: a range that is not
+/// too long for a clip, and a ring that holds audio within it.
+fn has_audio(sources: &Sources, covered: &Covered) -> bool {
+    covered.end_us - covered.start_us <= MAX_CLIP_US
+        && sources.iter().any(|(_, ring)| {
+            ring.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .span()
+                .is_some_and(|(start_us, end_us)| {
+                    start_us < covered.end_us && covered.start_us < end_us
+                })
+        })
 }
 
 /// Notes when no frame was stored for the end of the range, as before the first frame of a

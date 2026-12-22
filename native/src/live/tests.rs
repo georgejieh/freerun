@@ -867,3 +867,16 @@ fn a_stop_returns_only_once_an_end_already_under_way_has_stopped_everything() {
 
 mod ending;
 mod reports;
+
+#[test]
+fn a_stop_that_names_an_old_recording_answers_recording_changed_whoever_owns_the_new_one() {
+    let live = Live::new(Box::new(Unsupported));
+    let first = live.start(&owned_args("session-a")).unwrap();
+    assert_eq!(live.stop(None).unwrap().id, first.id);
+    let later = live.start(&owned_args("conversation-a")).unwrap();
+    let refused = live
+        .stop_named(Some("session-a"), Some(&first.id))
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::RecordingChanged);
+    assert!(later.is_running());
+}

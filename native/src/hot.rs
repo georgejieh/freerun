@@ -29,6 +29,13 @@ pub const UNCHANGED_SCORE: f64 = 0.0002;
 /// file reader uses the same 1 ms.
 pub const STEP_TOLERANCE_US: u64 = 1_000;
 
+/// Whether a selection of a range that ends at `end_us` can pick a unit stored at `unit_us`.
+/// `HotRing::select` leaves out a unit within `STEP_TOLERANCE_US` of the end, since it counts
+/// in the step that starts at the end, so whatever reports a readable range uses this test.
+pub fn can_pick_before(unit_us: u64, end_us: u64) -> bool {
+    unit_us.saturating_add(STEP_TOLERANCE_US) < end_us
+}
+
 const US_PER_SECOND: f64 = 1_000_000.0;
 
 /// The `1 / fps` steps of a selection, counted from its start.
