@@ -38,6 +38,9 @@ impl Drop for ReadSlot {
 pub struct Live {
     backend: Box<dyn Backend>,
     recording: Arc<Mutex<Option<Arc<Recording>>>>,
+    /// The id of the recording a connection started, with that connection. Locked after
+    /// `recording`.
+    started_on: Mutex<Option<(String, u64)>>,
     last_user_stop: Arc<Mutex<Option<UserStop>>>,
     reads: Arc<AtomicUsize>,
 }
@@ -67,6 +70,7 @@ impl Live {
         Self {
             backend,
             recording: Arc::new(Mutex::new(None)),
+            started_on: Mutex::new(None),
             last_user_stop: Arc::new(Mutex::new(None)),
             reads: Arc::new(AtomicUsize::new(0)),
         }
@@ -105,6 +109,16 @@ impl Live {
     /// is held while it starts, so two starts never race. When the platform watches the user's
     /// input, a controls thread turns it into marks, events and stops.
     pub fn start(&self, args: &StartArgs) -> Result<Arc<Recording>, Failure> {
+        self.start_on(args, None)
+    }
+
+    /// `start` from client connection `connection`, when given: the recording then stops when
+    /// that connection ends, through `end_connection`.
+    pub fn start_on(
+        &self,
+        args: &StartArgs,
+        connection: Option<u64>,
+    ) -> Result<Arc<Recording>, Failure> {
         let mut held = self
             .recording
             .lock()
@@ -137,6 +151,11 @@ impl Live {
         };
         let recording = Arc::new(started.owned_by(args.owner.clone()));
         *held = Some(Arc::clone(&recording));
+        *self
+            .started_on
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            connection.map(|connection| (recording.id.clone(), connection));
         *self
             .last_user_stop
             .lock()
@@ -198,6 +217,31 @@ impl Live {
             .stop()
             .map_err(|error| Failure::new(ErrorCode::Internal, error))?;
         Ok(recording)
+    }
+
+    /// Stops the running recording when client connection `connection` started it, since the
+    /// client that owns it has gone: it released freerund, crashed or closed its pipe. Returns
+    /// the recording it stopped. Other clients' recordings and requests go on.
+    pub fn end_connection(&self, connection: u64) -> Option<Arc<Recording>> {
+        let mut held = self
+            .recording
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let started_on = self
+            .started_on
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let running = held.as_ref()?;
+        if started_on.as_ref() != Some(&(running.id.clone(), connection)) {
+            return None;
+        }
+        let recording = held.take()?;
+        drop(held);
+        // The client that would hear about a failed stop has gone; the recording is forgotten
+        // all the same.
+        let _ = recording.stop();
+        Some(recording)
     }
 
     /// Takes a read slot, or answers `busy` when `MAX_READS` are taken.

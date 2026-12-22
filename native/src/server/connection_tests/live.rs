@@ -7,6 +7,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 
 use super::{TestClient, error_code};
+use crate::server::DaemonEvent;
 use crate::wire::{Blob, BlobAssembler, Output, decode};
 
 /// A client attached to a daemon that records the test pattern with `system` audio.
@@ -264,6 +265,51 @@ fn the_owner_is_reported_and_only_the_owner_stops_by_owner() {
     let stopped = client.request(8, "stop", json!({"owner": "conversation-a"}));
     assert_eq!(stopped["ok"], true, "{stopped:?}");
     assert_eq!(client.request(9, "status", json!({}))["recording"], false);
+}
+
+/// Asks `client` for `status` until the recording has stopped.
+fn wait_until_stopped(client: &TestClient) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while client.request(20, "status", json!({}))["recording"] != false {
+        assert!(Instant::now() < deadline, "the recording is still running");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn the_recording_stops_when_the_connection_that_started_it_ends() {
+    let mut owner = recording();
+    let other = owner.another();
+    assert_eq!(other.request(1, "status", json!({}))["recording"], true);
+    owner.disconnect();
+    wait_until_stopped(&other);
+    assert_eq!(other.request(2, "hello", json!({}))["ok"], true);
+    assert_eq!(
+        error_code(&other.request(3, "stop", json!({}))),
+        "not_recording"
+    );
+}
+
+#[test]
+fn the_recording_stops_when_the_client_that_started_it_releases_freerund() {
+    let owner = recording();
+    let other = owner.another();
+    assert_eq!(owner.request(1, "release", json!({}))["ok"], true);
+    owner.assert_closed();
+    wait_until_stopped(&other);
+}
+
+#[test]
+fn another_client_leaving_keeps_the_recording() {
+    let owner = recording();
+    let mut other = owner.another();
+    other.disconnect();
+    owner.wait_for_event(&DaemonEvent::ClientLeft);
+    assert_eq!(owner.request(1, "status", json!({}))["recording"], true);
+    let other = owner.another();
+    assert_eq!(other.request(1, "release", json!({}))["ok"], true);
+    owner.wait_for_event(&DaemonEvent::ClientLeft);
+    assert_eq!(owner.request(2, "status", json!({}))["recording"], true);
 }
 
 #[test]

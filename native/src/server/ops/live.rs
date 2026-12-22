@@ -53,7 +53,7 @@ impl Session {
 
     pub(super) fn start(&self, fields: &Map<String, Value>) -> Outcome {
         let args = parse_start(fields)?;
-        let recording = self.daemon.live().start(&args)?;
+        let recording = self.daemon.live().start_on(&args, Some(self.connection))?;
         let mut answer = recording.identity();
         answer.insert("source_size".into(), size_json(recording.info.source_size));
         answer.insert("started_unix_ms".into(), json!(recording.started_unix_ms));

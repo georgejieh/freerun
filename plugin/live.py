@@ -4,7 +4,9 @@ The conversation that starts a recording owns it, and freerund keeps the owner, 
 Hermes processes share one daemon. Only the owner, or a subagent or fork of it, stops the
 recording with `freerun_stop`; a person stops it from anywhere with `/freerun stop` or the stop
 hotkey. Another approved conversation may read and watch it, with a note that two conversations
-should not use the screen at once. When the owner's session ends, the recording stops.
+should not use the screen at once. When the owner's session ends, the recording stops, and
+freerund stops it when the connection that started it ends, as it does when the Hermes process
+exits.
 """
 
 import contextlib
@@ -384,8 +386,8 @@ class LiveTools:
         """Release freerund unless a request runs or a conversation here owns the recording.
 
         `ending` is the conversation whose session ended; its grant may not be gone yet.
-        freerund exits once no client is left, so the client is kept while another approved
-        conversation of this process owns the running recording.
+        freerund stops a recording when the connection that started it ends, so the client is
+        kept while another approved conversation of this process owns the running recording.
         """
         try:
             answer = self.request("status", {}, CONTROL_TIMEOUT_S, may_start=False)
