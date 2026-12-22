@@ -242,20 +242,24 @@ class Consent:
         """
         self._end(old_session_id)
 
-    def command_refusal(self, session_id: str, platform: str) -> str | None:
+    def command_refusal(
+        self, session_id: str, platform: str, *, needs_grant: bool = True
+    ) -> str | None:
         """Why `/freerun` may not act for the session it ran in, or None.
 
         A command runs outside any turn, so Hermes binds no launch label for it, and the
         session's surface is `local` or empty for a local session. The command is taken as local
-        when the platform Hermes passes to command handlers is a local client's, and the session
-        must hold the grant the tools need. A command never grants: Hermes runs a command that
-        `/loop` replays exactly as one a person typed.
+        when the platform Hermes passes to command handlers is a local client's, and, when
+        `needs_grant`, the session must hold the grant the tools need. A command never grants:
+        Hermes runs a command that `/loop` replays exactly as one a person typed.
         """
         if self._cron() or platform not in COMMAND_PLATFORMS:
             return NOT_HERE
         surface = self._turn.session_surface()
         if surface and surface not in COMMAND_PLATFORMS:
             return NOT_HERE
+        if not needs_grant:
+            return None
         with self._lock:
             if session_id and self._conversation("", session_id) in self._grants:
                 return None
@@ -290,6 +294,24 @@ class Consent:
             if self._conversation(conversation_id, session_id) in self._grants:
                 return None
         return refusal_error(CONSENT_REQUIRED)
+
+    def conversation_of(self, conversation_id: str, session_id: str) -> str:
+        """The conversation the ids belong to: the key grants, and recordings' owners, use.
+
+        A delegated child or fork reports its parent's conversation id, so it shares the key.
+        """
+        with self._lock:
+            return self._conversation(conversation_id, session_id)
+
+    def approved(self, conversation_id: str, session_id: str) -> bool:
+        """Whether the conversation the ids belong to holds a grant."""
+        with self._lock:
+            return self._conversation(conversation_id, session_id) in self._grants
+
+    def holds_grant(self, conversation: str) -> bool:
+        """Whether `conversation`, a key `conversation_of` gave, holds a grant."""
+        with self._lock:
+            return conversation in self._grants
 
     def _conversation(self, conversation_id: str, session_id: str) -> str:
         """The conversation of the ids, learning it for `session_id`; the caller holds the lock.

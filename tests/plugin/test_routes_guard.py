@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from freerun.plugin.consent import Consent
 from freerun.plugin.offers import ToolOffers
 from freerun.plugin.routes_guard import (
     ADDRESS_BAR,
@@ -17,8 +18,11 @@ from freerun.plugin.routes_guard import (
     screen_search,
 )
 from freerun.plugin.settings import Settings
+from live_fakes import LocalTurn, approve
 
 SESSION = "session-1"
+CONVERSATION = "conversation-1"
+OTHER_SESSION = "session-2"
 CLICKED = json.dumps({"ok": True, "action": "click", "verdict": {"decision": "done"}})
 FAILED = json.dumps({"ok": False, "action": "click", "error": "no such element"})
 WITH_SEARCH = {"tools": [{"name": "computer_use"}, {"name": "web_search"}]}
@@ -74,20 +78,42 @@ NOTEPAD = capture("Notepad", "notes.txt - Notepad", (1, "Edit", "Search"), (2, "
 class Guard:
     """The guard with its own offers table, and a session that ran computer_use calls."""
 
-    def __init__(self, settings: Settings | None = None, request: object = WITH_SEARCH) -> None:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        request: object = WITH_SEARCH,
+        *,
+        approved: bool = True,
+    ) -> None:
         self.offers = ToolOffers()
         self.offers.record(SESSION, request)
-        self.guard = RoutesGuard(settings or Settings(), self.offers)
+        self.consent = Consent(LocalTurn())
+        if approved:
+            approve(self.consent, CONVERSATION, SESSION)
+        self.guard = RoutesGuard(settings or Settings(), self.offers, self.consent)
 
-    def ran(self, args: dict[str, object], result: object = CLICKED, status: str = "ok") -> None:
+    def ran(
+        self,
+        args: dict[str, object],
+        result: object = CLICKED,
+        status: str = "ok",
+        session_id: str = SESSION,
+    ) -> None:
         """The post_tool_call hook for a computer_use call that returned `result`."""
         self.guard.on_post_tool_call(
-            tool_name="computer_use", args=args, result=result, status=status, session_id=SESSION
-        )
+            tool_name="computer_use", args=args, result=result, status=status,
+            session_id=session_id, conversation_id=CONVERSATION if session_id == SESSION else "",
+        )  # fmt: skip
 
-    def check(self, args: dict[str, object], tool_name: str = "computer_use") -> object:
+    def check(
+        self, args: dict[str, object], tool_name: str = "computer_use", session_id: str = SESSION
+    ) -> object:
         """What the pre_tool_call hook answers for a call."""
-        return self.guard.on_pre_tool_call(tool_name=tool_name, args=args, session_id=SESSION)
+        return self.guard.on_pre_tool_call(tool_name=tool_name, args=args, session_id=session_id)
+
+    def kept(self) -> set[str]:
+        """The sessions the guard keeps a target for."""
+        return set(self.guard._screens)
 
     def focus_address_bar(self, page: str = CHROME_NEW_TAB) -> None:
         self.ran({"action": "capture"}, page)
@@ -358,3 +384,32 @@ def test_screen_search_names_the_place() -> None:
     assert screen_search(SEARCH, box) == ("chrome", SEARCH_BOX)
     with_app = Screen("", "", {}, Field("Edit", "Address and search bar"))
     assert screen_search({**SEARCH, "app": "Firefox"}, with_app) == ("Firefox", ADDRESS_BAR)
+
+
+def test_an_unapproved_conversation_is_never_checked_and_nothing_is_kept() -> None:
+    guard = Guard(approved=False)
+    guard.focus_address_bar()
+    assert guard.kept() == set()
+    assert guard.check(SEARCH) is None
+
+
+def test_only_approved_sessions_are_kept_and_checked() -> None:
+    guard = Guard()
+    guard.offers.record(OTHER_SESSION, WITH_SEARCH)
+    guard.focus_address_bar()
+    guard.ran({"action": "capture"}, CHROME_NEW_TAB, session_id=OTHER_SESSION)
+    guard.ran({"action": "click", "element": 1}, session_id=OTHER_SESSION)
+    assert guard.kept() == {SESSION}
+    assert guard.check(SEARCH, session_id=OTHER_SESSION) is None
+    directive = guard.check(SEARCH)
+    assert isinstance(directive, dict)
+    assert directive["action"] == "block"
+
+
+def test_a_session_whose_grant_ended_is_forgotten() -> None:
+    guard = Guard()
+    guard.focus_address_bar()
+    guard.consent.on_session_finalize(session_id=SESSION)
+    assert guard.check(SEARCH) is None
+    guard.ran({"action": "capture"}, CHROME_NEW_TAB)
+    assert guard.kept() == set()

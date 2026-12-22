@@ -1,9 +1,11 @@
 """The `/freerun` slash command: start, stop, mark or check the live recording by hand.
 
-Every subcommand needs the conversation's grant and a local session, as the tools do. The
-command never grants: Hermes runs a command that `/loop` replays exactly as one a person typed,
-so a command cannot show that a person asked. `/freerun start` therefore works only after the
-user approved freerun in the conversation.
+Every subcommand needs a local session. All but `stop` also need the conversation's grant, as
+the tools do. The command never grants: Hermes runs a command that `/loop` replays exactly as one
+a person typed, so a command cannot show that a person asked. `/freerun start` therefore works
+only after the user approved freerun in the conversation, and the conversation owns the
+recording it starts. `/freerun stop` stops the recording whichever conversation started it, as
+the stop hotkey does, and never starts freerund.
 """
 
 import json
@@ -40,18 +42,22 @@ class FreerunCommand:
         if subcommand not in {"start", "stop", "mark", "status"}:
             return USAGE
         session = session_id or session_key or ""
-        refused = self._consent.command_refusal(session, platform or "")
+        refused = self._consent.command_refusal(
+            session, platform or "", needs_grant=subcommand != "stop"
+        )
         if refused is not None:
             return START_FROM_CONVERSATION if subcommand == "start" else refused
+        conversation = self._consent.conversation_of("", session)
         match subcommand:
             case "start":
-                return started_text(self._tools.start_recording({"target": rest or "screen"}))
+                target = {"target": rest or "screen"}
+                return started_text(self._tools.start_recording(target, owner=conversation))
             case "stop":
-                return stopped_text(self._tools.stop_recording())
+                return stopped_text(self._tools.stop_recording(owner=None))
             case "mark":
                 return marked_text(self._tools.put_mark(rest))
             case _:
-                return status_text(self._tools.recording_status(session))
+                return status_text(self._tools.recording_status(session, conversation))
 
 
 def parsed(result: str) -> dict[str, object]:
@@ -78,6 +84,8 @@ def started_text(result: str) -> str:
 def stopped_text(result: str) -> str:
     """What `/freerun stop` shows."""
     answer = parsed(result)
+    if answer.get("code") == "not_recording":
+        return "freerun is not recording."
     failed = error_text(answer)
     if failed is not None:
         return failed
@@ -114,6 +122,8 @@ def status_text(result: str) -> str:
     duration = answer.get("duration_s")
     length = f", {duration:.1f} s so far" if isinstance(duration, int | float) else ""
     lines = [f"freerun is recording {answer.get('target')} ({answer.get('state')}{length})."]
+    if isinstance(answer.get("owner"), str):
+        lines.append(f"Started by {answer['owner']}.")
     lines.extend(
         line
         for line in (

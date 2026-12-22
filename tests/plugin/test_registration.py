@@ -88,17 +88,18 @@ def test_registered_handlers_take_the_ids_hermes_passes_and_ask_consent(
             requests.append(op)
             return {"v": 1, "id": 1, "ok": True, "recording_id": "ab", "duration_us": 1_000_000}
 
-    monkeypatch.setattr(DaemonClient, "attach", lambda settings: Client())
+    monkeypatch.setattr(DaemonClient, "attach", lambda settings, **_: Client())
     register(fake_ctx)
     stop = fake_ctx.tools["freerun_stop"]["handler"]
     # Hermes passes these keyword arguments to every tool handler (tools/calls.py).
     ids = {"task_id": "t", "session_id": "s1", "conversation_id": "c1", "user_task": None}
     assert json.loads(stop({}, **ids))["code"] == "consent_required"
     hook_ids = {"session_id": "s1", "conversation_id": "c1", "tool_call_id": "call-1"}
-    asked, guarded = fake_ctx.call_hook(
+    asked, guarded, paused = fake_ctx.call_hook(
         "pre_tool_call", tool_name="freerun_start", args={}, **hook_ids
     )
     assert guarded is None
+    assert paused is None
     assert asked["action"] == "approve"
     fake_ctx.call_hook("on_tool_start", tool_name="freerun_start", **hook_ids)
     assert json.loads(stop({}, **ids)) == {"recording_id": "ab", "duration_s": 1.0}

@@ -44,7 +44,7 @@ class Fixture:
         self.routes = RouteTable()
         self.attached: list[Settings] = []
 
-        def attach(given: Settings) -> DaemonClient:
+        def attach(given: Settings, **_: object) -> DaemonClient:
             self.attached.append(given)
             return client  # type: ignore[return-value]
 
@@ -138,6 +138,7 @@ def test_start_records_the_screen_with_the_screen_audio_by_default(live: Fixture
         "hotkey_stop": "ctrl+alt+shift+x",
         "stop_on_double_esc": False,
         "excluded_apps": [],
+        "owner": CONVERSATION,
     }
     assert result["target"] == "monitor 0 (1920x1080)"
     assert result["note"] == START_NOTE

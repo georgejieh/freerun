@@ -4,7 +4,13 @@ import json
 import logging
 
 from .consent import CONSENT_REQUIRED
-from .daemon import DaemonError, DaemonGone, DaemonRequestError, DaemonUnsupported
+from .daemon import (
+    DaemonError,
+    DaemonGone,
+    DaemonNotRunning,
+    DaemonRequestError,
+    DaemonUnsupported,
+)
 from .live_result import in_seconds
 
 logger = logging.getLogger(__name__)
@@ -18,6 +24,16 @@ NOT_RECORDING_READ = (
 FULL_RESOLUTION = (
     "A crop, or a size other than the stored frame size, needs the full-resolution tier, which "
     "this build does not keep. Read again without `crop` and `size`."
+)
+OTHER_OWNER_START = (
+    "Another conversation is recording the screen. Two conversations should not use the screen "
+    "at once: agents cannot act on one screen at the same time. Read that recording with "
+    "freerun_read if you need to see it, or ask the user to stop it with /freerun stop or the "
+    "stop hotkey first."
+)
+OTHER_OWNER_STOP = (
+    "Another conversation started this recording, so only that conversation can stop it with "
+    "freerun_stop. The user can stop it from anywhere with /freerun stop or the stop hotkey."
 )
 OFF_WINDOWS = (
     "freerun records the screen on Windows only so far. Pass the absolute path of a video file as "
@@ -34,6 +50,8 @@ def daemon_failure(error: DaemonError | TimeoutError, op: str) -> str:
     """The tool error for `error`, met while running freerund's `op`."""
     if isinstance(error, DaemonRequestError):
         return tool_error(request_error_message(error, op), error.code)
+    if isinstance(error, DaemonNotRunning):
+        return tool_error(NOT_RECORDING_READ if op in READ_OPS else NOT_RECORDING, "not_recording")
     if isinstance(error, DaemonUnsupported):
         return tool_error(OFF_WINDOWS, "unsupported")
     if isinstance(error, TimeoutError):
@@ -49,6 +67,8 @@ def request_error_message(error: DaemonRequestError, op: str) -> str:
     message = in_seconds(error.message)
     if error.code == "not_recording":
         return NOT_RECORDING_READ if op in READ_OPS else NOT_RECORDING
+    if error.code == "not_owner":
+        return OTHER_OWNER_START if op == "start" else OTHER_OWNER_STOP
     if error.code == "unsupported" and op in {"read", "watch"}:
         return FULL_RESOLUTION
     if error.code == "busy" and op == "start":
