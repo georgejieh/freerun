@@ -230,10 +230,7 @@ fn end_at_recording_end(recording: &Recording, covered: &mut Covered) -> Result<
 }
 
 /// The rings a read's clip mixes: every source the recording captures, or those asked for.
-fn audio_rings(
-    recording: &Recording,
-    frames: &FrameArgs,
-) -> Result<Vec<SourceRing>, Failure> {
+fn audio_rings(recording: &Recording, frames: &FrameArgs) -> Result<Vec<SourceRing>, Failure> {
     let Some(asked) = &frames.audio_sources else {
         return Ok(recording
             .pcm
