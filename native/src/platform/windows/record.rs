@@ -242,9 +242,24 @@ impl Recorder {
 
     /// Stops capture, then the encoder once it has returned the frames it holds.
     pub fn stop(self) -> Result<(), RecordError> {
-        let sink = self.capture.stop()?;
-        sink.encoder.stop();
+        self.stop_capture()?.finish();
         Ok(())
+    }
+
+    /// Stops capture and returns the encoder, which still holds frames to encode.
+    pub fn stop_capture(self) -> Result<Draining, RecordError> {
+        let sink = self.capture.stop()?;
+        Ok(Draining(sink.encoder))
+    }
+}
+
+/// The encoder of a recording whose capture has stopped.
+pub struct Draining(Encoder);
+
+impl Draining {
+    /// Stops the encoder once it has returned the frames it holds.
+    pub fn finish(self) {
+        self.0.stop();
     }
 }
 

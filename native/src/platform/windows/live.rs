@@ -12,7 +12,7 @@ use super::capture::{CaptureOptions, CaptureTarget, monitor_area, window_area, w
 use super::controls::UserControls;
 use super::decode::{DecodeMode, MediaDecoder};
 use super::indicator::Place;
-use super::record::{RecordOptions, Recorder};
+use super::record::{Draining, RecordOptions, Recorder};
 use crate::audio::AudioSource;
 use crate::clock::RecordingClock;
 use crate::encoder::EncoderStatus;
@@ -240,7 +240,8 @@ impl LiveMedia for WindowsMedia {
     }
 
     /// Tells capture and audio to stop before waiting for either, so neither runs on while the
-    /// other stops, and hides the indicator only once both have stopped.
+    /// other stops. The indicator hides once both have stopped, since nothing more is taken in,
+    /// and the encoder then finishes the frames it holds.
     fn stop(self: Box<Self>) -> Result<(), String> {
         let WindowsMedia {
             recorder,
@@ -252,11 +253,11 @@ impl LiveMedia for WindowsMedia {
         if let Some(audio) = &audio {
             audio.signal_stop();
         }
-        let stopped = recorder.stop().map_err(|error| error.to_string());
+        let draining = recorder.stop_capture().map_err(|error| error.to_string());
         if let Some(audio) = audio {
             audio.stop();
         }
         controls.stop();
-        stopped
+        draining.map(Draining::finish)
     }
 }
