@@ -145,7 +145,9 @@ pub fn read(
 }
 
 /// Runs a `watch`: waits from now for its duration, or with `until_event` until shortly after
-/// the first change burst or audio onset, then reads what it watched.
+/// the first change burst or audio onset, then reads what it watched. `ended_by` is
+/// `recording_ended` whenever the recording ended before the watch would have, and `event`
+/// names the change or onset the watch saw, if any.
 pub fn watch(
     recording: &Recording,
     args: &WatchArgs,
@@ -198,10 +200,9 @@ pub fn watch(
     }
     if cancel.was_cancelled {
         ended_by = "cancelled";
-    } else if ended_by == "end"
-        && recording
-            .ended_us()
-            .is_some_and(|ended_us| ended_us < covered.end_us)
+    } else if recording
+        .ended_us()
+        .is_some_and(|ended_us| ended_us < covered.end_us)
     {
         ended_by = "recording_ended";
     }

@@ -129,3 +129,59 @@ fn a_stop_ends_the_timeline_before_it_stops_capture() {
     stopping.join().unwrap().unwrap();
     assert_eq!(recording.ended_us(), Some(ended_us));
 }
+
+/// Waits until `condition` holds, failing with `what` after five seconds.
+fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < deadline, "{what} never happened");
+        std::thread::yield_now();
+    }
+}
+
+/// Watches `recording` until an event, reports the event `report` adds once the watch waits,
+/// stops the recording within the second the watch settles for, and returns the header.
+fn watch_cut_short_after(report: impl FnOnce(&Recording, u64)) -> Map<String, Value> {
+    let recording = Arc::new(silent_recording());
+    let watcher = Arc::clone(&recording);
+    let watching = std::thread::spawn(move || {
+        let mut renew = StopSignal::new;
+        let args = WatchArgs {
+            duration_us: 10_000_000,
+            until_event: true,
+            frames: frames(2.0),
+        };
+        watch(&watcher, &args, Cancel::new(StopSignal::new(), &mut renew)).map(|out| header(&out))
+    });
+    // The watch holds the timeline once it waits on it, after it has checked that the
+    // recording runs.
+    wait_until("the watch waiting on the timeline", || {
+        Arc::strong_count(&recording.timeline) > 1
+    });
+    report(&recording, recording.clock.now_us());
+    recording.stop().unwrap();
+    let header = watching.join().unwrap().unwrap();
+    assert_eq!(header["end_us"], recording.ended_us().unwrap());
+    header
+}
+
+#[test]
+fn a_watch_cut_short_after_a_change_says_the_recording_ended_and_keeps_the_change() {
+    let header = watch_cut_short_after(|recording, t_us| {
+        recording.timeline.unit_stored(t_us, 1.0);
+    });
+    assert_eq!(header["ended_by"], "recording_ended");
+    assert_eq!(header["event"]["kind"], "change");
+}
+
+#[test]
+fn a_watch_cut_short_after_an_audio_onset_says_the_recording_ended_and_keeps_the_onset() {
+    let header = watch_cut_short_after(|recording, t_us| {
+        recording.timeline.audio_progress(&mut vec![AudioEvent {
+            t_us,
+            kind: AudioEventKind::Onset,
+        }]);
+    });
+    assert_eq!(header["ended_by"], "recording_ended");
+    assert_eq!(header["event"]["kind"], "audio_onset");
+}
