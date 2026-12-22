@@ -110,12 +110,27 @@ def test_a_foreground_action_waits_until_the_user_is_idle_then_runs() -> None:
     assert set(fixture.client.may_start) == {False}
 
 
-def test_a_wait_ends_without_an_event_when_another_recording_runs() -> None:
-    fixture = approved([200, 300])
+def test_a_wait_goes_on_against_a_recording_that_replaced_the_first() -> None:
+    fixture = approved([200, 300, 700, IDLE_MS + 50])
     fixture.recording_ids = ["ab", "cd"]
     assert fixture.check(FOREGROUND) is None
-    assert fixture.clock.slept == [POLL_S]
-    assert fixture.paused() == []
+    assert fixture.clock.slept == [POLL_S] * 3
+    [event] = fixture.paused()
+    assert event["recording_id"] == "cd"
+    assert event["gave_up"] is False
+    assert event["ago_us"] == event["duration_us"] == round(2 * POLL_S * 1_000_000)
+
+
+def test_a_user_active_on_a_recording_that_replaced_the_first_blocks_at_the_first_cap() -> None:
+    fixture = approved([200, 300, 0])
+    fixture.recording_ids = ["ab", "cd"]
+    directive = fixture.check(FOREGROUND)
+    assert isinstance(directive, dict)
+    assert directive["action"] == "block"
+    assert sum(fixture.clock.slept) == pytest.approx(MAX_WAIT_S)
+    [event] = fixture.paused()
+    assert event["recording_id"] == "cd"
+    assert event["gave_up"] is True
 
 
 def test_a_foreground_action_gives_up_at_the_cap_and_is_blocked() -> None:
