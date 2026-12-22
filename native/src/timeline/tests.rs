@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
 use crate::audio::AudioSource;
@@ -186,6 +186,34 @@ fn user_events_are_listed_in_time_order_after_the_others() {
     assert_eq!(
         names,
         [(100, "mark"), (100, "user_active"), (300, "user_stop")]
+    );
+}
+
+#[test]
+fn agent_pauses_render_their_duration_and_whether_they_gave_up() {
+    let timeline = Timeline::new();
+    let pause = |duration_us, gave_up| AgentPause {
+        duration_us,
+        gave_up,
+    };
+    timeline.agent_paused(900, pause(10_000_000, true), None);
+    timeline.agent_paused(300, pause(1_200_000, false), Some("click".into()));
+    timeline.cursor_taken(300, None);
+    let events: Vec<Value> = timeline
+        .lock()
+        .events_in(0, 1_000)
+        .iter()
+        .map(Event::to_json)
+        .collect();
+    assert_eq!(
+        events,
+        [
+            json!({"t_us": 300, "kind": "cursor_taken"}),
+            json!({"t_us": 300, "kind": "agent_paused", "duration_us": 1_200_000,
+                   "gave_up": false, "label": "click"}),
+            json!({"t_us": 900, "kind": "agent_paused", "duration_us": 10_000_000,
+                   "gave_up": true}),
+        ]
     );
 }
 

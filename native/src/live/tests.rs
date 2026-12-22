@@ -25,6 +25,14 @@ fn pattern_args() -> StartArgs {
         audio_sources: vec![AudioSource::System],
         fps: 30,
         controls: controls::Controls::default(),
+        owner: None,
+    }
+}
+
+fn owned_args(owner: &str) -> StartArgs {
+    StartArgs {
+        owner: Some(owner.into()),
+        ..pattern_args()
     }
 }
 
@@ -195,7 +203,7 @@ fn user_commands_mark_note_activity_and_stop_the_recording() {
             .map(|(_, label)| label.as_str()),
         Some(controls::HOTKEY_MARK_LABEL)
     );
-    assert_eq!(live.stop().unwrap_err().code, ErrorCode::NotRecording);
+    assert_eq!(live.stop(None).unwrap_err().code, ErrorCode::NotRecording);
 }
 
 #[test]
@@ -212,13 +220,59 @@ fn one_recording_at_a_time_and_stop_forgets_it() {
         ..pattern_args()
     };
     assert_eq!(live.start(&screen).unwrap_err().code, ErrorCode::Busy);
-    assert_eq!(live.stop().unwrap().id, recording.id);
+    assert_eq!(live.stop(None).unwrap().id, recording.id);
     assert!(!recording.is_running());
-    assert_eq!(live.stop().unwrap_err().code, ErrorCode::NotRecording);
+    assert_eq!(live.stop(None).unwrap_err().code, ErrorCode::NotRecording);
     assert_eq!(
         live.start(&screen).unwrap_err().code,
         ErrorCode::Unsupported
     );
+}
+
+#[test]
+fn only_the_owner_stops_by_owner_and_a_start_by_another_owner_is_refused() {
+    let live = Live::new(Box::new(Unsupported));
+    let recording = live.start(&owned_args("conversation-a")).unwrap();
+    assert_eq!(recording.owner.as_deref(), Some("conversation-a"));
+    assert_eq!(recording.status()["owner"], "conversation-a");
+    assert_eq!(
+        live.start(&owned_args("conversation-b")).unwrap_err().code,
+        ErrorCode::NotOwner
+    );
+    assert_eq!(
+        live.start(&owned_args("conversation-a")).unwrap_err().code,
+        ErrorCode::Busy
+    );
+    assert_eq!(
+        live.start(&pattern_args()).unwrap_err().code,
+        ErrorCode::Busy
+    );
+    assert_eq!(
+        live.stop(Some("conversation-b")).unwrap_err().code,
+        ErrorCode::NotOwner
+    );
+    assert!(recording.is_running());
+    assert_eq!(live.current().unwrap().id, recording.id);
+    assert_eq!(live.stop(Some("conversation-a")).unwrap().id, recording.id);
+    assert!(!recording.is_running());
+    assert_eq!(
+        live.stop(Some("conversation-a")).unwrap_err().code,
+        ErrorCode::NotRecording
+    );
+}
+
+#[test]
+fn a_stop_without_an_owner_stops_any_recording_and_an_ownerless_one_refuses_owners() {
+    let live = Live::new(Box::new(Unsupported));
+    let owned = live.start(&owned_args("conversation-a")).unwrap();
+    assert_eq!(live.stop(None).unwrap().id, owned.id);
+    let ownerless = live.start(&pattern_args()).unwrap();
+    assert!(ownerless.status()["owner"].is_null());
+    assert_eq!(
+        live.stop(Some("conversation-a")).unwrap_err().code,
+        ErrorCode::NotOwner
+    );
+    assert_eq!(live.stop(None).unwrap().id, ownerless.id);
 }
 
 #[test]
@@ -264,7 +318,7 @@ fn a_stopped_recording_ends_a_future_read_once_its_end_passes() {
     let live = Live::new(Box::new(Unsupported));
     live.start(&pattern_args()).unwrap();
     std::thread::sleep(Duration::from_millis(300));
-    let recording = live.stop().unwrap();
+    let recording = live.stop(None).unwrap();
     let end_us = recording.clock.now_us() + 300_000;
     let asked = Instant::now();
     let output = run_read(

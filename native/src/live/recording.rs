@@ -112,6 +112,8 @@ pub struct Recording {
     pub pcm: Vec<(AudioSource, Arc<Mutex<PcmRing>>)>,
     /// Its decode workers.
     pub workers: DecodeWorkers,
+    /// Who started it, as the `start` request named them; only they may stop it by owner.
+    pub owner: Option<String>,
     media: Mutex<Option<Box<dyn LiveMedia>>>,
 }
 
@@ -149,8 +151,20 @@ impl Recording {
             ring: parts.ring,
             pcm: parts.pcm,
             workers: parts.workers,
+            owner: None,
             media: Mutex::new(Some(parts.media)),
         })
+    }
+
+    /// The recording, owned by `owner`.
+    pub fn owned_by(self, owner: Option<String>) -> Self {
+        Self { owner, ..self }
+    }
+
+    /// Whether a request naming `owner` may act as the recording's owner: it names the owner
+    /// the recording started with.
+    pub fn is_owned_by(&self, owner: &str) -> bool {
+        self.owner.as_deref() == Some(owner)
     }
 
     /// Whether `stop` has not yet run.
@@ -257,6 +271,7 @@ impl Recording {
             "audio_sources": self.audio_states(),
             "dropped_frames": dropped,
             "cursor_taken": cursor_taken,
+            "owner": self.owner,
             "ring_bytes": ring_bytes,
             "in_flight_bytes": in_flight_bytes,
         })));

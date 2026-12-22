@@ -45,6 +45,7 @@ pub(super) fn blob(
         .onsets_in(covered.start_us, covered.end_us);
     let mut header = object(json!({
         "recording_id": recording.id,
+        "owner": recording.owner,
         "start_us": covered.start_us,
         "end_us": covered.end_us,
         "fps": (fps * 1_000.0).round() / 1_000.0,

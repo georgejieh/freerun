@@ -26,6 +26,8 @@ pub enum ErrorCode {
     ConsentRequired,
     /// The request was cancelled before it produced anything.
     Cancelled,
+    /// The running recording belongs to another owner than the request names.
+    NotOwner,
     /// The daemon failed.
     Internal,
 }
@@ -42,6 +44,7 @@ impl ErrorCode {
             Self::Unsupported => "unsupported",
             Self::ConsentRequired => "consent_required",
             Self::Cancelled => "cancelled",
+            Self::NotOwner => "not_owner",
             Self::Internal => "internal",
         }
     }
