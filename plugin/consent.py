@@ -283,10 +283,10 @@ class Consent:
         return refusal_error(CONSENT_REQUIRED)
 
     def read_refusal(self, conversation_id: str, session_id: str) -> str | None:
-        """The tool error for reading live capture, or None when it may be read.
+        """The tool error for using live capture other than starting it, or None when allowed.
 
-        Reading needs the same local session and approval as starting, but a subagent or fork of
-        the conversation may read.
+        Reading, watching, marking, acting and stopping need the same local session and approval
+        as starting, but a subagent or fork of the conversation may do them.
         """
         if self.not_local():
             return refusal_error(NOT_HERE)

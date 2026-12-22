@@ -592,13 +592,20 @@ def test_a_direct_call_never_restarts_freerund_after_it_exited(gone: GoneDaemon)
     assert gone.spawned == gone.installed == []
 
 
-def test_a_tool_request_still_starts_freerund(gone: GoneDaemon) -> None:
+def test_only_a_start_request_starts_freerund(gone: GoneDaemon) -> None:
     with pytest.raises(DaemonError):
         gone.live.request("status", {}, 1.0)
-    assert gone.spawned == gone.installed == [1]
+    assert gone.spawned == gone.installed == []
     with pytest.raises(DaemonError):
-        gone.live.request("status", {}, 1.0, may_start=False)
+        gone.live.request("start", {}, 1.0, may_start=True)
     assert gone.spawned == gone.installed == [1]
+
+
+def test_acting_never_starts_freerund(gone: GoneDaemon) -> None:
+    gone.acting._call = lambda *_, **__: CLICKED
+    result = json.loads(gone.acting.act_and_watch({"action": "click", "element": 3}, **IDS))
+    assert gone.spawned == gone.installed == []
+    assert result["error"] == "No recording is running. Call freerun_start to start one."
 
 
 def test_the_context_line_needs_consent() -> None:

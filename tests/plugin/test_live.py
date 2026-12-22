@@ -8,7 +8,7 @@ import pytest
 from freerun.plugin import window_target
 from freerun.plugin.budget import Limits
 from freerun.plugin.consent import CONSENT_REQUIRED, NOT_MAIN_AGENT, Consent
-from freerun.plugin.daemon import DaemonClient, DaemonRequestError
+from freerun.plugin.daemon import DaemonClient, DaemonNotRunning, DaemonRequestError
 from freerun.plugin.handlers import FileTools
 from freerun.plugin.live import START_NOTE, LiveTools
 from freerun.plugin.live_errors import FULL_RESOLUTION, NOT_RECORDING_READ
@@ -121,6 +121,43 @@ def test_a_subagent_may_read_but_not_start() -> None:
     turn.delegated = True
     assert error_of(child.tools.start({}, **IDS))["error"] == NOT_MAIN_AGENT
     assert error_of(child.tools.status({}, **IDS)) == {"recording": False}
+
+
+@pytest.mark.parametrize("tool", ["watch", "mark", "stop", "read"])
+def test_a_subagent_of_an_approved_conversation_may_do_all_but_start(tool: str) -> None:
+    turn = LocalTurn()
+    child = fixture_with({"read": read_blob(), "watch": read_blob()})
+    child.consent = Consent(turn)
+    child.tools._consent = child.consent
+    child.grant()
+    turn.delegated = True
+    result = getattr(child.tools, tool)({"seconds": 1, "label": "x"}, **IDS)
+    assert "consent_required" not in str(result)
+    assert NOT_MAIN_AGENT not in str(result)
+    assert child.client.requests
+
+
+@pytest.mark.parametrize("tool", ["status", "metadata", "read", "watch", "mark"])
+def test_reading_tools_never_start_freerund(live: Fixture, tool: str) -> None:
+    getattr(live.tools, tool)({"seconds": 1}, **IDS)
+    assert live.client.may_start
+    assert not any(live.client.may_start)
+
+
+def test_status_without_freerund_says_nothing_records() -> None:
+    def no_daemon(_: Settings, *, may_start: bool = True) -> DaemonClient:
+        assert may_start is False
+        raise DaemonNotRunning("freerund is not running")
+
+    fixture = fixture_with({})
+    fixture.grant()
+    fixture.tools._attach = no_daemon
+    assert json.loads(fixture.tools.status({}, **IDS)) == {"recording": False}
+
+
+def test_start_may_start_freerund(live: Fixture) -> None:
+    live.tools.start({}, **IDS)
+    assert live.client.may_start == [True]
 
 
 def test_start_records_the_screen_with_the_screen_audio_by_default(live: Fixture) -> None:

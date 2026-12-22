@@ -292,7 +292,7 @@ class Acting:
         computer_use's wait.
         """
         session_id = session_id or ""
-        refused = self._consent.refusal(conversation_id or "", session_id)
+        refused = self._consent.read_refusal(conversation_id or "", session_id)
         if refused is not None:
             return refused
         tool = self._offers.tool_for(session_id)
@@ -426,15 +426,13 @@ class Acting:
         ago_us = max(0, round(duration_ms * 1_000)) if is_number else 0
         fields = delivery.fields()
         try:
-            start = self._event(
-                "action_start", label, {**fields, "ago_us": ago_us}, HOOK_TIMEOUT_S, may_start=False
-            )
+            start = self._event("action_start", label, {**fields, "ago_us": ago_us}, HOOK_TIMEOUT_S)
             recording = start.get("recording_id")
             if isinstance(recording, str):
                 fields = {**fields, "recording_id": recording}
-            self._event("action_end", label, fields, HOOK_TIMEOUT_S, may_start=False)
+            self._event("action_end", label, fields, HOOK_TIMEOUT_S)
             if delivery.takes_cursor:
-                self._take_cursor(session_id, start, label, HOOK_TIMEOUT_S, may_start=False)
+                self._take_cursor(session_id, start, label, HOOK_TIMEOUT_S)
         except FAILURES as error:
             logger.debug("freerun could not put %s on the timeline: %s", label, error)
 
@@ -458,7 +456,7 @@ class Acting:
     def _is_recording(self) -> bool:
         """Whether freerund reports a running or paused recording; False when it cannot say."""
         try:
-            status = self._live.request("status", {}, HOOK_TIMEOUT_S, may_start=False)
+            status = self._live.request("status", {}, HOOK_TIMEOUT_S)
         except FAILURES:
             return False
         if not isinstance(status, dict) or status.get("recording") is not True:
@@ -481,13 +479,9 @@ class Acting:
         label: str,
         fields: Mapping[str, object],
         timeout_s: float,
-        *,
-        may_start: bool = True,
     ) -> dict[str, object]:
         """The answer freerund gives to adding a `kind` event with `label` and `fields`."""
-        answer = self._live.request(
-            "event", {"kind": kind, "label": label, **fields}, timeout_s, may_start=may_start
-        )
+        answer = self._live.request("event", {"kind": kind, "label": label, **fields}, timeout_s)
         if not isinstance(answer, dict) or not isinstance(answer.get("t_us"), int):
             raise DaemonError(f"freerund answered `event` without a time: {answer!r}")
         return answer
@@ -498,8 +492,6 @@ class Acting:
         start: Mapping[str, object],
         label: str,
         timeout_s: float,
-        *,
-        may_start: bool = True,
     ) -> None:
         """Add `cursor_taken` at the action's start and count it for the session.
 
@@ -508,7 +500,7 @@ class Acting:
         fields = {"t_us": start["t_us"]}
         if isinstance(start.get("recording_id"), str):
             fields["recording_id"] = start["recording_id"]
-        self._event("cursor_taken", label, fields, timeout_s, may_start=may_start)
+        self._event("cursor_taken", label, fields, timeout_s)
         self._live.count_cursor_taken(session_id, str(start.get("recording_id", "")))
 
 

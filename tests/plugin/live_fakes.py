@@ -123,8 +123,14 @@ class FakeClient:
         return answer
 
     def submit(
-        self, op: str, args: dict[str, object] | None = None, *, timeout_s: float
+        self,
+        op: str,
+        args: dict[str, object] | None = None,
+        *,
+        timeout_s: float,
+        may_start: bool = True,
     ) -> FakePending:
+        self.may_start.append(may_start)
         pending = FakePending(
             len(self.requests) + 1, op, self.answer(op, args or {}), is_held=op in self.held
         )
