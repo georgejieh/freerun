@@ -29,6 +29,8 @@ hermes plugins install georgejieh/freerun
 hermes plugins enable freerun
 ```
 
+Hermes loads a plugin when it starts, so after installing or updating freerun, restart Hermes, including the gateway (`hermes gateway restart`) if it runs.
+
 To work on the plugin, link a checkout into a separate development Hermes home instead. [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) describes `scripts/dev_link.py`.
 
 The plugin adds these tools and two skills:
@@ -40,7 +42,7 @@ The plugin adds these tools and two skills:
 - `freerun_act_and_watch` runs one action of Hermes's `computer_use` tool, such as a click or a key press, and returns its result with the frames and audio from the moment it started. It does not check that `computer_use` targets the recorded window. If the action succeeds but the read fails, it returns the action's text and the error. Actions the agent runs with `computer_use` itself are put on the recording's timeline too, and an action that takes your pointer and focus is counted, so `freerun_status` says how often that happened (successful actions delivered in the foreground, not observed pointer movement).
 - While freerun records, a `computer_use` action that would take your pointer and focus (foreground delivery) waits until you have not touched the keyboard or mouse for 1 s, for up to 10 s; if you are still busy then, the agent is told to use background delivery or try later. Background actions never wait. Each wait is on the recording's timeline.
 - In a conversation that approved freerun, when the latest request freerun could read for the session listed `web_search`, directly or in a recognised Tool Search catalog, a check stops `computer_use` from typing a web search into a browser's address bar or a search engine's box and tells the agent to use `web_search` instead. It recognises the browser and the field from `computer_use`'s earlier results and arguments and from the current call's `app` argument, and allows anything it cannot place, so it can miss. In other conversations it checks nothing and keeps nothing. The `guard_screen_search` setting turns it off.
-- The `/freerun` command takes `start [target]`, `stop`, `mark [label]` and `status`, so you can control a recording yourself, even while the agent is working. It acts only in a conversation where you already approved freerun: Hermes runs a command that `/loop` repeats the same way as one you type, so `/freerun start` cannot be the approval. Approve freerun from the conversation first, by asking the agent to record.
+- The `/freerun` command takes `start [target]`, `stop`, `mark [label]` and `status`, so you can control a recording yourself, even while the agent is working. `stop` works in any local conversation. The others act only in a conversation where you already approved freerun: Hermes runs a command that `/loop` repeats the same way as one you type, so `/freerun start` cannot be the approval. Approve freerun from the conversation first, by asking the agent to record.
 - The `freerun:video-review` skill describes how to review a video. The `freerun:playtest` skill describes how to record and review a repeatable run of a Godot game.
 
 ## Downloading freerund
