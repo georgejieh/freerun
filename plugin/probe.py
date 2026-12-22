@@ -3,7 +3,6 @@
 import json
 import math
 import re
-import shutil
 import threading
 import time
 from dataclasses import dataclass
@@ -11,6 +10,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from .process import ProcessTimeoutError, run
+from .programs import find_program
 
 PROBE_TIMEOUT_S = 30.0
 PROBE_CEILING_BYTES = 1024 * 1024
@@ -71,8 +71,11 @@ class VideoInfo:
 
 
 def find_tool(name: str) -> str | None:
-    """Path of `name` (`ffmpeg` or `ffprobe`) on PATH, which includes the tools Hermes manages."""
-    return shutil.which(name)
+    """Path of `name` (`ffmpeg` or `ffprobe`) on PATH, which includes the tools Hermes manages.
+
+    The current folder is never searched; see `find_program`.
+    """
+    return find_program(name)
 
 
 def probe(path: Path, ffprobe: str, *, deadline_s: float | None = None) -> VideoInfo:

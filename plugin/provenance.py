@@ -21,12 +21,12 @@ import binascii
 import json
 import logging
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 from .install_error import InstallError
+from .programs import find_program
 from .release_http import HttpStatusError, https_get
 from .snappy_block import SnappyError, decompress
 
@@ -209,15 +209,22 @@ def verify_provenance(digest: str, version: str) -> str:
 
 
 def find_gh() -> str | None:
-    """The path of the gh CLI, or None when it is not installed."""
-    return shutil.which("gh")
+    """The absolute path of the gh CLI on PATH, or None when it is not installed.
+
+    The current folder is never searched; see `find_program`.
+    """
+    return find_program("gh")
 
 
 def run_gh(command: list[str]) -> subprocess.CompletedProcess[str]:
-    """Runs the gh CLI with `command`, its output captured, without a console window."""
+    """Runs the gh CLI at the absolute path `command[0]` from gh's own folder.
+
+    Its output is captured, and it runs without a console window.
+    """
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     return subprocess.run(
         command,
+        cwd=Path(command[0]).parent,
         capture_output=True,
         text=True,
         encoding="utf-8",
