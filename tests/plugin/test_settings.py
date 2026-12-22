@@ -198,6 +198,16 @@ def test_one_bad_excluded_app_keeps_capture_from_starting_rather_than_dropping_t
     assert "'C:/apps/x.exe' is not an executable's file name" in reason
 
 
+def test_excluded_apps_too_long_to_send_to_freerund_keep_capture_from_starting() -> None:
+    wide = [f"{index:02}{chr(0x1D11E) * 249}.exe" for index in range(64)]
+    refused = Settings.from_mapping({"excluded_apps": wide})
+    [reason] = refused.capture_refusals
+    assert "bytes of UTF-8" in reason
+    accepted = Settings.from_mapping({"excluded_apps": wide[:30]})
+    assert accepted.capture_refusals == ()
+    assert len(accepted.excluded_apps) == 30
+
+
 @pytest.mark.parametrize(
     "raw",
     [
