@@ -430,7 +430,7 @@ def test_a_daemon_of_another_protocol_is_unreachable_not_absent(
         old = threading.Thread(target=serve_old_protocol, args=(listener, key, ops))
         old.start()
         client = DaemonClient(Settings(), tmp_path)
-        with pytest.raises(DaemonUnreachable, match="protocol 99") as raised:
+        with pytest.raises(DaemonUnreachable, match="protocol 99"):
             client.request("status", timeout_s=WAIT_S, may_start=False)
         old.join(WAIT_S)
     assert ops == ["hello"]

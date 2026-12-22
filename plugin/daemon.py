@@ -443,10 +443,10 @@ class DaemonClient:
     ) -> tuple[_Channel | None, str | None]:
         """A channel to the daemon `info` describes, or None and why it could not be used.
 
-        The reason is None when no pipe has the name `info` gives, so no daemon runs there.
-        Otherwise it says why the daemon that runs there could not be used: it may still be
-        recording. A daemon of another protocol version is retired only when `may_retire` is
-        true.
+        The reason is None when no pipe has the name `info` gives, so no daemon runs there, and
+        after a daemon of another protocol version was retired. Otherwise it says why the daemon
+        that runs there could not be used: it may still be recording. A daemon of another
+        protocol version is retired only when `may_retire` is true.
         """
         try:
             connection = daemon_pipe.open_pipe(info.endpoint, deadline)
@@ -454,6 +454,26 @@ class DaemonClient:
             return None, None
         except TimeoutError:
             return None, "its pipe stayed busy"
+        try:
+            return self._attach_to(connection, info, deadline, retired, may_retire=may_retire)
+        except BaseException:
+            connection.close()
+            raise
+
+    def _attach_to(
+        self,
+        connection: Connection,
+        info: DaemonInfo,
+        deadline: float,
+        retired: set[str],
+        *,
+        may_retire: bool,
+    ) -> tuple[_Channel | None, str | None]:
+        """`_open` once the pipe is open: the handshake and `hello` on `connection`.
+
+        Closes `connection` unless it returns a channel on it.
+        """
+        problem = None
         try:
             handshake_deadline = min(deadline, time.monotonic() + HANDSHAKE_TIMEOUT_S)
             daemon_pipe.handshake(connection, info.key, handshake_deadline)
@@ -464,23 +484,16 @@ class DaemonClient:
                 f"it speaks protocol {hello.get('protocol')!r}, and this plugin speaks "
                 f"{PROTOCOL_VERSION}"
             )
-            if not may_retire:
-                connection.close()
-                return None, problem
-            logger.info("freerund speaks protocol %r; restarting it", hello.get("protocol"))
-            retired.add(info.endpoint)
-            daemon_pipe.retire(connection, f"{self._token}-retire", deadline)
+            if may_retire:
+                logger.info("freerund speaks protocol %r; restarting it", hello.get("protocol"))
+                retired.add(info.endpoint)
+                daemon_pipe.retire(connection, f"{self._token}-retire", deadline)
+                problem = None
         except TimeoutError:
-            connection.close()
-            return None, "it did not answer in time"
+            problem = "it did not answer in time"
         except DaemonGone as error:
-            connection.close()
-            return None, f"it ended the connection: {error}"
+            problem = f"it ended the connection: {error}"
         except wire.WireError as error:
-            connection.close()
-            return None, f"it broke the wire format: {error}"
-        except BaseException:
-            connection.close()
-            raise
+            problem = f"it broke the wire format: {error}"
         connection.close()
-        return None, None
+        return None, problem

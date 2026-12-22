@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 from freerun.plugin import window_target
 from freerun.plugin.budget import Limits
-from freerun.plugin.consent import CONSENT_REQUIRED, NOT_MAIN_AGENT, Consent
 from freerun.plugin.command import FreerunCommand
+from freerun.plugin.consent import CONSENT_REQUIRED, NOT_MAIN_AGENT, Consent
 from freerun.plugin.daemon import (
     DaemonClient,
     DaemonNotRunning,

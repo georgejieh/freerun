@@ -72,19 +72,25 @@ def daemon_failure(error: DaemonError | TimeoutError, op: str) -> str:
     """The tool error for `error`, met while running freerund's `op`."""
     if isinstance(error, DaemonRequestError):
         return tool_error(request_error_message(error, op), error.code)
+    message, code = failure_message(error, op)
+    return tool_error(message, code)
+
+
+def failure_message(error: DaemonError | TimeoutError, op: str) -> tuple[str, str]:
+    """What the model reads, and the code, for `error` other than an error answer."""
     if isinstance(error, DaemonNotRunning):
-        return tool_error(NOT_RECORDING_READ if op in READ_OPS else NOT_RECORDING, "not_recording")
+        return NOT_RECORDING_READ if op in READ_OPS else NOT_RECORDING, "not_recording"
     if isinstance(error, DaemonUnreachable):
         logger.warning("freerun %s: %s", op, error)
-        return tool_error(UNREACHABLE.format(reason=error.reason), "daemon_unreachable")
+        return UNREACHABLE.format(reason=error.reason), "daemon_unreachable"
     if isinstance(error, DaemonUnsupported):
-        return tool_error(OFF_WINDOWS, "unsupported")
+        return OFF_WINDOWS, "unsupported"
     if isinstance(error, TimeoutError):
-        return tool_error(f"freerund did not answer `{op}` in time; try again.", "timeout")
+        return f"freerund did not answer `{op}` in time; try again.", "timeout"
     logger.warning("freerun %s failed: %s", op, error)
     if isinstance(error, DaemonGone):
-        return tool_error(f"{error}; try again.", "daemon_gone")
-    return tool_error(str(error), "daemon_failed")
+        return f"{error}; try again.", "daemon_gone"
+    return str(error), "daemon_failed"
 
 
 def request_error_message(error: DaemonRequestError, op: str) -> str:

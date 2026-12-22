@@ -106,6 +106,11 @@ class Consent:
     for the user's answer. A call that skips the hooks, such as one through `ctx.dispatch_tool`,
     finds no grant and is refused by `refusal`. Hermes calls hooks and tools from several
     threads, so every access holds the lock.
+
+    It also keeps the owner of this process's recording: the conversation that started it and
+    the exact owner id freerund accepted. The id stays the same for the recording's life, while
+    the conversation follows a grant that moves from a session id to a conversation id, and the
+    owner's grant is never dropped to make room for others.
     """
 
     def __init__(self, turn: Turn) -> None:
@@ -115,6 +120,8 @@ class Consent:
         self._other_prompt: dict[str, None] = {}
         self._requests: dict[tuple[str, str], Request] = {}
         self._conversations: dict[str, str] = {}
+        # The conversation that owns this process's recording, and the owner id freerund holds.
+        self._owner: tuple[str, str] | None = None
 
     def blocker(self) -> str | None:
         """Why no capture may start in the running turn, whatever was approved, or None."""
@@ -211,7 +218,7 @@ class Consent:
                 remember(self._other_prompt, request.conversation)
                 return
             self._other_prompt.pop(request.conversation, None)
-            remember(self._grants, request.conversation)
+            remember(self._grants, request.conversation, keep=self._is_owner)
 
     def on_post_tool_call(
         self, *, session_id: str = "", tool_call_id: str = "", **_: object
@@ -228,7 +235,7 @@ class Consent:
             return
         with self._lock:
             conversation = self._conversations.get(old_session_id, old_session_id)
-            remember(self._conversations, session_id, conversation, keep=self._is_granted)
+            remember(self._conversations, session_id, conversation, keep=self._holds_granted)
 
     def on_session_finalize(self, *, session_id: str = "", **_: object) -> None:
         """Drop the grant of a conversation whose session was closed."""
@@ -325,17 +332,56 @@ class Consent:
             known = self._conversations.get(session_id, session_id)
             if known != conversation_id and known in self._grants:
                 del self._grants[known]
-                remember(self._grants, conversation_id)
-            remember(self._conversations, session_id, conversation_id, keep=self._is_granted)
+                if self._owner is not None and self._owner[0] == known:
+                    self._owner = (conversation_id, self._owner[1])
+                remember(self._grants, conversation_id, keep=self._is_owner)
+            remember(self._conversations, session_id, conversation_id, keep=self._holds_granted)
         return conversation_id
 
-    def _is_granted(self, conversation: object) -> bool:
-        """Whether `conversation` holds a grant; the caller holds the lock.
+    def _holds_granted(self, _: object, conversation: object) -> bool:
+        """Whether a session's `conversation` holds a grant; the caller holds the lock.
 
         A session's conversation is kept while it holds a grant, however many other sessions
         come later, so the end of an owner's session still finds the owner.
         """
         return conversation in self._grants
+
+    def _is_owner(self, conversation: object, _: object) -> bool:
+        """Whether `conversation` owns this process's recording; the caller holds the lock."""
+        return self._owner is not None and self._owner[0] == conversation
+
+    def own(self, conversation: str) -> None:
+        """Note that `conversation` started this process's recording under its own name.
+
+        freerund holds that name as the owner id until the recording ends, so it is kept even
+        when the conversation's grant later moves to another key.
+        """
+        with self._lock:
+            self._owner = (conversation, conversation)
+
+    def owner_id(self, conversation: str) -> str | None:
+        """The owner id freerund holds when `conversation` owns this process's recording."""
+        with self._lock:
+            if self._owner is not None and self._owner[0] == conversation:
+                return self._owner[1]
+            return None
+
+    def is_owner_id(self, owner_id: str) -> bool:
+        """Whether `owner_id` is the id under which this process's recording was started."""
+        with self._lock:
+            return self._owner is not None and self._owner[1] == owner_id
+
+    def disown(self, conversation: str | None = None) -> str | None:
+        """Forget the owner of this process's recording: `conversation`'s, or any when None.
+
+        Returns the owner id freerund held, or None when `conversation` owned nothing.
+        """
+        with self._lock:
+            if self._owner is None or conversation not in {None, self._owner[0]}:
+                return None
+            owner_id = self._owner[1]
+            self._owner = None
+            return owner_id
 
     def end(self, session_id: str) -> str:
         """Forget `session_id`, and drop the grant and pending starts of its conversation.
@@ -370,18 +416,19 @@ def remember(
     key: object,
     value: object = None,
     *,
-    keep: Callable[[object], bool] | None = None,
+    keep: Callable[[object, object], bool] | None = None,
 ) -> None:
     """Set `key` as the newest entry of `table`, keeping the `MAX_ENTRIES` newest.
 
-    An entry whose value `keep` is true for is never dropped, so the table may hold more.
+    An entry for whose key and value `keep` is true is never dropped, so the table may hold
+    more.
     """
     table.pop(key, None)
     table[key] = value
     excess = len(table) - MAX_ENTRIES
     if excess <= 0:
         return
-    droppable = [name for name, held in table.items() if keep is None or not keep(held)]
+    droppable = [name for name, held in table.items() if keep is None or not keep(name, held)]
     for name in droppable[:excess]:
         del table[name]
 

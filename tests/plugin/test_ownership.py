@@ -242,3 +242,114 @@ def test_the_owner_is_found_after_many_other_sessions() -> None:
         process.consent.conversation_of(f"conversation-x{index}", f"session-x{index}")
     assert process.tools.on_session_finalize(session_id="session-1") == SESSION_END_MESSAGE
     assert not process.recorder.recording
+
+
+def test_a_grant_moved_to_its_conversation_still_stops_the_recording_it_started() -> None:
+    process = Process(Recorder())
+    approve(process.consent, "", "session-1")
+    assert "error" not in json.loads(process.tools.start({}, session_id="session-1"))
+    assert process.recorder.owner == "session-1"
+    status = json.loads(process.tools.status({}, **OWNER))
+    assert status["owner"] == "this conversation"
+    assert process.tools.on_session_finalize(session_id="session-1") == SESSION_END_MESSAGE
+    assert not process.recorder.recording
+    assert process.client.released
+
+
+def test_the_owner_may_stop_by_tool_after_its_grant_moved() -> None:
+    process = Process(Recorder())
+    approve(process.consent, "", "session-1")
+    process.tools.start({}, session_id="session-1")
+    assert json.loads(process.tools.stop({}, **OWNER))["recording_id"] == "ab"
+    assert not process.recorder.recording
+
+
+def test_the_owners_grant_outlives_every_later_grant() -> None:
+    process = started()
+    for index in range(MAX_ENTRIES + 10):
+        approve(process.consent, f"conversation-x{index}", f"session-x{index}")
+    assert process.consent.holds_grant("conversation-1")
+    assert "error" not in json.loads(process.tools.status({}, **OWNER))
+    assert process.tools.on_session_finalize(session_id="session-1") == SESSION_END_MESSAGE
+    assert not process.recorder.recording
+
+
+def test_a_release_put_off_by_an_open_request_runs_when_it_ends() -> None:
+    process = started()
+    process.client.held = frozenset({"watch"})
+    watching = threading.Thread(target=process.tools.watch, args=({"seconds": 1},), kwargs=OTHER)
+    watching.start()
+    assert process.client.submitted.wait(5)
+    end_session(process, "session-1")
+    end_session(process, "session-2")
+    assert not process.recorder.recording
+    assert not process.client.released
+    for pending in process.client.pending.values():
+        pending.released.set()
+    watching.join(5)
+    assert process.client.released
+    assert not process.tools.is_attached()
+
+
+def test_a_status_that_fails_never_releases_the_owners_connection() -> None:
+    process = started()
+    process.recorder.status = lambda _: TimeoutError("freerund did not answer `status` in time")
+    process.client.answers["status"] = process.recorder.status
+    assert process.tools.on_session_finalize(session_id="session-2") is None
+    assert not process.client.released
+    assert process.recorder.recording
+
+
+def test_a_start_during_a_release_check_keeps_its_recording() -> None:
+    process = started()
+    process.tools.on_session_finalize(session_id="session-1")
+    process.client.released = False
+    assert "error" not in json.loads(process.tools.start({}, **OTHER))
+    approve(process.consent, "conversation-1", "session-1")
+    starting = threading.Thread(target=process.tools.start, args=({},), kwargs=OWNER)
+    checked = threading.Event()
+    real_status = process.recorder.status
+
+    def status_while_a_start_begins(args: dict[str, object]) -> object:
+        answer = real_status(args)
+        if not checked.is_set():
+            checked.set()
+            starting.start()
+            starting.join(0.3)
+        return answer
+
+    process.client.answers["status"] = status_while_a_start_begins
+    assert process.tools.on_session_finalize(session_id="session-2") == SESSION_END_MESSAGE
+    starting.join(5)
+    assert checked.is_set()
+    assert process.recorder.recording
+    assert process.recorder.owner == "conversation-1"
+    assert not process.client.released
+    assert process.tools.is_attached()
+
+
+def test_the_end_of_a_session_never_waits_for_a_first_use_download() -> None:
+    downloading = threading.Event()
+    downloaded = threading.Event()
+    recorder = Recorder()
+    process = Process(recorder)
+    process.approve(OWNER)
+    process.approve(OTHER)
+
+    def attach_after_a_download(_: Settings, *, may_start: bool = True) -> FakeClient:
+        downloading.set()
+        assert downloaded.wait(5)
+        return process.client
+
+    process.tools._attach = attach_after_a_download
+    starting = threading.Thread(target=process.tools.start, args=({},), kwargs=OWNER)
+    starting.start()
+    assert downloading.wait(5)
+    ending = threading.Thread(target=end_session, args=(process, "session-2"))
+    ending.start()
+    ending.join(1)
+    assert not ending.is_alive()
+    downloaded.set()
+    starting.join(5)
+    assert recorder.recording
+    assert recorder.owner == "conversation-1"
