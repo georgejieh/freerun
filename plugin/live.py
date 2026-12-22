@@ -10,8 +10,8 @@ freerund stops a recording when the connection that started it ends, as it does 
 process exits. So when freerund gives no answer to a `start` or `stop`, the plugin does not try
 to work out what happened: it closes the connection the request went on, so freerund stops any
 recording this process started once it sees the connection end, and drops the owner record with
-it. The answer says only that: a freerund that has stopped responding stops nothing, and the
-stop hotkey is then the way to stop it.
+it. The answer says only that, and how a person stops a recording: the stop hotkey, and, when
+the hotkey does nothing, as while freerund has stopped responding, ending freerund.exe.
 """
 
 import contextlib

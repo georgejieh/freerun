@@ -427,7 +427,8 @@ def test_a_session_end_whose_stop_gets_no_answer_closes_the_connection() -> None
     process.client.answers["status"] = TimeoutError("freerund did not answer `status` in time")
     message = process.tools.on_session_finalize(session_id="session-1")
     assert message == SESSION_END_UNANSWERED.format(
-        stop="freerun's stop hotkey (ctrl+alt+shift+x) stops it."
+        stop="press freerun's stop hotkey (ctrl+alt+shift+x); if the hotkey does nothing, end "
+        "freerund.exe in Task Manager, which stops the recording."
     )
     assert not process.recorder.recording
     assert process.client.ops() == ["start", "stop"]
@@ -791,3 +792,55 @@ def test_a_start_on_a_connection_that_ended_before_it_was_sent_says_freerund_is_
     assert "freerund never received `start`" in failed["error"]
     assert process.client.ops() == ["start"]
     assert not process.tools._ownership.answers_to("conversation-2")
+
+
+CUSTOM_HOTKEY = Settings.from_mapping({"hotkey_stop": "ctrl+alt+f9"})
+CUSTOM_ADVICE = (
+    "press freerun's stop hotkey (ctrl+alt+f9); if the hotkey does nothing, end freerund.exe in "
+    "Task Manager, which stops the recording."
+)
+
+
+def started_with_custom_hotkey() -> Process:
+    process = Process(Recorder(), settings=CUSTOM_HOTKEY)
+    process.approve(OWNER)
+    assert "error" not in json.loads(process.tools.start({}, **OWNER))
+    process.client.answers["stop"] = TimeoutError("freerund did not answer `stop` in time")
+    return process
+
+
+def test_every_unknown_outcome_names_the_configured_hotkey_and_task_manager() -> None:
+    process = Process(Recorder(), settings=CUSTOM_HOTKEY)
+    process.approve(OWNER)
+    process.client.answers["start"] = answered_late(process.start_answer, TimeoutError("late"))
+    assert json.loads(process.tools.start({}, **OWNER))["error"].endswith(CUSTOM_ADVICE)
+    process = Process(Recorder(), settings=CUSTOM_HOTKEY)
+    process.approve(OWNER)
+    process.client.answers["start"] = answered_late(process.start_answer, TimeoutError("late"))
+    assert process.run("start", "session-1").endswith(CUSTOM_ADVICE)
+    process = started_with_custom_hotkey()
+    assert json.loads(process.tools.stop({}, **OWNER))["error"].endswith(CUSTOM_ADVICE)
+    assert started_with_custom_hotkey().run("stop", "session-9").endswith(CUSTOM_ADVICE)
+    process = started_with_custom_hotkey()
+    shown = process.tools.on_session_finalize(session_id="session-1")
+    assert shown == SESSION_END_UNANSWERED.format(stop=CUSTOM_ADVICE)
+
+
+def test_a_lost_answer_to_a_stop_of_another_processs_recording_claims_nothing_it_cannot_know() -> (
+    None
+):
+    recorder = Recorder()
+    started(recorder)
+    elsewhere = Process(recorder)
+    elsewhere.client.answers["stop"] = answered_late(recorder.stop, TimeoutError("late"))
+    shown = elsewhere.run("stop", "session-9")
+    assert not recorder.recording
+    assert "keeps running" not in shown
+    assert "may have stopped the recording before the answer was lost" in shown
+    assert "it does not stop a recording another process started" in shown
+    elsewhere = Process(recorder)
+    elsewhere.approve(OWNER)
+    elsewhere.client.answers["stop"] = TimeoutError("late")
+    failed = json.loads(elsewhere.tools.stop({}, **OWNER))["error"]
+    assert "keeps running" not in failed
+    assert "freerund may have stopped it before the answer was lost" in failed

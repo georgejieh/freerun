@@ -21,7 +21,8 @@ USAGE = f"Usage: /freerun {ARGS_HINT}"
 UNUSABLE = (
     "freerun cannot use freerund: {reason}. It may be recording your screen, and freerun cannot "
     "tell. Press freerun's stop hotkey (hotkey_stop, ctrl+alt+shift+x by default) to stop any "
-    "recording it holds. Closing the Hermes process that started the recording also stops it."
+    "recording it holds. Closing the Hermes process that started the recording also stops it. "
+    "If neither does, end freerund.exe in Task Manager, which stops the recording."
 )
 NO_ANSWER = {
     "start": (
@@ -30,10 +31,11 @@ NO_ANSWER = {
         "responding. Check with /freerun status. If a recording still runs, {stop}"
     ),
     "stop": (
-        "freerun cannot tell whether the recording stopped: freerund did not answer. freerun "
-        "closed its connection to freerund, which stops a recording this Hermes process started "
-        "unless freerund has stopped responding; a recording another process started keeps "
-        "running. Check with /freerun status. If a recording still runs, {stop}"
+        "freerun cannot tell whether the recording stopped: freerund did not answer, and it may "
+        "have stopped the recording before the answer was lost. freerun closed its connection to "
+        "freerund, which stops a recording this Hermes process started unless freerund has "
+        "stopped responding; it does not stop a recording another process started. Check with "
+        "/freerun status. If a recording still runs, {stop}"
     ),
 }
 
