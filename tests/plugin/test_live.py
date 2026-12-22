@@ -11,8 +11,10 @@ from freerun.plugin.command import FreerunCommand
 from freerun.plugin.consent import CONSENT_REQUIRED, NOT_MAIN_AGENT, Consent
 from freerun.plugin.daemon import (
     DaemonClient,
+    DaemonError,
     DaemonGone,
     DaemonNotRunning,
+    DaemonRefused,
     DaemonRequestError,
     DaemonUnreachable,
 )
@@ -181,11 +183,47 @@ def test_a_freerund_that_cannot_be_used_is_never_called_not_recording(tool: str)
     assert "protocol 2" in result["error"]
     assert "may be recording" in result["error"]
     assert "stop hotkey" in result["error"]
+    assert "Tell the user" in result["error"]
+    assert "closing the Hermes process" in result["error"]
     command = FreerunCommand(fixture.tools, fixture.consent)
     for words in ("stop", "status"):
         shown = command(words, session_id=SESSION, platform="cli")
-        assert "not recording" not in shown
-        assert "may be recording" in shown
+        assert shown == (
+            "freerun cannot use freerund: it speaks protocol 2, and this plugin speaks 3. It may "
+            "be recording your screen, and freerun cannot tell. Press freerun's stop hotkey "
+            "(hotkey_stop, ctrl+alt+shift+x by default) to stop any recording it holds. Closing "
+            "the Hermes process that started the recording also stops it."
+        )
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (
+            DaemonUnreachable("its daemon.json could not be read: access denied"),
+            "daemon_unreachable",
+        ),
+        (DaemonRefused("the endpoint does not hold the key in daemon.json"), "daemon_refused"),
+    ],
+)
+def test_a_freerund_that_may_be_recording_gives_stop_guidance(
+    error: DaemonError, code: str
+) -> None:
+    def unusable(_: Settings, *, may_start: bool = True) -> DaemonClient:
+        raise error
+
+    fixture = fixture_with({})
+    fixture.grant()
+    fixture.tools._attach = unusable
+    result = error_of(fixture.tools.stop({}, **IDS))
+    assert result["code"] == code
+    assert "may be recording" in result["error"]
+    assert "stop hotkey" in result["error"]
+    shown = FreerunCommand(fixture.tools, fixture.consent)(
+        "stop", session_id=SESSION, platform="cli"
+    )
+    assert shown.startswith("freerun cannot use freerund: ")
+    assert "Press freerun's stop hotkey" in shown
 
 
 ENDED_STATUS = {

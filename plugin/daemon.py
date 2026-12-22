@@ -72,14 +72,15 @@ class DaemonNotRunning(DaemonError):  # noqa: N818 (the name says what happened)
 
 
 class DaemonUnreachable(DaemonError):  # noqa: N818 (the name says what happened)
-    """A freerund runs that this client cannot use, and the caller asked not to replace it.
+    """A freerund may run that this client cannot use, and the caller asked not to replace it.
 
-    It speaks another protocol version, its pipe stayed busy, or it did not finish the attach in
+    `daemon.json` could not be read or describes no daemon, its pipe could not be opened or
+    stayed busy, the daemon speaks another protocol version, or it did not finish the attach in
     time. It may be recording; `reason` says what went wrong.
     """
 
     def __init__(self, reason: str) -> None:
-        super().__init__(f"a freerund this plugin cannot use is running: {reason}")
+        super().__init__(f"freerun cannot use freerund: {reason}")
         self.reason = reason
 
 
@@ -102,21 +103,35 @@ class DaemonInfo:
 
     @classmethod
     def read(cls, runtime_dir: Path) -> "DaemonInfo | None":
-        """The info in `runtime_dir`, or None when it is missing or malformed."""
+        """The info in `runtime_dir`, or None when the file is missing, so no daemon runs.
+
+        Raises `DaemonUnreachable` when the file cannot be read or describes no daemon, since a
+        daemon may still run there.
+        """
+        path = runtime_dir / INFO_FILE
         try:
-            fields = json.loads((runtime_dir / INFO_FILE).read_bytes())
-        except (OSError, ValueError):
+            data = path.read_bytes()
+        except FileNotFoundError:
             return None
+        except OSError as error:
+            raise DaemonUnreachable(f"its {INFO_FILE} could not be read: {error}") from None
+        malformed = DaemonUnreachable(f"its {INFO_FILE} does not describe a daemon")
+        try:
+            fields = json.loads(data)
+        except ValueError:
+            raise malformed from None
         if not isinstance(fields, dict):
-            return None
+            raise malformed
         pid, endpoint, key = (fields.get(name) for name in ("pid", "endpoint", "key"))
         if not (type(pid) is int and isinstance(endpoint, str) and isinstance(key, str)):
-            return None
+            raise malformed
         try:
             key_bytes = bytes.fromhex(key)
         except ValueError:
-            return None
-        return cls(pid, endpoint, key_bytes) if len(key_bytes) == 32 else None
+            raise malformed from None
+        if len(key_bytes) != 32:
+            raise malformed
+        return cls(pid, endpoint, key_bytes)
 
 
 def default_runtime_dir() -> Path:
@@ -425,23 +440,31 @@ class DaemonClient:
 
         With `may_start` False it connects only to a running daemon that `daemon.json`
         describes and that speaks this protocol; it never starts or retires one, and never
-        downloads freerund. Time spent downloading it before a start extends `deadline`.
+        downloads freerund. Time spent downloading it before a start extends `deadline`. Raises
+        `DaemonUnreachable` when a daemon may run that it cannot use, `DaemonRefused` when one
+        fails the handshake, and `DaemonNotRunning` when none runs and it may not start one.
         """
         retired: set[str] = set()
         spawns = 0
         daemon_path: Path | None = None
+        unusable = None
         while True:
-            info = DaemonInfo.read(self._runtime_dir)
-            problem = None
+            try:
+                info, problem = DaemonInfo.read(self._runtime_dir), None
+            except DaemonUnreachable as error:
+                info, problem = None, error.reason
             if info is not None and info.endpoint not in retired:
                 channel, problem = self._open(info, deadline, retired, may_retire=may_start)
                 if channel is not None:
                     return channel
+            unusable = problem or unusable
             if not may_start:
                 if problem is not None:
                     raise DaemonUnreachable(problem)
                 raise DaemonNotRunning(f"freerund is not running in {self._runtime_dir}")
             if spawns >= SPAWN_ATTEMPTS or time.monotonic() >= deadline:
+                if unusable is not None:
+                    raise DaemonUnreachable(unusable)
                 raise DaemonError(f"freerund did not start in {self._runtime_dir}")
             if daemon_path is None:
                 started = time.monotonic()
@@ -466,6 +489,8 @@ class DaemonClient:
             return None, None
         except TimeoutError:
             return None, "its pipe stayed busy"
+        except OSError as error:
+            return None, f"its pipe could not be opened: {error}"
         try:
             return self._attach_to(connection, info, deadline, retired, may_retire=may_retire)
         except BaseException:
@@ -483,7 +508,8 @@ class DaemonClient:
     ) -> tuple[_Channel | None, str | None]:
         """`_open` once the pipe is open: the handshake and `hello` on `connection`.
 
-        Closes `connection` unless it returns a channel on it.
+        Closes `connection` unless it returns a channel on it. A handshake that fails its proof
+        raises `DaemonRefused`.
         """
         problem = None
         try:

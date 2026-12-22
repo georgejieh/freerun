@@ -8,6 +8,7 @@ from .daemon import (
     DaemonError,
     DaemonGone,
     DaemonNotRunning,
+    DaemonRefused,
     DaemonRequestError,
     DaemonUnreachable,
     DaemonUnsupported,
@@ -52,37 +53,57 @@ OTHER_OWNER_STOP = (
     "freerun_stop. The user can stop it from anywhere with /freerun stop or the stop hotkey."
 )
 UNREACHABLE = (
-    "A freerund that this plugin cannot use is running: {reason}. It may be recording the "
-    "screen, and freerun cannot tell. Ask the user to press freerun's stop hotkey "
-    "(hotkey_stop, ctrl+alt+shift+x by default) to stop any recording it holds, or to restart "
-    "the Hermes process that started it."
+    "freerun cannot use freerund: {reason}. It may be recording the screen, and freerun cannot "
+    "tell. Tell the user that freerun's stop hotkey (hotkey_stop, ctrl+alt+shift+x by default) "
+    "stops any recording it holds, and that closing the Hermes process that started the "
+    "recording stops it too."
 )
+# The codes of a freerund that may be recording and cannot be used.
+UNUSABLE_CODES = frozenset({"daemon_unreachable", "daemon_refused"})
 OFF_WINDOWS = (
     "freerun records the screen on Windows only so far. Pass the absolute path of a video file as "
     "`source` to read a file."
 )
 
 
-def tool_error(message: str, code: str) -> str:
+def tool_error(message: str, code: str, **fields: object) -> str:
     """A tool error the model can read and act on, with freerund's error code."""
-    return json.dumps({"error": message, "code": code})
+    return json.dumps({"error": message, "code": code, **fields})
 
 
 def daemon_failure(error: DaemonError | TimeoutError, op: str) -> str:
-    """The tool error for `error`, met while running freerund's `op`."""
+    """The tool error for `error`, met while running freerund's `op`.
+
+    For a freerund that may be recording and cannot be used, `reason` says why, for `/freerun`.
+    """
     if isinstance(error, DaemonRequestError):
         return tool_error(request_error_message(error, op), error.code)
     message, code = failure_message(error, op)
-    return tool_error(message, code)
+    reason = unusable_reason(error)
+    return tool_error(message, code, **({} if reason is None else {"reason": reason}))
+
+
+def unusable_reason(error: DaemonError | TimeoutError) -> str | None:
+    """Why a freerund that may be recording cannot be used, or None for another failure.
+
+    A daemon that fails the attach handshake is told apart from one that cannot be reached.
+    """
+    if isinstance(error, DaemonUnreachable):
+        return error.reason
+    if isinstance(error, DaemonRefused):
+        return f"it failed the attach handshake: {error}"
+    return None
 
 
 def failure_message(error: DaemonError | TimeoutError, op: str) -> tuple[str, str]:
     """What the model reads, and the code, for `error` other than an error answer."""
     if isinstance(error, DaemonNotRunning):
         return NOT_RECORDING_READ if op in READ_OPS else NOT_RECORDING, "not_recording"
-    if isinstance(error, DaemonUnreachable):
+    reason = unusable_reason(error)
+    if reason is not None:
         logger.warning("freerun %s: %s", op, error)
-        return UNREACHABLE.format(reason=error.reason), "daemon_unreachable"
+        code = "daemon_refused" if isinstance(error, DaemonRefused) else "daemon_unreachable"
+        return UNREACHABLE.format(reason=reason), code
     if isinstance(error, DaemonUnsupported):
         return OFF_WINDOWS, "unsupported"
     if isinstance(error, TimeoutError):

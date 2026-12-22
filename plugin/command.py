@@ -12,11 +12,17 @@ import json
 
 from .consent import START_FROM_CONVERSATION, Consent
 from .live import OWNER_LEFT_NOTE, LiveTools
+from .live_errors import UNUSABLE_CODES
 
 NAME = "freerun"
 DESCRIPTION = "Start, stop, mark or check freerun's recording of your screen"
 ARGS_HINT = "start [screen|monitor:<n>|window:<title>] | stop | mark [label] | status"
 USAGE = f"Usage: /freerun {ARGS_HINT}"
+UNUSABLE = (
+    "freerun cannot use freerund: {reason}. It may be recording your screen, and freerun cannot "
+    "tell. Press freerun's stop hotkey (hotkey_stop, ctrl+alt+shift+x by default) to stop any "
+    "recording it holds. Closing the Hermes process that started the recording also stops it."
+)
 
 
 class FreerunCommand:
@@ -72,9 +78,17 @@ def parsed(result: str) -> dict[str, object]:
 
 
 def error_text(answer: dict[str, object]) -> str | None:
-    """The error of a tool result, as a line for the user, or None."""
+    """The error of a tool result, as a line for the user, or None.
+
+    A freerund that may be recording and cannot be used is described to the user directly, with
+    how to stop it.
+    """
     error = answer.get("error")
-    return None if error is None else f"freerun: {error}"
+    if error is None:
+        return None
+    if answer.get("code") in UNUSABLE_CODES:
+        return UNUSABLE.format(reason=answer.get("reason", error))
+    return f"freerun: {error}"
 
 
 def started_text(result: str) -> str:
