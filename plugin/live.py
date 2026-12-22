@@ -75,6 +75,10 @@ OWNER_LEFT_NOTE = (
     "The last recording stopped because the Hermes process that started it disconnected from "
     "freerund."
 )
+MARKS_NOTE = (
+    "marks lists only the newest {listed} of {count} marks; freerun_read's timeline lists every "
+    "mark in the range it reads."
+)
 FAILURES = (DaemonError, TimeoutError)
 
 logger = logging.getLogger(__name__)
@@ -436,8 +440,7 @@ class LiveTools:
         except ValueError as error:
             return error_result(str(error))
         try:
-            metadata = self.request("metadata", {}, CONTROL_TIMEOUT_S)
-            request = pinned(request, metadata)
+            request = pinned(request, self.request("status", {}, CONTROL_TIMEOUT_S))
         except FAILURES as error:
             return daemon_failure(error, "read")
         reader = self._consent.conversation_of(conversation_id, session_id)
@@ -465,6 +468,9 @@ class LiveTools:
                 events, notes = self._events(0, None, held)
         except FAILURES as error:
             return daemon_failure(error, "metadata")
+        marks, mark_count = described.get("marks"), described.get("mark_count")
+        if isinstance(marks, list) and isinstance(mark_count, int) and mark_count > len(marks):
+            described["note"] = MARKS_NOTE.format(listed=len(marks), count=mark_count)
         return json.dumps(
             {"source": "live", **described, "timeline": [*notes, *timeline_lines(events)]}
         )
@@ -760,25 +766,26 @@ class LiveTools:
         return events, []
 
 
-def pinned(request: LiveRequest, metadata: object) -> LiveRequest:
-    """`request` naming the recording `metadata` describes, with a start when it has none.
+def pinned(request: LiveRequest, status: object) -> LiveRequest:
+    """`request` naming the recording `status` describes, with a start when it has none.
 
     freerund refuses a read that names a recording with `recording_changed` once another
     recording runs, so a read never returns media of a recording it did not begin with. A
     request without a start, neither `start_s` nor `since`, starts `DEFAULT_SPAN_US` before
-    now, or where the replay buffer starts.
+    now, or where the replay buffer starts. `status` is used, not `metadata`, since its size
+    does not grow with the recording's marks.
     """
-    if not isinstance(metadata, dict):
-        raise DaemonError("freerund answered `metadata` with a blob")
-    recording_id = metadata.get("recording_id")
-    if not isinstance(recording_id, str) or not recording_id:
-        raise DaemonError("freerund's `metadata` answer names no recording")
+    if not isinstance(status, dict):
+        raise DaemonError("freerund answered `status` with a blob")
+    recording_id = status.get("recording_id")
+    if status.get("recording") is not True or not isinstance(recording_id, str):
+        raise DaemonRequestError("not_recording", "no recording is running")
     fields = {**request.fields, "recording_id": recording_id}
     if request.needs_start:
-        now_us = metadata.get("duration_us")
-        span = metadata.get("span") if isinstance(metadata.get("span"), dict) else {}
+        now_us = status.get("duration_us")
+        span = status.get("span") if isinstance(status.get("span"), dict) else {}
         held_from_us = span.get("start_us", 0)
         if not isinstance(now_us, int) or not isinstance(held_from_us, int):
-            raise DaemonError("freerund's `metadata` answer has no recording time")
+            raise DaemonError("freerund's `status` answer has no recording time")
         fields["start_us"] = max(held_from_us, now_us - DEFAULT_SPAN_US, 0)
     return dataclasses.replace(request, fields=fields, needs_start=False)

@@ -55,8 +55,8 @@ class Recorder:
         if not self.recording:
             return {"v": 1, "id": 1, "ok": True, "recording": False}
         return {"v": 1, "id": 1, "ok": True, "recording": True, "state": "running",
-                "recording_id": self.recording_id, "target": "monitor 0",
-                "owner": self.owner}  # fmt: skip
+                "recording_id": self.recording_id, "target": "monitor 0", "owner": self.owner,
+                "duration_us": 5_000_000, "span": {"start_us": 0, "end_us": 5_000_000}}  # fmt: skip
 
     def read(self, _: dict[str, object]) -> object:
         return read_blob(owner=self.owner)

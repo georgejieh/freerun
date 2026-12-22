@@ -39,6 +39,11 @@ METADATA = {
     "v": 1, "id": 1, "ok": True, "recording_id": "0123456789abcdef", "duration_us": 25_000_000,
     "span": {"start_us": 3_000_000, "end_us": 24_990_000}, "marks": [],
 }  # fmt: skip
+STATUS = {
+    "v": 1, "id": 1, "ok": True, "recording": True, "state": "running",
+    "recording_id": "0123456789abcdef", "duration_us": 25_000_000,
+    "span": {"start_us": 3_000_000, "end_us": 24_990_000},
+}  # fmt: skip
 EVENTS = {
     "v": 1, "id": 1, "ok": True, "recording_id": "0123456789abcdef", "truncated": False,
     "events": [
@@ -72,7 +77,7 @@ class Fixture:
 
 
 def fixture_with(answers: dict[str, object], **settings: object) -> Fixture:
-    answers = {"metadata": METADATA, "events": EVENTS, **answers}
+    answers = {"status": STATUS, "metadata": METADATA, "events": EVENTS, **answers}
     return Fixture(FakeClient(answers), Settings(**settings), LocalTurn())
 
 
@@ -482,7 +487,7 @@ def test_a_read_sent_again_after_a_lost_connection_names_the_recording_it_began_
 
 def test_a_read_without_a_range_takes_the_last_10_s(live: Fixture) -> None:
     live.tools.read({"source": "live"}, **IDS)
-    assert live.client.ops()[:2] == ["metadata", "read"]
+    assert live.client.ops()[:2] == ["status", "read"]
     assert live.client.args_of("read")["start_us"] == 15_000_000
     assert "end_us" not in live.client.args_of("read")
 
@@ -490,6 +495,32 @@ def test_a_read_without_a_range_takes_the_last_10_s(live: Fixture) -> None:
 def test_a_read_without_a_range_reads_the_recording_its_start_came_from(live: Fixture) -> None:
     live.tools.read({}, **IDS)
     assert live.client.args_of("read")["recording_id"] == "0123456789abcdef"
+
+
+@pytest.mark.parametrize("args", [{}, {"start_s": 1, "end_s": 2}, {"since": "last_mark"}])
+def test_a_read_never_needs_the_recordings_metadata(live: Fixture, args: dict[str, object]) -> None:
+    live.client.answers["metadata"] = DaemonRequestError(
+        "internal", "the answer does not fit in one control message"
+    )
+    assert isinstance(live.tools.read(args, **IDS), dict)
+    assert "metadata" not in live.client.ops()
+    assert live.client.args_of("read")["recording_id"] == "0123456789abcdef"
+
+
+def test_a_read_while_nothing_records_says_so(live: Fixture) -> None:
+    live.client.answers["status"] = {"v": 1, "id": 1, "ok": True, "recording": False}
+    refused = error_of(live.tools.read({"start_s": 1, "end_s": 2}, **IDS))
+    assert refused["code"] == "not_recording"
+    assert "read" not in live.client.ops()
+
+
+def test_metadata_says_when_it_lists_only_the_newest_marks(live: Fixture) -> None:
+    live.client.answers["metadata"] = {
+        **METADATA, "marks": [{"t_us": 2_000_000, "label": "late"}], "mark_count": 40,
+    }  # fmt: skip
+    described = json.loads(live.tools.metadata({}, **IDS))
+    assert described["mark_count"] == 40
+    assert "newest 1 of 40 marks" in described["note"]
 
 
 def test_a_timeline_of_another_recording_is_left_out_with_a_note(live: Fixture) -> None:
@@ -511,7 +542,7 @@ def test_a_read_of_a_recording_that_ended_says_the_recording_changed(live: Fixtu
 
 
 def test_a_read_without_a_range_starts_no_earlier_than_the_replay_buffer(live: Fixture) -> None:
-    live.client.answers["metadata"] = {**METADATA, "duration_us": 6_000_000}
+    live.client.answers["status"] = {**STATUS, "duration_us": 6_000_000}
     live.tools.read({}, **IDS)
     assert live.client.args_of("read")["start_us"] == 3_000_000
 
