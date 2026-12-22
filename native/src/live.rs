@@ -42,6 +42,9 @@ pub struct Live {
     /// `recording`.
     started_on: Mutex<Option<(String, u64)>>,
     last_user_stop: Arc<Mutex<Option<UserStop>>>,
+    /// The recording stopped because the connection that started it ended, until the next
+    /// start.
+    owner_left: Mutex<Option<String>>,
     reads: Arc<AtomicUsize>,
 }
 
@@ -72,6 +75,7 @@ impl Live {
             recording: Arc::new(Mutex::new(None)),
             started_on: Mutex::new(None),
             last_user_stop: Arc::new(Mutex::new(None)),
+            owner_left: Mutex::new(None),
             reads: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -99,6 +103,15 @@ impl Live {
     /// start.
     pub fn last_user_stop(&self) -> Option<UserStop> {
         self.last_user_stop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The id of the recording stopped because the connection that started it ended, until the
+    /// next start.
+    pub fn owner_left(&self) -> Option<String> {
+        self.owner_left
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -158,6 +171,10 @@ impl Live {
             connection.map(|connection| (recording.id.clone(), connection));
         *self
             .last_user_stop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        *self
+            .owner_left
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
         let weak = Arc::downgrade(&recording);
@@ -221,7 +238,8 @@ impl Live {
 
     /// Stops the running recording when client connection `connection` started it, since the
     /// client that owns it has gone: it released freerund, crashed or closed its pipe. Returns
-    /// the recording it stopped. Other clients' recordings and requests go on.
+    /// the recording it stopped, which `status` names as `owner_left` until the next start.
+    /// Other clients' recordings and requests go on.
     pub fn end_connection(&self, connection: u64) -> Option<Arc<Recording>> {
         let mut held = self
             .recording
@@ -237,6 +255,10 @@ impl Live {
             return None;
         }
         let recording = held.take()?;
+        *self
+            .owner_left
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(recording.id.clone());
         drop(held);
         // The client that would hear about a failed stop has gone; the recording is forgotten
         // all the same.

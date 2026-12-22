@@ -71,6 +71,10 @@ ENDED_NOTE = (
     "This recording has ended: capture stopped, and nothing is being recorded. It is kept for "
     "freerun_read until freerun_stop or /freerun stop."
 )
+OWNER_LEFT_NOTE = (
+    "The last recording stopped because the Hermes process that started it disconnected from "
+    "freerund."
+)
 FAILURES = (DaemonError, TimeoutError)
 
 logger = logging.getLogger(__name__)
@@ -284,7 +288,8 @@ class LiveTools:
 
         Without a running freerund nothing records, and none is started to say so. A recording
         whose capture has ended is reported as not recording, with a note that it is still kept
-        for reads.
+        for reads. A note also says when the last recording stopped because the process that
+        started it disconnected.
         """
         try:
             status = report(self.request("status", {}, CONTROL_TIMEOUT_S))
@@ -305,6 +310,8 @@ class LiveTools:
         if status.get("state") == "ended":
             status["recording"] = False
             status["note"] = ENDED_NOTE
+        elif isinstance(status.get("owner_left"), dict):
+            status["note"] = OWNER_LEFT_NOTE
         return json.dumps(status)
 
     def mark(

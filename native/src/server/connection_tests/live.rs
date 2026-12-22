@@ -355,8 +355,13 @@ fn the_recording_stops_when_the_connection_that_started_it_ends() {
     let mut owner = recording();
     let other = owner.another();
     assert_eq!(other.request(1, "status", json!({}))["recording"], true);
+    let recording_id = other.request(1, "status", json!({}))["recording_id"].clone();
     owner.disconnect();
     wait_until_stopped(&other);
+    assert_eq!(
+        other.request(4, "status", json!({}))["owner_left"],
+        json!({"recording_id": recording_id})
+    );
     assert_eq!(other.request(2, "hello", json!({}))["ok"], true);
     assert_eq!(
         error_code(&other.request(3, "stop", json!({}))),
@@ -371,6 +376,19 @@ fn the_recording_stops_when_the_client_that_started_it_releases_freerund() {
     assert_eq!(owner.request(1, "release", json!({}))["ok"], true);
     owner.assert_closed();
     wait_until_stopped(&other);
+    assert!(other.request(2, "status", json!({}))["owner_left"].is_object());
+    let started = other.request(
+        3,
+        "start",
+        json!({"target": "test_pattern", "audio_sources": [], "fps": 10}),
+    );
+    assert_eq!(started["ok"], true, "{started:?}");
+    assert!(
+        other
+            .request(4, "status", json!({}))
+            .get("owner_left")
+            .is_none()
+    );
 }
 
 #[test]

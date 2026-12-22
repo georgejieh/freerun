@@ -11,7 +11,7 @@ the stop hotkey does, and never starts freerund.
 import json
 
 from .consent import START_FROM_CONVERSATION, Consent
-from .live import LiveTools
+from .live import OWNER_LEFT_NOTE, LiveTools
 
 NAME = "freerun"
 DESCRIPTION = "Start, stop, mark or check freerun's recording of your screen"
@@ -120,6 +120,8 @@ def status_text(result: str) -> str:
         if isinstance(stop, dict):
             how = "the stop hotkey" if stop.get("trigger") == "hotkey" else "two Esc presses"
             lines.append(f"You stopped the last recording with {how}.")
+        if isinstance(answer.get("owner_left"), dict):
+            lines.append(OWNER_LEFT_NOTE)
         return "\n".join(lines)
     duration = answer.get("duration_s")
     length = f", {duration:.1f} s so far" if isinstance(duration, int | float) else ""

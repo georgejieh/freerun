@@ -17,7 +17,7 @@ from freerun.plugin.daemon import (
     DaemonUnreachable,
 )
 from freerun.plugin.handlers import FileTools
-from freerun.plugin.live import ENDED_NOTE, START_NOTE, LiveTools
+from freerun.plugin.live import ENDED_NOTE, OWNER_LEFT_NOTE, START_NOTE, LiveTools
 from freerun.plugin.live_errors import (
     ENDED_START_OTHER,
     ENDED_START_OWN,
@@ -206,6 +206,18 @@ def test_status_of_an_ended_recording_says_nothing_records() -> None:
     assert "is recording" not in shown
     assert "ended after 4.0 s (target_closed)" in shown
     assert "/freerun stop" in shown
+
+
+def test_status_says_when_the_process_that_started_the_recording_disconnected() -> None:
+    left = {"v": 1, "id": 1, "ok": True, "recording": False, "owner_left": {"recording_id": "ab"}}
+    fixture = fixture_with({"status": left})
+    fixture.grant()
+    status = json.loads(fixture.tools.status({}, **IDS))
+    assert status["recording"] is False
+    assert status["note"] == OWNER_LEFT_NOTE
+    shown = FreerunCommand(fixture.tools, fixture.consent)("status", session_id=SESSION,
+                                                           platform="cli")  # fmt: skip
+    assert shown == f"freerun is not recording.\n{OWNER_LEFT_NOTE}"
 
 
 @pytest.mark.parametrize(

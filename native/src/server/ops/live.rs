@@ -31,7 +31,9 @@ enum ReadJob {
 }
 
 impl Session {
-    /// The `status` fields: the connection's, and the recording's when one runs.
+    /// The `status` fields: the connection's, and the recording's when one runs. Otherwise
+    /// `user_stop` names the recording a user stopped last, or `owner_left` the one stopped
+    /// because the connection that started it ended.
     pub(super) fn status(&self) -> Outcome {
         let live = self.daemon.live();
         let mut fields = object(json!({
@@ -47,6 +49,8 @@ impl Session {
                 "user_stop".into(),
                 json!({"recording_id": stop.recording_id, "trigger": stop.trigger.name()}),
             );
+        } else if let Some(recording_id) = live.owner_left() {
+            fields.insert("owner_left".into(), json!({"recording_id": recording_id}));
         }
         Ok(fields)
     }
