@@ -226,12 +226,13 @@ pub fn parse_target(text: &str) -> Result<TargetSpec, Failure> {
     }
 }
 
-/// Parses a `start` request.
+/// Parses a `start` request. An absent `target` is the screen; a null one is refused, so a
+/// value lost on the way never widens capture to the whole screen.
 pub fn parse_start(fields: &Map<String, Value>) -> Result<StartArgs, Failure> {
     let target = match fields.get("target") {
-        None | Some(Value::Null) => TargetSpec::Screen,
+        None => TargetSpec::Screen,
         Some(Value::String(text)) => parse_target(text)?,
-        Some(_) => return Err(bad("`target` must be text")),
+        Some(_) => return Err(bad("`target` must be text; leave it out for the screen")),
     };
     let audio_sources = match fields.get("audio_sources") {
         None | Some(Value::Null) => Vec::new(),
