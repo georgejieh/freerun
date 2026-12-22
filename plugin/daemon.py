@@ -51,6 +51,7 @@ IDEMPOTENT_OPS = frozenset({"hello", "status", "metadata", "read", "events"})
 DEDUPLICATED_OPS = frozenset({"start", "stop", "mark", "event", "watch", "overlay", "shutdown"})
 CANCELLABLE_OPS = frozenset({"read", "watch"})
 INFO_FILE = "daemon.json"
+PIPE_PREFIX = "\\\\.\\pipe\\"
 RECONNECT_BUDGET_S = 2.0
 ATTACH_BUDGET_S = 10.0
 HANDSHAKE_TIMEOUT_S = 2.0
@@ -123,7 +124,7 @@ class DaemonInfo:
         if not isinstance(fields, dict):
             raise malformed
         pid, endpoint, key = (fields.get(name) for name in ("pid", "endpoint", "key"))
-        if not (type(pid) is int and isinstance(endpoint, str) and isinstance(key, str)):
+        if not (type(pid) is int and is_pipe_name(endpoint) and isinstance(key, str)):
             raise malformed
         try:
             key_bytes = bytes.fromhex(key)
@@ -132,6 +133,16 @@ class DaemonInfo:
         if len(key_bytes) != 32:
             raise malformed
         return cls(pid, endpoint, key_bytes)
+
+
+def is_pipe_name(endpoint: object) -> bool:
+    """Whether `endpoint` names a local pipe, as `daemon.json` must, and nothing else."""
+    return (
+        isinstance(endpoint, str)
+        and endpoint.lower().startswith(PIPE_PREFIX)
+        and len(endpoint) > len(PIPE_PREFIX)
+        and "\0" not in endpoint
+    )
 
 
 def default_runtime_dir() -> Path:

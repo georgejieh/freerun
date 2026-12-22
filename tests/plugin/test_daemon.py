@@ -600,6 +600,17 @@ def test_a_malformed_daemon_json_is_unreachable_not_absent(tmp_path: Path, text:
     assert "daemon.json" in error.reason
 
 
+@pytest.mark.parametrize("endpoint", ["\\\\.\\pipe\\freerun\0x", "C:\\freerun", ""])
+def test_a_daemon_json_whose_endpoint_is_no_pipe_name_is_unreachable(
+    tmp_path: Path, endpoint: str
+) -> None:
+    info = {"pid": 7, "endpoint": endpoint, "key": "ab" * 32}
+    (tmp_path / "daemon.json").write_text(json.dumps(info))
+    error = unusable_status(tmp_path)
+    assert isinstance(error, DaemonUnreachable)
+    assert "daemon.json" in error.reason
+
+
 def test_a_daemon_json_that_cannot_be_read_is_unreachable_not_absent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
