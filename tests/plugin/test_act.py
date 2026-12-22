@@ -345,6 +345,16 @@ def test_a_direct_call_names_the_recording_it_started_on(acting: Fixture) -> Non
     assert start["recording_id"] == RECORDING_ID
 
 
+def test_direct_calls_without_a_call_id_are_left_out(acting: Fixture) -> None:
+    acting.attach()
+    click = {"tool_name": "computer_use", "args": {"action": "click", "element": 3}, **HOOK_IDS}
+    acting.acting.on_tool_start(**click, tool_call_id="")
+    acting.acting.on_tool_start(**click)
+    acting.acting.on_post_tool_call(**click, result=CLICKED, status="ok", tool_call_id="")
+    acting.acting.on_post_tool_call(**click, result=CLICKED, status="ok")
+    assert acting.client.requests == []
+
+
 def test_a_direct_call_whose_start_was_not_noted_is_left_out(acting: Fixture) -> None:
     acting.attach()
     acting.acting.on_post_tool_call(
