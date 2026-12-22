@@ -38,8 +38,10 @@ def tools(native_settings: Settings, tmp_path: Path) -> Iterator[LiveTools]:
     """Live tools on a daemon of their own, approved for `IDS` on the Codex route."""
     clients: list[DaemonClient] = []
 
-    def attach(settings: Settings) -> DaemonClient:
-        client = DaemonClient.attach(settings, runtime_dir=tmp_path / "runtime")
+    def attach(settings: Settings, *, may_start: bool = True) -> DaemonClient:
+        client = DaemonClient.attach(
+            settings, runtime_dir=tmp_path / "runtime", may_start=may_start
+        )
         clients.append(client)
         return client
 

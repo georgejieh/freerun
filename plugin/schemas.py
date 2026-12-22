@@ -157,16 +157,20 @@ START = {
 
 STOP = {
     "name": "freerun_stop",
-    "description": "Stop the live recording. Its replay buffer is discarded.",
+    "description": (
+        "Stop the live recording that this conversation started. Its replay buffer is "
+        "discarded. A recording another conversation started can only be stopped by the user."
+    ),
     "parameters": NO_ARGUMENTS,
 }
 
 STATUS = {
     "name": "freerun_status",
     "description": (
-        "Whether a live recording runs, and its target, state (running, paused, ended), length "
-        "in seconds, encoder, audio sources, dropped frames, and how many actions took the "
-        "user's cursor (cursor_taken), in all and in this session."
+        "Whether a live recording runs, whether this conversation or another one started it "
+        "(owner), and its target, state (running, paused, ended), length in seconds, encoder, "
+        "audio sources, dropped frames, and how many actions took the user's cursor "
+        "(cursor_taken), in all and in this session."
     ),
     "parameters": NO_ARGUMENTS,
 }
@@ -285,7 +289,8 @@ ACT_AND_WATCH = {
                 "enum": ["background", "foreground"],
                 "description": (
                     "background (the default) leaves the user's pointer and focus alone; "
-                    "foreground takes them, which the timeline records as cursor_taken."
+                    "foreground takes them, which the timeline records as cursor_taken, and "
+                    "waits while the user is using the keyboard or mouse."
                 ),
             },
             "bring_to_front": {

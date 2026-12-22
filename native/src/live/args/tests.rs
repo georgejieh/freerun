@@ -154,3 +154,64 @@ fn marks_and_events_check_their_kind_and_label() {
     let long = "x".repeat(MAX_LABEL_CHARS + 1);
     assert!(parse_mark(&fields(json!({"label": long}))).is_err());
 }
+
+#[test]
+fn agent_paused_events_need_a_duration_and_take_gave_up() {
+    let paused = parse_event(&fields(
+        json!({"kind": "agent_paused", "ago_us": 1_500_000, "duration_us": 1_500_000,
+               "gave_up": true, "label": "click"}),
+    ))
+    .unwrap();
+    assert_eq!(
+        (paused.entry, paused.time, paused.label.as_deref()),
+        (
+            EventEntry::AgentPaused(AgentPause {
+                duration_us: 1_500_000,
+                gave_up: true
+            }),
+            EventTime::Ago(1_500_000),
+            Some("click")
+        )
+    );
+    let waited = parse_event(&fields(json!({"kind": "agent_paused", "duration_us": 0}))).unwrap();
+    assert_eq!(
+        waited.entry,
+        EventEntry::AgentPaused(AgentPause {
+            duration_us: 0,
+            gave_up: false
+        })
+    );
+    for refused in [
+        json!({"kind": "agent_paused"}),
+        json!({"kind": "agent_paused", "duration_us": -1}),
+        json!({"kind": "agent_paused", "duration_us": 5, "gave_up": "yes"}),
+        json!({"kind": "agent_paused", "duration_us": 5, "delivery": "foreground"}),
+    ] {
+        assert_eq!(
+            parse_event(&fields(refused.clone())).unwrap_err().code,
+            ErrorCode::BadRequest,
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn start_and_stop_take_an_owner_of_bounded_text() {
+    assert_eq!(parse_start(&Map::new()).unwrap().owner, None);
+    let start = parse_start(&fields(json!({"owner": "conversation-a"}))).unwrap();
+    assert_eq!(start.owner.as_deref(), Some("conversation-a"));
+    assert_eq!(parse_owner(&fields(json!({"owner": null}))).unwrap(), None);
+    let long = "x".repeat(MAX_OWNER_BYTES + 1);
+    for refused in [
+        json!({"owner": ""}),
+        json!({"owner": 7}),
+        json!({"owner": long}),
+    ] {
+        assert_eq!(
+            parse_owner(&fields(refused.clone())).unwrap_err().code,
+            ErrorCode::BadRequest,
+            "{refused}"
+        );
+        assert!(parse_start(&fields(refused)).is_err());
+    }
+}

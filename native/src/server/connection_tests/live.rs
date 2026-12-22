@@ -233,6 +233,40 @@ fn a_second_start_is_busy_and_a_repeated_key_gets_the_first_result() {
 }
 
 #[test]
+fn the_owner_is_reported_and_only_the_owner_stops_by_owner() {
+    let client = TestClient::attached();
+    let start = client.request(
+        1,
+        "start",
+        json!({"target": "test_pattern", "owner": "conversation-a"}),
+    );
+    assert_eq!(start["ok"], true, "{start:?}");
+    let status = client.request(2, "status", json!({}));
+    assert_eq!(status["owner"], "conversation-a");
+    let other = client.request(
+        3,
+        "start",
+        json!({"target": "test_pattern", "owner": "conversation-b"}),
+    );
+    assert_eq!(error_code(&other), "not_owner");
+    client.send_json(json!({"v": 1, "id": 4, "op": "read", "start_us": 0, "fps": 2}));
+    let (read, _) = blob(&client, 4);
+    assert_eq!(split(&read).0["owner"], "conversation-a");
+    let refused = client.request(5, "stop", json!({"owner": "conversation-b"}));
+    assert_eq!(error_code(&refused), "not_owner");
+    assert_eq!(client.request(6, "status", json!({}))["recording"], true);
+    let paused = client.request(
+        7,
+        "event",
+        json!({"kind": "agent_paused", "duration_us": 0, "gave_up": false}),
+    );
+    assert_eq!(paused["kind"], "agent_paused");
+    let stopped = client.request(8, "stop", json!({"owner": "conversation-a"}));
+    assert_eq!(stopped["ok"], true, "{stopped:?}");
+    assert_eq!(client.request(9, "status", json!({}))["recording"], false);
+}
+
+#[test]
 fn a_cancelled_watch_returns_promptly_with_what_it_saw() {
     let client = recording();
     let asked = Instant::now();

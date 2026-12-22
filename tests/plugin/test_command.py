@@ -44,7 +44,7 @@ class Fixture:
         self.client = FakeClient(answers or {})
         self.consent = Consent(LocalTurn())
         self.tools = LiveTools(
-            Settings(), RouteTable(), Limits(), self.consent, attach=lambda _: self.client
+            Settings(), RouteTable(), Limits(), self.consent, attach=lambda *_, **__: self.client
         )
         self.command = FreerunCommand(self.tools, self.consent)
 
@@ -92,7 +92,7 @@ def test_start_shows_freeruns_refusal() -> None:
     assert "belongs to a.exe" in reply
 
 
-@pytest.mark.parametrize("text", ["stop", "mark", "mark here", "status", ""])
+@pytest.mark.parametrize("text", ["mark", "mark here", "status", ""])
 def test_other_subcommands_need_the_conversations_approval(text: str) -> None:
     fixture = Fixture()
     assert fixture.run(text) == COMMAND_NOT_APPROVED

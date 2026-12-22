@@ -1,10 +1,11 @@
 """Agent actions on the live recording's timeline.
 
 `freerun_act_and_watch` runs one computer_use action and returns what the screen did from the
-moment it started. The `post_tool_call` hook puts the computer_use actions the model runs itself
-on the timeline as well, and the `pre_llm_call` hook tells the model the screen is being
-recorded and to prefer a direct tool to the screen. Each action on the timeline carries its
-delivery, and one delivered in the foreground adds a `cursor_taken` event.
+moment it started; a foreground action first waits while the user is active. The
+`post_tool_call` hook puts the computer_use actions the model runs itself on the timeline as
+well, and the `pre_llm_call` hook tells the model the screen is being recorded and to prefer a
+direct tool to the screen. Each action on the timeline carries its delivery, and one delivered
+in the foreground adds a `cursor_taken` event.
 
 freerun_act_and_watch does not check that computer_use's target is the recorded window. Its
 inner call passes the task, session and conversation ids and a fresh call id, but not the turn
@@ -26,7 +27,7 @@ from .consent import Consent
 from .daemon import DaemonError
 from .handlers import error_result
 from .live import CONTROL_TIMEOUT_S, FAILURES, READ_TIMEOUT_S, LiveTools
-from .live_errors import daemon_failure
+from .live_errors import daemon_failure, tool_error
 from .live_request import LiveRequest, frame_fields, optional_number
 from .offers import TOOL_CALL, ToolOffers, not_offered
 from .route import Route, RouteTable
@@ -78,6 +79,11 @@ NO_TOOL_PATH = (
 _dispatching: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "freerun_dispatching", default=False
 )
+
+
+def is_dispatching() -> bool:
+    """Whether this thread runs the computer_use call `freerun_act_and_watch` made."""
+    return _dispatching.get()
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,9 +243,11 @@ def action_text(result: object) -> str:
 class Acting:
     """`freerun_act_and_watch`, and the hooks that keep the model's actions on the timeline.
 
-    `call` runs a tool as the model's own calls run, `hermes_tool_call` when None. The hooks
-    never start or restart freerund: they do nothing until this process has attached to it, and
-    they ask it only when it is running.
+    `call` runs a tool as the model's own calls run, `hermes_tool_call` when None. `hold` waits
+    before an action while the user is active and returns the message to return instead when
+    they stayed active, or None to go on; no wait without it. The hooks never start or restart
+    freerund: they do nothing until this process has attached to it, and they ask it only when
+    it is running.
     """
 
     def __init__(  # noqa: PLR0913
@@ -251,6 +259,7 @@ class Acting:
         offers: ToolOffers,
         *,
         call: Callable[..., object] | None = None,
+        hold: Callable[[Mapping[str, object], str, str], str | None] | None = None,
     ) -> None:
         self._settings = settings
         self._routes = routes
@@ -258,6 +267,7 @@ class Acting:
         self._consent = consent
         self._offers = offers
         self._call = call
+        self._hold = hold
 
     def act_and_watch(
         self,
@@ -296,6 +306,33 @@ class Acting:
             call = self._call or hermes_tool_call()
         except ImportError as error:
             return error_result(f"{NO_TOOL_PATH}{error}")
+        ids = {
+            "task_id": task_id or None,
+            "session_id": session_id or None,
+            "conversation_id": conversation_id or None,
+            "user_task": user_task,
+        }
+        return self._act(request, call, tool, ids)
+
+    def _act(
+        self,
+        request: ActRequest,
+        call: Callable[..., object],
+        tool: str,
+        ids: Mapping[str, object],
+    ) -> dict[str, object] | str:
+        """Run the action through `tool` with the caller's `ids`, once the user is idle.
+
+        Its start and end go on the timeline around the call, and the read of what followed is
+        returned.
+        """
+        session_id = str(ids["session_id"] or "")
+        conversation_id = str(ids["conversation_id"] or "")
+        held = (
+            None if self._hold is None else self._hold(request.action, conversation_id, session_id)
+        )
+        if held is not None:
+            return tool_error(held, "user_active")
         label = action_label(request.action)
         asked = delivery_of(request.action, None)
         try:
@@ -307,15 +344,13 @@ class Acting:
             result = call(
                 tool,
                 tool_args(tool, request.action),
-                task_id=task_id or None,
                 tool_call_id=f"freerun-act-{uuid.uuid4().hex}",
-                session_id=session_id or None,
-                conversation_id=conversation_id or None,
-                user_task=user_task,
+                **ids,
             )
         finally:
             _dispatching.reset(token)
-        return self._watch_after(request, start, result, session_id)
+        reader = self._consent.conversation_of(conversation_id, session_id)
+        return self._watch_after(request, start, result, session_id, reader)
 
     def _watch_after(
         self,
@@ -323,6 +358,7 @@ class Acting:
         start: Mapping[str, object],
         result: object,
         session_id: str,
+        reader: str,
     ) -> dict[str, object] | str:
         """The tool result once computer_use returned `result` for the action begun at `start`.
 
@@ -348,7 +384,7 @@ class Acting:
             "end_us": max(start_us + request.duration_us, end_us + SETTLE_US),
         }
         watch = dataclasses.replace(request.watch, fields=fields)
-        read = self._live.read_result("read", watch, session_id, READ_TIMEOUT_S)
+        read = self._live.read_result("read", watch, session_id, READ_TIMEOUT_S, reader=reader)
         if isinstance(read, str):
             return with_action_error(result, read)
         return with_action(read, result, label)

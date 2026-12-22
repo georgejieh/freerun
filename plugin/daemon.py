@@ -37,13 +37,14 @@ __all__ = [
     "DaemonClient",
     "DaemonError",
     "DaemonGone",
+    "DaemonNotRunning",
     "DaemonRefused",
     "DaemonRequestError",
     "DaemonUnsupported",
     "PendingRequest",
 ]
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 IDEMPOTENT_OPS = frozenset({"hello", "status", "metadata", "read", "events"})
 # Non-idempotent ops that carry a `request_key` the daemon deduplicates.
 DEDUPLICATED_OPS = frozenset({"start", "stop", "mark", "event", "watch", "overlay", "shutdown"})
@@ -59,6 +60,10 @@ READER_WAKE_S = 0.25
 
 class DaemonUnsupported(DaemonError):  # noqa: N818 (the name says what happened)
     """freerund cannot run on this platform yet."""
+
+
+class DaemonNotRunning(DaemonError):  # noqa: N818 (the name says what happened)
+    """No freerund runs, and the caller asked not to start one."""
 
 
 class DaemonRequestError(DaemonError):
@@ -259,18 +264,23 @@ class DaemonClient:
         self.spawned: list[SpawnedDaemon] = []
 
     @classmethod
-    def attach(cls, settings: Settings, *, runtime_dir: Path | None = None) -> "DaemonClient":
+    def attach(
+        cls, settings: Settings, *, runtime_dir: Path | None = None, may_start: bool = True
+    ) -> "DaemonClient":
         """A client attached to the running daemon, or to one it starts.
 
-        `runtime_dir` defaults to the per-user runtime folder. Raises `DaemonUnsupported` off
-        Windows, `DaemonRefused` when the endpoint in `daemon.json` fails the handshake, and
-        `DaemonError` when no daemon could be started.
+        `runtime_dir` defaults to the per-user runtime folder. With `may_start` False it
+        attaches only to a running daemon of this protocol, and raises `DaemonNotRunning` when
+        there is none. Raises `DaemonUnsupported` off Windows, `DaemonRefused` when the endpoint
+        in `daemon.json` fails the handshake, and `DaemonError` when no daemon could be started.
         """
         if sys.platform != "win32":
             raise DaemonUnsupported("freerund runs on Windows only for now")
         client = cls(settings, runtime_dir or default_runtime_dir())
         with client._lock:
-            client._channel = client._connect(time.monotonic() + ATTACH_BUDGET_S)
+            client._channel = client._connect(
+                time.monotonic() + ATTACH_BUDGET_S, may_start=may_start
+            )
         return client
 
     @property
@@ -393,7 +403,7 @@ class DaemonClient:
                 if channel is not None:
                     return channel
             if not may_start:
-                raise DaemonError(f"freerund is not running in {self._runtime_dir}")
+                raise DaemonNotRunning(f"freerund is not running in {self._runtime_dir}")
             if spawns >= SPAWN_ATTEMPTS or time.monotonic() >= deadline:
                 raise DaemonError(f"freerund did not start in {self._runtime_dir}")
             if daemon_path is None:

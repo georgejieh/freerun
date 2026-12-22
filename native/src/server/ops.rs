@@ -127,7 +127,7 @@ impl Session {
             )),
             "status" => self.status(),
             "start" => self.start(fields),
-            "stop" => self.stop(),
+            "stop" => self.stop(fields),
             "mark" | "event" => self.mark(fields, op),
             "metadata" => self.metadata(),
             "events" => self.events(fields),

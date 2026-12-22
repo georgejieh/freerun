@@ -27,7 +27,7 @@ use self::handshake::Key;
 use crate::live::Live;
 
 /// Version of the wire protocol this build speaks. `hello` reports it.
-pub const PROTOCOL_VERSION: u64 = 1;
+pub const PROTOCOL_VERSION: u64 = 2;
 /// Version of this build. `hello` reports it.
 pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Exit code of a `serve` that finds another daemon holding the runtime folder's lock.

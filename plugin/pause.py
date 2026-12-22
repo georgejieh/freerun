@@ -1,0 +1,147 @@
+"""Foreground computer_use actions wait while the user is using the keyboard and mouse.
+
+computer_use delivers input in the background by default, to the target window without moving
+the user's pointer or focus. With `delivery_mode` `foreground`, or a `focus_app` that raises its
+window, it takes the pointer and focus, which fights a user who is typing or moving the mouse.
+While a recording runs, freerund reports how long ago the user last used the keyboard or mouse
+(`user_idle_ms`; input that software injected, such as computer_use's own, does not count).
+
+The `pre_tool_call` hook holds such an action until the user has been idle for `IDLE_MS`,
+checking every `POLL_S`, for at most `MAX_WAIT_S`. When the user is still active then, it blocks
+the call with a message that tells the model so. Each wait goes on the recording's timeline as
+`agent_paused`, from when it began, with how long it lasted and whether it gave up.
+`freerun_act_and_watch` waits the same way before its action starts, and its inner computer_use
+call is not held a second time.
+
+The hook acts only in a conversation that approved freerun, only while this process is attached
+to freerund and a recording runs or is paused, and only when freerund watches the user's input;
+otherwise the call runs at once. It never starts freerund. Hermes ends a `pre_tool_call` hook
+that runs longer than `plugins.hook_callback_timeout` (30 s by default) and blocks the call, so
+`MAX_WAIT_S` stays well below that.
+"""
+
+import logging
+import time
+from collections.abc import Callable, Mapping
+
+from .act import (
+    ACTING_ACTIONS,
+    COMPUTER_USE,
+    HOOK_TIMEOUT_S,
+    action_label,
+    delivery_of,
+    is_dispatching,
+)
+from .consent import Consent
+from .live import FAILURES, LiveTools
+
+logger = logging.getLogger(__name__)
+
+IDLE_MS = 1_000
+POLL_S = 0.1
+MAX_WAIT_S = 10.0
+USER_ACTIVE = (
+    "freerun held this foreground computer_use {action} for {seconds:.0f} s because the user "
+    "is using the keyboard or mouse, and they still are. Foreground delivery would take their "
+    "pointer and focus. Use delivery_mode background, or try again later."
+)
+
+
+def takes_cursor(args: Mapping[str, object]) -> bool:
+    """Whether a computer_use call acts through the user's pointer and focus."""
+    return args.get("action") in ACTING_ACTIONS and delivery_of(args, None).takes_cursor
+
+
+class ForegroundPause:
+    """Holds foreground computer_use actions while the user is active.
+
+    `clock` and `sleep` are `time.monotonic` and `time.sleep` unless a test passes its own.
+    """
+
+    def __init__(
+        self,
+        live: LiveTools,
+        consent: Consent,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._live = live
+        self._consent = consent
+        self._clock = clock
+        self._sleep = sleep
+
+    def on_pre_tool_call(
+        self,
+        *,
+        tool_name: str = "",
+        args: Mapping[str, object] | None = None,
+        session_id: str = "",
+        conversation_id: str = "",
+        **_: object,
+    ) -> dict[str, str] | None:
+        """Hold a foreground computer_use call while the user is active; block it at the cap.
+
+        The call `freerun_act_and_watch` makes is left alone: it waited before it started.
+        """
+        if tool_name != COMPUTER_USE or is_dispatching():
+            return None
+        message = self.hold(args or {}, conversation_id or "", session_id or "")
+        return None if message is None else {"action": "block", "message": message}
+
+    def hold(self, args: Mapping[str, object], conversation_id: str, session_id: str) -> str | None:
+        """Wait until the user is idle before the computer_use action `args` runs.
+
+        Returns None when the action may run, or the message to return instead when the user
+        was still active after `MAX_WAIT_S`.
+        """
+        if not takes_cursor(args) or not self._live.is_attached():
+            return None
+        if not self._consent.approved(conversation_id, session_id):
+            return None
+        idle_ms = self._idle_ms()
+        if idle_ms is None or idle_ms >= IDLE_MS:
+            return None
+        started = self._clock()
+        deadline = started + MAX_WAIT_S
+        gave_up = True
+        while (now := self._clock()) < deadline:
+            self._sleep(min(POLL_S, deadline - now))
+            idle_ms = self._idle_ms()
+            if idle_ms is None or idle_ms >= IDLE_MS:
+                gave_up = False
+                break
+        waited_s = self._clock() - started
+        self._put_pause(round(waited_s * 1_000_000), gave_up=gave_up, label=action_label(args))
+        if not gave_up:
+            return None
+        return USER_ACTIVE.format(action=args.get("action"), seconds=waited_s)
+
+    def _idle_ms(self) -> int | None:
+        """How long the user has been idle, or None when no recording watches their input."""
+        try:
+            status = self._live.request("status", {}, HOOK_TIMEOUT_S, may_start=False)
+        except FAILURES:
+            return None
+        if not isinstance(status, dict) or status.get("recording") is not True:
+            return None
+        if status.get("state") not in {"running", "paused"}:
+            return None
+        idle_ms = status.get("user_idle_ms")
+        if not isinstance(idle_ms, int) or isinstance(idle_ms, bool):
+            return None
+        return idle_ms
+
+    def _put_pause(self, waited_us: int, *, gave_up: bool, label: str) -> None:
+        """Put the wait on the timeline, from when it began; a failure only loses the event."""
+        fields = {
+            "kind": "agent_paused",
+            "ago_us": waited_us,
+            "duration_us": waited_us,
+            "gave_up": gave_up,
+            "label": label,
+        }
+        try:
+            self._live.request("event", fields, HOOK_TIMEOUT_S, may_start=False)
+        except FAILURES as error:
+            logger.debug("freerun could not put the pause of %s on the timeline: %s", label, error)

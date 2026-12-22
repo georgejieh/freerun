@@ -10,6 +10,7 @@ from .command import ARGS_HINT, DESCRIPTION, NAME, FreerunCommand
 from .consent import Consent
 from .live import LiveTools
 from .offers import ToolOffers
+from .pause import ForegroundPause
 from .route import RouteTable
 from .routes_guard import RoutesGuard
 from .settings import Settings
@@ -26,8 +27,9 @@ def register(ctx: object) -> None:
     consent = Consent(ctx)
     tools = LiveTools(settings, routes, Limits(), consent)
     offers = ToolOffers()
-    acting = Acting(settings, routes, tools, consent, offers)
-    guard = RoutesGuard(settings, offers)
+    pause = ForegroundPause(tools, consent)
+    acting = Acting(settings, routes, tools, consent, offers, hold=pause.hold)
+    guard = RoutesGuard(settings, offers, consent)
     handlers = {
         "freerun_metadata": tools.metadata,
         "freerun_read": tools.read,
@@ -46,6 +48,7 @@ def register(ctx: object) -> None:
     ctx.register_middleware("llm_execution", offers.on_llm_execution)
     ctx.register_hook("pre_tool_call", consent.on_pre_tool_call)
     ctx.register_hook("pre_tool_call", guard.on_pre_tool_call)
+    ctx.register_hook("pre_tool_call", pause.on_pre_tool_call)
     ctx.register_hook("pre_approval_request", consent.on_pre_approval_request)
     ctx.register_hook("post_approval_response", consent.on_post_approval_response)
     ctx.register_hook("on_tool_start", consent.on_tool_start)
@@ -54,6 +57,10 @@ def register(ctx: object) -> None:
     ctx.register_hook("post_tool_call", guard.on_post_tool_call)
     ctx.register_hook("pre_llm_call", acting.on_pre_llm_call)
     ctx.register_hook("post_compaction", consent.on_post_compaction)
+    # The recording hooks look up the ending session's conversation, so they run before Consent
+    # forgets it.
+    ctx.register_hook("on_session_finalize", tools.on_session_finalize)
+    ctx.register_hook("on_session_reset", tools.on_session_reset)
     ctx.register_hook("on_session_finalize", consent.on_session_finalize)
     ctx.register_hook("on_session_finalize", offers.on_session_finalize)
     ctx.register_hook("on_session_finalize", guard.on_session_finalize)

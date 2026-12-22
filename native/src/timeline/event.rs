@@ -78,6 +78,16 @@ pub struct Action {
     pub delivery: Option<Delivery>,
 }
 
+/// An agent action that waited for the user to stop using the keyboard and mouse before it
+/// took their pointer and focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentPause {
+    /// How long the action waited, in microseconds.
+    pub duration_us: u64,
+    /// Whether the action gave up because the user was still active.
+    pub gave_up: bool,
+}
+
 /// Frames that changed one after another, each a spike less than `BURST_GAP_US` after the last.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChangeBurst {
@@ -170,6 +180,9 @@ pub enum EventKind {
     /// An action delivered in the foreground took the user's pointer and focus
     /// (`cursor_taken`), with an optional label.
     CursorTaken(Option<String>),
+    /// An agent action waited for the user (`agent_paused`), with an optional label, from the
+    /// event's time.
+    AgentPaused(AgentPause, Option<String>),
     /// A burst of change spikes (`change`), at the time of its first spike.
     Change(ChangeBurst),
     /// Something the person at the computer did, or a hotkey that failed.
@@ -194,6 +207,7 @@ impl Event {
             EventKind::Mark(_) => "mark",
             EventKind::Action(action) => action.edge.name(),
             EventKind::CursorTaken(_) => "cursor_taken",
+            EventKind::AgentPaused(..) => "agent_paused",
             EventKind::Change(_) => "change",
             EventKind::User(event) => event.name(),
         }
@@ -227,6 +241,13 @@ impl Event {
                 }
             }
             EventKind::CursorTaken(label) => {
+                if let Some(label) = label {
+                    fields.insert("label".into(), json!(label));
+                }
+            }
+            EventKind::AgentPaused(pause, label) => {
+                fields.insert("duration_us".into(), json!(pause.duration_us));
+                fields.insert("gave_up".into(), json!(pause.gave_up));
                 if let Some(label) = label {
                     fields.insert("label".into(), json!(label));
                 }

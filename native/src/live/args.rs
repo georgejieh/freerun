@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 use super::controls::{Controls, parse_controls};
 use crate::audio::AudioSource;
 use crate::server::response::{ErrorCode, Failure};
-use crate::timeline::{ActionEdge, Delivery, DeliveryMode, MAX_LABEL_CHARS};
+use crate::timeline::{ActionEdge, AgentPause, Delivery, DeliveryMode, MAX_LABEL_CHARS};
 
 /// Highest read or watch frame rate.
 pub const MAX_FPS: f64 = 60.0;
@@ -19,6 +19,8 @@ pub const MAX_CAPTURE_FPS: u32 = 60;
 pub const MIN_WATCH_US: u64 = 500_000;
 /// Longest watch, and the furthest a read's end may lie in the future, in microseconds.
 pub const MAX_WAIT_US: u64 = 30_000_000;
+/// Longest owner of a recording, in bytes.
+pub const MAX_OWNER_BYTES: usize = 256;
 
 /// What a recording captures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +47,9 @@ pub struct StartArgs {
     pub fps: u32,
     /// Hotkeys, the double Esc stop and excluded apps.
     pub controls: Controls,
+    /// Who starts the recording, such as the conversation of the client; `None` for nobody in
+    /// particular.
+    pub owner: Option<String>,
 }
 
 /// Where a read's range starts.
@@ -102,6 +107,8 @@ pub enum EventEntry {
     Action(ActionEdge, Option<Delivery>),
     /// A `cursor_taken` event (`event`).
     CursorTaken,
+    /// An agent action that waited for the user (`event` with `agent_paused`).
+    AgentPaused(AgentPause),
 }
 
 /// When a `mark` or `event` happened.
@@ -163,6 +170,19 @@ fn audio_sources(value: &Value) -> Result<Vec<AudioSource>, Failure> {
         }
     }
     Ok(sources)
+}
+
+/// The `owner` of a `start` or `stop`: text of 1 to `MAX_OWNER_BYTES` bytes, or `None`.
+pub fn parse_owner(fields: &Map<String, Value>) -> Result<Option<String>, Failure> {
+    match fields.get("owner") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(owner)) if !owner.is_empty() && owner.len() <= MAX_OWNER_BYTES => {
+            Ok(Some(owner.clone()))
+        }
+        Some(_) => Err(bad(format!(
+            "`owner` must be text of 1 to {MAX_OWNER_BYTES} bytes"
+        ))),
+    }
 }
 
 fn label(fields: &Map<String, Value>) -> Result<Option<String>, Failure> {
@@ -230,6 +250,7 @@ pub fn parse_start(fields: &Map<String, Value>) -> Result<StartArgs, Failure> {
         audio_sources,
         fps,
         controls: parse_controls(fields)?,
+        owner: parse_owner(fields)?,
     })
 }
 
@@ -349,22 +370,28 @@ pub fn parse_mark(fields: &Map<String, Value>) -> Result<EventArgs, Failure> {
 }
 
 /// Parses an `event` request: `kind` `action_start` or `action_end`, with an optional
-/// `delivery` and `bring_to_front`, or `cursor_taken`.
+/// `delivery` and `bring_to_front`; `cursor_taken`; or `agent_paused` with `duration_us` and
+/// an optional `gave_up`.
 pub fn parse_event(fields: &Map<String, Value>) -> Result<EventArgs, Failure> {
     let kind = fields.get("kind").and_then(Value::as_str).unwrap_or("");
     let entry = match ActionEdge::parse(kind) {
         Some(edge) => EventEntry::Action(edge, delivery(fields)?),
-        None if kind == "cursor_taken" => {
+        None if kind == "cursor_taken" || kind == "agent_paused" => {
             if fields.contains_key("delivery") || fields.contains_key("bring_to_front") {
-                return Err(bad(
-                    "`cursor_taken` takes no `delivery` or `bring_to_front`",
-                ));
+                return Err(bad(format!(
+                    "`{kind}` takes no `delivery` or `bring_to_front`"
+                )));
             }
-            EventEntry::CursorTaken
+            if kind == "cursor_taken" {
+                EventEntry::CursorTaken
+            } else {
+                EventEntry::AgentPaused(agent_pause(fields)?)
+            }
         }
         None => {
             return Err(bad(
-                "`event` needs `kind`: `action_start`, `action_end` or `cursor_taken`",
+                "`event` needs `kind`: `action_start`, `action_end`, `cursor_taken` or \
+                 `agent_paused`",
             ));
         }
     };
@@ -386,6 +413,16 @@ fn event_time(fields: &Map<String, Value>) -> Result<EventTime, Failure> {
         (None, Some(ago_us)) => Ok(EventTime::Ago(ago_us)),
         (Some(_), Some(_)) => Err(bad("pass `t_us` or `ago_us`, not both")),
     }
+}
+
+/// How long an agent action waited for the user, and whether it gave up.
+fn agent_pause(fields: &Map<String, Value>) -> Result<AgentPause, Failure> {
+    let duration_us = optional_u64(fields, "duration_us")?
+        .ok_or_else(|| bad("`agent_paused` needs `duration_us`"))?;
+    Ok(AgentPause {
+        duration_us,
+        gave_up: optional_bool(fields, "gave_up")?.unwrap_or(false),
+    })
 }
 
 /// An action's `delivery` and `bring_to_front`, or `None` when it names no delivery.

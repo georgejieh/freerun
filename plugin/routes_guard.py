@@ -3,7 +3,8 @@
 The `pre_tool_call` hook blocks a computer_use `type` or `set_value` whose text is a web search
 going into a browser while the session's latest model request that freerun could read listed a
 web search tool, directly or in a recognised Tool Search catalog, and its message names that
-tool. Hermes returns the message to the model as the call's result.
+tool. Hermes returns the message to the model as the call's result. The guard runs only in
+conversations that approved freerun; it neither checks nor keeps anything for other sessions.
 
 computer_use's arguments include `app`, `pid`, `window_id` and `element`, but an app or window id
 does not retarget ordinary input: it goes to the target of the last capture or `focus_app`, into
@@ -12,7 +13,7 @@ the field that has focus. `set_value` with `element` N sets that element directl
 the target's app and window title from the last capture (or the app of the last `focus_app`),
 that capture's elements, and the field the last action gave focus to, from an element click or a
 key. The check reads the current call's `app` argument as well as that memory. These stay in the
-plugin process and are kept whether or not freerun records.
+plugin process, for sessions of approved conversations only, whether or not freerun records.
 
 A target is a browser when its app name or bundle id is a known browser's, or its window title
 ends with a known browser's name. Text goes into the address bar after a click on an element
@@ -47,7 +48,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 
 from .act import COMPUTER_USE, OK_STATUS, action_payload, is_failure
-from .consent import remember
+from .consent import Consent, remember
 from .offers import TOOL_CALL, ToolOffers
 from .settings import Settings
 
@@ -320,13 +321,14 @@ def block_message(args: Mapping[str, object], browser: str, place: str, tool: st
 class RoutesGuard:
     """The screen search guard, and what it keeps of each session's computer_use target.
 
-    The table keeps the `MAX_ENTRIES` sessions with the most recent actions, and every access
-    holds the lock.
+    Only sessions whose conversation holds freerun's grant are checked or kept. The table keeps
+    the `MAX_ENTRIES` sessions with the most recent actions, and every access holds the lock.
     """
 
-    def __init__(self, settings: Settings, offers: ToolOffers) -> None:
+    def __init__(self, settings: Settings, offers: ToolOffers, consent: Consent) -> None:
         self._settings = settings
         self._offers = offers
+        self._consent = consent
         self._lock = threading.Lock()
         self._screens: dict[str, Screen] = {}
 
@@ -336,6 +338,7 @@ class RoutesGuard:
         tool_name: str = "",
         args: Mapping[str, object] | None = None,
         session_id: str = "",
+        conversation_id: str = "",
         **_: object,
     ) -> dict[str, str] | None:
         """Block a computer_use action that types a web search a search tool could run."""
@@ -343,6 +346,8 @@ class RoutesGuard:
             return None
         args = args or {}
         if args.get("action") not in TYPING_ACTIONS:
+            return None
+        if not self._consent.approved(conversation_id or "", session_id or ""):
             return None
         reachable = [
             (name, via)
@@ -368,8 +373,14 @@ class RoutesGuard:
         session_id: str = "",
         **call: object,
     ) -> None:
-        """Note what a computer_use call that succeeded showed of, or did to, its target."""
+        """Note what a computer_use call that succeeded showed of, or did to, its target.
+
+        A session whose conversation holds no grant is forgotten instead.
+        """
         if tool_name != COMPUTER_USE or not session_id or not self._settings.guard_screen_search:
+            return
+        if not self._consent.approved(str(call.get("conversation_id") or ""), session_id):
+            self._forget(session_id)
             return
         if call.get("status") not in OK_STATUS or is_failure(action_payload(result)):
             return

@@ -99,15 +99,24 @@ impl Live {
             .clone()
     }
 
-    /// Starts a recording, or answers `busy` while one runs. The lock is held while it starts,
-    /// so two starts never race. When the platform watches the user's input, a controls thread
-    /// turns it into marks, events and stops.
+    /// Starts a recording owned by `args.owner`. While one runs it answers `not_owner` when the
+    /// start names an owner other than the running recording's, and `busy` otherwise. The lock
+    /// is held while it starts, so two starts never race. When the platform watches the user's
+    /// input, a controls thread turns it into marks, events and stops.
     pub fn start(&self, args: &StartArgs) -> Result<Arc<Recording>, Failure> {
         let mut held = self
             .recording
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(recording) = held.as_ref() {
+            if let Some(owner) = &args.owner
+                && !recording.is_owned_by(owner)
+            {
+                return Err(Failure::new(
+                    ErrorCode::NotOwner,
+                    format!("recording {} was started by another owner", recording.id),
+                ));
+            }
             return Err(Failure::new(
                 ErrorCode::Busy,
                 format!(
@@ -116,10 +125,11 @@ impl Live {
                 ),
             ));
         }
-        let recording = Arc::new(match args.target {
+        let started = match args.target {
             TargetSpec::TestPattern => pattern::PatternBackend.start(args)?,
             _ => self.backend.start(args)?,
-        });
+        };
+        let recording = Arc::new(started.owned_by(args.owner.clone()));
         *held = Some(Arc::clone(&recording));
         *self
             .last_user_stop
@@ -148,14 +158,28 @@ impl Live {
     }
 
     /// Stops the running recording and forgets it. Reads that hold it finish with what it
-    /// holds.
-    pub fn stop(&self) -> Result<Arc<Recording>, Failure> {
-        let recording = self
+    /// holds. With an `owner`, only a recording that owner started is stopped; any other
+    /// answers `not_owner` and keeps running.
+    pub fn stop(&self, owner: Option<&str>) -> Result<Arc<Recording>, Failure> {
+        let mut held = self
             .recording
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner);
+        let running = held
+            .as_ref()
+            .ok_or_else(|| Failure::new(ErrorCode::NotRecording, "no recording is running"))?;
+        if let Some(owner) = owner
+            && !running.is_owned_by(owner)
+        {
+            return Err(Failure::new(
+                ErrorCode::NotOwner,
+                format!("recording {} was started by another owner", running.id),
+            ));
+        }
+        let recording = held
             .take()
             .ok_or_else(|| Failure::new(ErrorCode::NotRecording, "no recording is running"))?;
+        drop(held);
         recording
             .stop()
             .map_err(|error| Failure::new(ErrorCode::Internal, error))?;

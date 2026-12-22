@@ -87,7 +87,7 @@ class Fixture:
         self.routes = RouteTable()
         self.routes.on_pre_api_request(session_id=SESSION, provider="openai-codex")
         self.live = LiveTools(
-            Settings(), self.routes, Limits(), self.consent, attach=lambda _: self.client
+            Settings(), self.routes, Limits(), self.consent, attach=lambda *_, **__: self.client
         )
         self.offers = ToolOffers()
         self.offers.record(SESSION, WITH_COMPUTER_USE)
@@ -323,7 +323,7 @@ def registered(fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch) -> FakeCl
     """The client of freerun registered on `fake_ctx`, approved and offered computer_use."""
     client = FakeClient({"event": event_answer, "events": EVENTS, "status": STATUS,
                          "read": read_blob((4_100_000,), start_us=4_000_000)})  # fmt: skip
-    monkeypatch.setattr(DaemonClient, "attach", lambda settings: client)
+    monkeypatch.setattr(DaemonClient, "attach", lambda settings, **_: client)
     register(fake_ctx)
     fake_ctx.callable_tools["computer_use"] = lambda args, **ids: CLICKED
     hook_ids = {**HOOK_IDS, "tool_call_id": "call-1"}
@@ -542,7 +542,7 @@ class GoneDaemon:
         approve(self.consent, CONVERSATION, SESSION)
         self.routes = RouteTable()
         self.live = LiveTools(
-            Settings(), self.routes, Limits(), self.consent, attach=lambda _: self.client
+            Settings(), self.routes, Limits(), self.consent, attach=lambda *_, **__: self.client
         )
         self.live._client = self.client
         offers = ToolOffers()

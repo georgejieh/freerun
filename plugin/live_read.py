@@ -54,12 +54,14 @@ class LiveAudio:
 class LiveRead:
     """The frames, clip and timeline facts of one read or watch.
 
-    `ended_by` is set for a watch only: `end`, `change`, `audio_onset` or `cancelled`.
+    `owner` is who started the recording, None when the start named nobody. `ended_by` is set
+    for a watch only: `end`, `change`, `audio_onset` or `cancelled`.
     `screen` maps the frames to the screen as of the time of the report, not per frame, when
     freerund knows where the target lies; it can be None.
     """
 
     recording_id: str
+    owner: str | None
     start_us: int
     end_us: int
     fps: float
@@ -134,12 +136,14 @@ def parse_read_blob(blob: wire.Blob) -> LiveRead:
         )
     size = header.get("size") if isinstance(header.get("size"), dict) else {}
     ended_by = header.get("ended_by")
+    owner = header.get("owner")
     try:
         screen = parse_screen(header.get("screen"))
     except ValueError as error:
         raise LiveReadError(str(error)) from None
     return LiveRead(
         recording_id=str(header.get("recording_id", "")),
+        owner=owner if isinstance(owner, str) else None,
         start_us=_integer(header, "start_us"),
         end_us=_integer(header, "end_us"),
         fps=float(header.get("fps", 0.0)),

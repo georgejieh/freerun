@@ -14,8 +14,8 @@ use crate::capture::{CaptureEvent, CaptureEventKind, PauseReason};
 mod event;
 
 pub use event::{
-    Action, ActionEdge, ChangeBurst, Delivery, DeliveryMode, Event, EventKind, HotkeyAction,
-    StopTrigger, UserEvent, round_score,
+    Action, ActionEdge, AgentPause, ChangeBurst, Delivery, DeliveryMode, Event, EventKind,
+    HotkeyAction, StopTrigger, UserEvent, round_score,
 };
 
 /// Longest mark or action label, in characters.
@@ -48,6 +48,7 @@ pub struct TimelineState {
     marks: VecDeque<(u64, String)>,
     actions: VecDeque<(u64, Action)>,
     cursor_taken: VecDeque<(u64, Option<String>)>,
+    pauses: VecDeque<(u64, (AgentPause, Option<String>))>,
     user: VecDeque<(u64, UserEvent)>,
     bursts: VecDeque<ChangeBurst>,
     newest_unit_us: Option<u64>,
@@ -146,7 +147,8 @@ impl TimelineState {
     }
 
     /// Every event in `[start_us, end_us)`, in time order; events at the same time keep the
-    /// order capture, audio, marks, actions, `cursor_taken`, changes, user events.
+    /// order capture, audio, marks, actions, `cursor_taken`, agent pauses, changes, user
+    /// events.
     pub fn events_in(&self, start_us: u64, end_us: u64) -> Vec<Event> {
         let range = start_us..end_us;
         let mut events: Vec<Event> = Vec::new();
@@ -193,6 +195,15 @@ impl TimelineState {
                 .map(|(t_us, label)| Event {
                     t_us: *t_us,
                     kind: EventKind::CursorTaken(label.clone()),
+                }),
+        );
+        events.extend(
+            self.pauses
+                .iter()
+                .filter(|(t_us, _)| range.contains(t_us))
+                .map(|(t_us, (pause, label))| Event {
+                    t_us: *t_us,
+                    kind: EventKind::AgentPaused(*pause, label.clone()),
                 }),
         );
         events.extend(
@@ -337,6 +348,11 @@ impl Timeline {
     /// Adds a `cursor_taken` event at `t_us`, kept in time order.
     pub fn cursor_taken(&self, t_us: u64, label: Option<String>) {
         self.report(|state| insert_in_order(&mut state.cursor_taken, t_us, label));
+    }
+
+    /// Adds an `agent_paused` event at `t_us`, the time the wait started, kept in time order.
+    pub fn agent_paused(&self, t_us: u64, pause: AgentPause, label: Option<String>) {
+        self.report(|state| insert_in_order(&mut state.pauses, t_us, (pause, label)));
     }
 
     /// Adds a user event at `t_us`, kept in time order.

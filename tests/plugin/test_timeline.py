@@ -117,3 +117,24 @@ def test_a_hotkey_stop_is_named_as_such() -> None:
     assert timeline_lines(events) == [
         "The user: stopped the recording with the stop hotkey at 2.00 s."
     ]
+
+
+def test_agent_pauses_say_how_long_they_waited_and_whether_they_gave_up() -> None:
+    answer = {
+        "events": [
+            {"t_us": 2_000_000, "kind": "agent_paused", "duration_us": 1_300_000,
+             "gave_up": False, "label": "computer_use click at (10, 20)"},
+            {"t_us": 6_000_000, "kind": "agent_paused", "duration_us": 10_000_000,
+             "gave_up": True},
+            {"t_us": 2_100_000, "kind": "user_active"},
+        ]
+    }  # fmt: skip
+    events = parse_events(answer)
+    assert events[1] == TimelineEvent(
+        6_000_000, "agent_paused", duration_us=10_000_000, gave_up=True
+    )
+    assert timeline_lines(events) == [
+        "Agent actions waited while the user was active: from 2.00 s for 1.30 s "
+        "(computer_use click at (10, 20)); from 6.00 s for 10.00 s, then gave up.",
+        "The user: input after a pause at 2.10 s.",
+    ]

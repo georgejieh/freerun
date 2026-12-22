@@ -101,6 +101,7 @@ class FakeClient:
         self.cancelled: list[int] = []
         self.may_start: list[bool] = []
         self.submitted = threading.Event()
+        self.released = False
 
     def answer(self, op: str, args: dict[str, object]) -> object:
         self.requests.append((op, dict(args)))
@@ -137,6 +138,9 @@ class FakeClient:
         if pending is not None:
             pending.released.set()
         return pending is not None
+
+    def release(self) -> None:
+        self.released = True
 
     def ops(self) -> list[str]:
         return [op for op, _ in self.requests]
