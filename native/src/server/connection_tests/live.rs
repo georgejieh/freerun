@@ -11,7 +11,7 @@ use crate::server::DaemonEvent;
 use crate::wire::{Blob, BlobAssembler, Output, decode};
 
 /// A client attached to a daemon that records the test pattern with `system` audio.
-fn recording() -> TestClient {
+pub(super) fn recording() -> TestClient {
     let client = TestClient::attached();
     let start = client.request(
         1,

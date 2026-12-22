@@ -357,3 +357,6 @@ fn blob_streams_whole_and_cancel_stops_it_between_chunks() {
 
 #[path = "connection_tests/live.rs"]
 mod live;
+
+#[path = "connection_tests/answers.rs"]
+mod answers;

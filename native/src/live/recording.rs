@@ -80,6 +80,11 @@ pub trait Backend: Send + Sync {
     fn start(&self, args: &StartArgs) -> Result<Recording, Failure>;
 }
 
+/// Most marks a `metadata` answer lists, the newest ones. A label of `MAX_LABEL_CHARS`
+/// characters escapes to at most 6 bytes each in JSON, so 32 marks stay under 40 KiB and the
+/// answer under the 64 KiB control message limit.
+pub const MAX_METADATA_MARKS: usize = 32;
+
 /// Longest time `end_with_capture` waits between checks that its recording still exists.
 const CAPTURE_END_CHECK: Duration = Duration::from_secs(1);
 
@@ -336,6 +341,7 @@ impl Recording {
             "state": state_name,
             "reason": reason,
             "duration_us": self.now_us(),
+            "span": span_json(self.video_span()),
             "encoder": encoder.as_ref().map(encoder_json),
             "decoder": decoder,
             "audio_sources": self.audio_states(),
@@ -349,23 +355,29 @@ impl Recording {
         fields
     }
 
-    /// The `metadata` fields of a recording.
+    /// The `metadata` fields of a recording: `marks` lists the newest `MAX_METADATA_MARKS`
+    /// marks, oldest first, and `mark_count` counts every mark.
     pub fn metadata(&self) -> Map<String, Value> {
         let span = self.video_span();
-        let marks: Vec<Value> = self
-            .timeline
-            .lock()
-            .marks()
-            .map(|(t_us, label)| json!({"t_us": t_us, "label": label}))
-            .collect();
+        let (marks, mark_count) = {
+            let timeline = self.timeline.lock();
+            let mark_count = timeline.marks().len();
+            let marks: Vec<Value> = timeline
+                .marks()
+                .skip(mark_count.saturating_sub(MAX_METADATA_MARKS))
+                .map(|(t_us, label)| json!({"t_us": t_us, "label": label}))
+                .collect();
+            (marks, mark_count)
+        };
         let mut fields = self.identity();
         fields.extend(object(json!({
             "started_unix_ms": self.started_unix_ms,
             "duration_us": self.now_us(),
-            "span": span.map(|(start_us, end_us)| json!({"start_us": start_us, "end_us": end_us})),
+            "span": span_json(span),
             "source_size": size_json(self.info.source_size),
             "has_audio": !self.pcm.is_empty(),
             "marks": marks,
+            "mark_count": mark_count,
             "screen": self.screen_json(),
         })));
         fields
@@ -467,6 +479,14 @@ pub fn end_with_capture(recording: Weak<Recording>) {
             return;
         }
     }
+}
+
+/// The span of the hot tier as `{"start_us", "end_us"}`, or null while it holds nothing.
+fn span_json(span: Option<(u64, u64)>) -> Value {
+    span.map_or(
+        Value::Null,
+        |(start_us, end_us)| json!({"start_us": start_us, "end_us": end_us}),
+    )
 }
 
 /// A size as `{"width", "height"}`.

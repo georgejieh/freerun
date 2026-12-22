@@ -105,7 +105,7 @@ impl TimelineState {
     }
 
     /// The marks, oldest first.
-    pub fn marks(&self) -> impl Iterator<Item = &(u64, String)> {
+    pub fn marks(&self) -> impl ExactSizeIterator<Item = &(u64, String)> {
         self.marks.iter()
     }
 
