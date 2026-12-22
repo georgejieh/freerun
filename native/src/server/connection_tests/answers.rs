@@ -43,12 +43,22 @@ fn status_gives_the_span_of_the_hot_tier_as_metadata_does() {
     let client = recording();
     let recording = client.daemon.live().current().unwrap();
     let deadline = std::time::Instant::now() + super::WAIT;
+    let mut first_us = None;
     recording.timeline.wait(
         deadline,
         None,
         || false,
-        |state| state.newest_unit_us().is_some(),
+        |state| {
+            first_us = state.newest_unit_us();
+            first_us.is_some()
+        },
     );
+    // The span is null until a read to the end can pick the first unit.
+    let picked_us = first_us.unwrap() + crate::hot::STEP_TOLERANCE_US;
+    while recording.clock.now_us() <= picked_us {
+        assert!(std::time::Instant::now() < deadline, "the clock stopped");
+        std::thread::yield_now();
+    }
     let status = client.request(1, "status", json!({}));
     let span = &status["span"];
     let start_us = span["start_us"].as_u64().unwrap();
