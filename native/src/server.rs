@@ -14,7 +14,7 @@ pub mod stop;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -27,7 +27,7 @@ use self::handshake::Key;
 use crate::live::Live;
 
 /// Version of the wire protocol this build speaks. `hello` reports it.
-pub const PROTOCOL_VERSION: u64 = 2;
+pub const PROTOCOL_VERSION: u64 = 3;
 /// Version of this build. `hello` reports it.
 pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Exit code of a `serve` that finds another daemon holding the runtime folder's lock.
@@ -121,6 +121,7 @@ pub struct Daemon {
     key: Key,
     events: Sender<DaemonEvent>,
     clients: AtomicUsize,
+    connections: AtomicU64,
     dedupe: Mutex<Dedupe>,
     live: Live,
 }
@@ -133,6 +134,7 @@ impl Daemon {
             key,
             events,
             clients: AtomicUsize::new(0),
+            connections: AtomicU64::new(0),
             dedupe: Mutex::new(Dedupe::new(DEDUPE_CAPACITY)),
             live: Live::default(),
         }
@@ -151,6 +153,11 @@ impl Daemon {
     /// Clients connected and not released.
     pub fn client_count(&self) -> usize {
         self.clients.load(Ordering::SeqCst)
+    }
+
+    /// A number no other connection of this daemon has.
+    pub fn next_connection(&self) -> u64 {
+        self.connections.fetch_add(1, Ordering::Relaxed)
     }
 
     /// The deduplication record of non-idempotent requests.

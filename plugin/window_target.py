@@ -65,8 +65,10 @@ def resolve_target(target: object) -> tuple[str, bool]:
     freerund as given, which checks them. Raises ValueError when no window or more than one
     matches.
     """
-    if not isinstance(target, str):
-        raise ValueError(f"target must be text, got {target!r}")
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError(
+            f"target must be screen, monitor:<n>, window:<handle> or window:<title>, not {target!r}"
+        )
     kind, _, name = target.partition(":")
     if kind != "window" or not name or is_handle(name):
         return target, kind == "window"

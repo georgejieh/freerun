@@ -11,6 +11,9 @@ from .hotkeys import parse_hotkey
 logger = logging.getLogger(__name__)
 
 AUDIO_SOURCES = ("app", "system", "mic")
+# Settings that narrow what a recording takes in. Their defaults take in more, so an invalid
+# value keeps capture from starting instead of falling back to the default.
+PRIVACY_SETTINGS = frozenset({"excluded_apps", "screen_audio_sources", "window_audio_sources"})
 MAX_EXCLUDED_APPS = 64
 MAX_APP_NAME_CHARS = 255
 
@@ -29,6 +32,9 @@ class Settings:
     `stop_on_double_esc` lets two Esc presses within 400 ms stop a recording. `excluded_apps`
     are executable file names, in lower case, whose windows a monitor recording blacks out and
     whose windows cannot be recorded.
+
+    `capture_refusals` is not a setting: it holds one line for each privacy setting that was set
+    to an invalid value, and capture does not start while it holds any.
     """
 
     read_size: int = 768
@@ -43,28 +49,40 @@ class Settings:
     hotkey_stop: str = "ctrl+alt+shift+x"
     stop_on_double_esc: bool = False
     excluded_apps: tuple[str, ...] = ()
+    capture_refusals: tuple[str, ...] = dataclasses.field(
+        default=(), metadata={"is_setting": False}
+    )
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object]) -> "Settings":
         """Settings from `raw`; unknown keys are ignored, and an invalid value keeps the default.
 
-        When both hotkeys are the same, the mark hotkey is turned off and the stop hotkey kept.
+        An invalid value of a privacy setting also goes into `capture_refusals`, so capture does
+        not start with a default that records more than the user asked. When both hotkeys are
+        the same, the mark hotkey is turned off and the stop hotkey kept.
         """
         values: dict[str, object] = {}
-        for field in dataclasses.fields(cls):
-            if field.name not in raw or raw[field.name] is None:
+        refusals: list[str] = []
+        for name in setting_names():
+            if name not in raw or raw[name] is None:
                 continue
+            default = next(field.default for field in dataclasses.fields(cls) if field.name == name)
             try:
-                values[field.name] = checked(field.name, raw[field.name], field.default)
+                values[name] = checked(name, raw[name], default)
             except ValueError as error:
-                logger.warning(
-                    "freerun setting %s=%r %s; using %r",
-                    field.name,
-                    raw[field.name],
-                    error,
-                    field.default,
-                )
-        settings = cls(**values)
+                if name in PRIVACY_SETTINGS:
+                    refusals.append(f"the setting {name}={raw[name]!r} {error}")
+                    logger.warning(
+                        "freerun setting %s=%r %s; freerun will not record until it is fixed",
+                        name,
+                        raw[name],
+                        error,
+                    )
+                else:
+                    logger.warning(
+                        "freerun setting %s=%r %s; using %r", name, raw[name], error, default
+                    )
+        settings = cls(**values, capture_refusals=tuple(refusals))
         if settings.hotkey_mark and settings.hotkey_mark == settings.hotkey_stop:
             logger.warning(
                 "freerun settings hotkey_mark and hotkey_stop are both %s; the mark hotkey is off",
@@ -72,6 +90,15 @@ class Settings:
             )
             settings = dataclasses.replace(settings, hotkey_mark="")
         return settings
+
+
+def setting_names() -> tuple[str, ...]:
+    """The names of the user's settings, which Hermes's plugin settings hold."""
+    return tuple(
+        field.name
+        for field in dataclasses.fields(Settings)
+        if field.metadata.get("is_setting", True)
+    )
 
 
 def checked(name: str, value: object, default: object) -> object:

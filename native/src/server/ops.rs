@@ -65,6 +65,7 @@ fn complete(
 #[derive(Debug)]
 pub struct Session {
     daemon: Arc<Daemon>,
+    connection: u64,
     outbox: Sender<Outgoing>,
     pending: Pending,
     has_left: bool,
@@ -74,6 +75,7 @@ impl Session {
     /// A session whose responses go to `outbox`.
     pub fn new(daemon: Arc<Daemon>, outbox: Sender<Outgoing>) -> Self {
         Self {
+            connection: daemon.next_connection(),
             daemon,
             outbox,
             pending: Pending::new(),
@@ -129,7 +131,7 @@ impl Session {
             "start" => self.start(fields),
             "stop" => self.stop(fields),
             "mark" | "event" => self.mark(fields, op),
-            "metadata" => self.metadata(),
+            "metadata" => self.metadata(fields),
             "events" => self.events(fields),
             "cancel" => self.cancel(fields),
             "read" | "watch" => match self.read(id, op, fields, key) {
@@ -227,9 +229,11 @@ impl Session {
         }
     }
 
-    /// Ends the session: stops every pending request and counts the client as gone.
+    /// Ends the session: stops every pending request and the recording this connection
+    /// started, and counts the client as gone.
     pub fn end(&mut self) {
         self.pending.stop_all();
+        self.daemon.live().end_connection(self.connection);
         self.leave();
     }
 }

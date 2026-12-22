@@ -6,7 +6,8 @@ attestations stored for a digest. Each names a Sigstore bundle, Snappy-compresse
 base64 in-toto Statement v1 whose predicate, for build provenance, is SLSA provenance v1 with
 GitHub's workflow build type: `buildDefinition.externalParameters.workflow` gives the
 repository, the workflow path and the ref that ran it, `internalParameters.github` the kind of
-runner, and `resolvedDependencies` the commit the run was for.
+runner, and `resolvedDependencies` the commit the run was for, on the entry whose `uri` is
+`git+<repository URL>@<ref>`.
 
 The release workflow runs on a push to `main`, so an asset of release `v<version>` must carry
 provenance from `.github/workflows/release-please.yml` on `refs/heads/main`, on a GitHub-hosted
@@ -21,12 +22,12 @@ import binascii
 import json
 import logging
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 from .install_error import InstallError
+from .programs import find_program
 from .release_http import HttpStatusError, https_get
 from .snappy_block import SnappyError, decompress
 
@@ -36,6 +37,8 @@ REPOSITORY = "georgejieh/freerun"
 REPOSITORY_URL = f"https://github.com/{REPOSITORY}"
 WORKFLOW_PATH = ".github/workflows/release-please.yml"
 RELEASE_REF = "refs/heads/main"
+# The `resolvedDependencies` entry GitHub's provenance builder writes for the source of the run.
+SOURCE_URI = f"git+{REPOSITORY_URL}@{RELEASE_REF}"
 STATEMENT_TYPE = "https://in-toto.io/Statement/v1"
 PAYLOAD_TYPE = "application/vnd.in-toto+json"
 PROVENANCE_TYPE = "https://slsa.dev/provenance/v1"
@@ -145,7 +148,7 @@ def mismatch(found: dict[str, object], digest: str, commit: str) -> str | None:
 
     Release provenance is an in-toto v1 SLSA provenance statement with a subject of SHA-256
     `digest`, built by `WORKFLOW_PATH` of `REPOSITORY` on `RELEASE_REF`, on a GitHub-hosted
-    runner, at `commit`.
+    runner, at `commit`: the commit of the one dependency whose uri is `SOURCE_URI`.
     """
     if found.get("_type") != STATEMENT_TYPE or found.get("predicateType") != PROVENANCE_TYPE:
         return "it is not an in-toto SLSA provenance statement"
@@ -164,9 +167,17 @@ def mismatch(found: dict[str, object], digest: str, commit: str) -> str | None:
     for name, value, expected in checks:
         if value != expected:
             return f"its {name} is {value!r}, not {expected!r}"
-    commits = _each(_field(build, "resolvedDependencies"), "digest", "gitCommit")
-    if commit not in commits:
-        return f"it was built from commit {commits[0] if commits else None!r}, not {commit!r}"
+    dependencies = _field(build, "resolvedDependencies")
+    listed = dependencies if isinstance(dependencies, list) else []
+    sources = [
+        _field(entry, "digest", "gitCommit")
+        for entry in listed
+        if _field(entry, "uri") == SOURCE_URI
+    ]
+    if len(sources) != 1:
+        return f"it lists {len(sources)} dependencies with uri {SOURCE_URI!r}, not one"
+    if sources[0] != commit:
+        return f"it was built from commit {sources[0]!r}, not {commit!r}"
     return None
 
 
@@ -209,15 +220,22 @@ def verify_provenance(digest: str, version: str) -> str:
 
 
 def find_gh() -> str | None:
-    """The path of the gh CLI, or None when it is not installed."""
-    return shutil.which("gh")
+    """The absolute path of the gh CLI on PATH, or None when it is not installed.
+
+    The current folder is never searched; see `find_program`.
+    """
+    return find_program("gh")
 
 
 def run_gh(command: list[str]) -> subprocess.CompletedProcess[str]:
-    """Runs the gh CLI with `command`, its output captured, without a console window."""
+    """Runs the gh CLI at the absolute path `command[0]` from gh's own folder.
+
+    Its output is captured, and it runs without a console window.
+    """
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     return subprocess.run(
         command,
+        cwd=Path(command[0]).parent,
         capture_output=True,
         text=True,
         encoding="utf-8",

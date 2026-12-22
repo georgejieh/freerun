@@ -4,7 +4,7 @@ import logging
 import math
 
 import pytest
-from freerun.plugin.settings import Settings
+from freerun.plugin.settings import Settings, setting_names
 
 
 def test_settings_defaults() -> None:
@@ -82,8 +82,11 @@ def test_audio_source_settings_take_lists_of_known_sources(
     assert settings.window_audio_sources == ()
     with caplog.at_level(logging.WARNING):
         refused = Settings.from_mapping({"screen_audio_sources": ["speakers"]})
-    assert refused.screen_audio_sources == ("system", "mic")
     assert "is not a list of app, system, mic" in caplog.text
+    [reason] = refused.capture_refusals
+    assert (
+        reason == "the setting screen_audio_sources=['speakers'] is not a list of app, system, mic"
+    )
 
 
 def test_the_screen_search_guard_is_on_by_default_and_takes_true_or_false(
@@ -161,6 +164,34 @@ def test_excluded_apps_are_file_names_in_lower_case_each_once(
             [3],
             [f"{n}.exe" for n in range(65)],
         ):
-            assert Settings.from_mapping({"excluded_apps": value}).excluded_apps == ()
+            refused = Settings.from_mapping({"excluded_apps": value})
+            [reason] = refused.capture_refusals
+            assert reason.startswith("the setting excluded_apps=")
     assert "excluded_apps=" in caplog.text
     assert "name the file alone" in caplog.text
+    assert "freerun will not record until it is fixed" in caplog.text
+
+
+def test_one_bad_excluded_app_keeps_capture_from_starting_rather_than_dropping_the_list() -> None:
+    refused = Settings.from_mapping({"excluded_apps": ["1Password.exe", "C:/apps/x.exe"]})
+    [reason] = refused.capture_refusals
+    assert "'C:/apps/x.exe' is not an executable's file name" in reason
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"read_fps": "2"},
+        {"hotkey_stop": 5},
+        {"guard_screen_search": 0},
+        {"excluded_apps": None},
+        {"window_audio_sources": []},
+    ],
+)
+def test_settings_that_cannot_widen_capture_never_refuse_it(raw: dict[str, object]) -> None:
+    assert Settings.from_mapping(raw).capture_refusals == ()
+
+
+def test_only_the_settings_are_setting_names() -> None:
+    assert "capture_refusals" not in setting_names()
+    assert {"excluded_apps", "read_size", "daemon_path"} <= set(setting_names())

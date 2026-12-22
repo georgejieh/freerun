@@ -185,7 +185,7 @@ mod tests {
         assert_eq!(written["endpoint"], r"\\.\pipe\freerun-test");
         assert_eq!(written["key"], "ab".repeat(32));
         assert_eq!(written["pid"], std::process::id());
-        assert_eq!(written["protocol"], 2);
+        assert_eq!(written["protocol"], 3);
         let leftovers: Vec<_> = fs::read_dir(&path)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())

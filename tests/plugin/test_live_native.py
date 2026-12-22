@@ -187,3 +187,32 @@ def test_act_and_watch_and_a_direct_call_put_actions_on_the_timeline(
     assert acting.on_pre_llm_call(session_id=SESSION) is not None
     json.loads(tools.stop({}, **IDS))
     assert acting.on_pre_llm_call(session_id=SESSION) is None
+
+
+def test_the_recording_stops_when_the_process_that_started_it_lets_go(
+    tools: LiveTools, native_settings: Settings, tmp_path: Path
+) -> None:
+    json.loads(tools.start(START, **IDS))
+    # A second Hermes process on the same freerund, approved in a conversation of its own.
+    other_client = DaemonClient.attach(native_settings, runtime_dir=tmp_path / "runtime")
+    other_ids = {"conversation_id": "conversation-2", "session_id": "session-2"}
+    other_consent = Consent(LocalTurn())
+    approve(other_consent, other_ids["conversation_id"], other_ids["session_id"])
+    other = LiveTools(
+        native_settings, RouteTable(), Limits(), other_consent, attach=lambda *_, **__: other_client
+    )
+    try:
+        assert json.loads(other.status({}, **other_ids))["owner"] == "another conversation"
+        # The owner's process switches to another session without a hook, as the classic CLI's
+        # /resume does, then exits: Hermes finalizes the session it switched to.
+        tools._consent.on_session_finalize(session_id="session-9")
+        assert tools.on_session_finalize(session_id="session-9") is None
+        assert json.loads(other.status({}, **other_ids))["recording"] is True
+        tools._client.release()
+        deadline = time.monotonic() + WAIT_S
+        while json.loads(other.status({}, **other_ids))["recording"] is not False:
+            assert time.monotonic() < deadline, "the recording outlived its process"
+            time.sleep(0.02)
+    finally:
+        other_client.release()
+        assert other_client.spawned == []

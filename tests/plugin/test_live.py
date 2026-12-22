@@ -8,7 +8,7 @@ import pytest
 from freerun.plugin import window_target
 from freerun.plugin.budget import Limits
 from freerun.plugin.consent import CONSENT_REQUIRED, NOT_MAIN_AGENT, Consent
-from freerun.plugin.daemon import DaemonClient, DaemonRequestError
+from freerun.plugin.daemon import DaemonClient, DaemonNotRunning, DaemonRequestError
 from freerun.plugin.handlers import FileTools
 from freerun.plugin.live import START_NOTE, LiveTools
 from freerun.plugin.live_errors import FULL_RESOLUTION, NOT_RECORDING_READ
@@ -123,6 +123,43 @@ def test_a_subagent_may_read_but_not_start() -> None:
     assert error_of(child.tools.status({}, **IDS)) == {"recording": False}
 
 
+@pytest.mark.parametrize("tool", ["watch", "mark", "stop", "read"])
+def test_a_subagent_of_an_approved_conversation_may_do_all_but_start(tool: str) -> None:
+    turn = LocalTurn()
+    child = fixture_with({"read": read_blob(), "watch": read_blob()})
+    child.consent = Consent(turn)
+    child.tools._consent = child.consent
+    child.grant()
+    turn.delegated = True
+    result = getattr(child.tools, tool)({"seconds": 1, "label": "x"}, **IDS)
+    assert "consent_required" not in str(result)
+    assert NOT_MAIN_AGENT not in str(result)
+    assert child.client.requests
+
+
+@pytest.mark.parametrize("tool", ["status", "metadata", "read", "watch", "mark"])
+def test_reading_tools_never_start_freerund(live: Fixture, tool: str) -> None:
+    getattr(live.tools, tool)({"seconds": 1}, **IDS)
+    assert live.client.may_start
+    assert not any(live.client.may_start)
+
+
+def test_status_without_freerund_says_nothing_records() -> None:
+    def no_daemon(_: Settings, *, may_start: bool = True) -> DaemonClient:
+        assert may_start is False
+        raise DaemonNotRunning("freerund is not running")
+
+    fixture = fixture_with({})
+    fixture.grant()
+    fixture.tools._attach = no_daemon
+    assert json.loads(fixture.tools.status({}, **IDS)) == {"recording": False}
+
+
+def test_start_may_start_freerund(live: Fixture) -> None:
+    live.tools.start({}, **IDS)
+    assert live.client.may_start == [True]
+
+
 def test_start_records_the_screen_with_the_screen_audio_by_default(live: Fixture) -> None:
     live.client.answers["start"] = {
         "v": 1, "id": 1, "ok": True, "recording_id": "ab", "target": "monitor 0 (1920x1080)",
@@ -183,6 +220,33 @@ def test_start_passes_the_hotkeys_double_esc_and_excluded_apps_settings() -> Non
     assert args["hotkey_stop"] == ""
     assert args["stop_on_double_esc"] is True
     assert args["excluded_apps"] == ["keepassxc.exe"]
+
+
+def test_an_invalid_privacy_setting_keeps_every_start_from_reaching_freerund() -> None:
+    refused = Fixture(
+        FakeClient({}),
+        Settings.from_mapping({"excluded_apps": ["1Password.exe", "a/b.exe"]}),
+        LocalTurn(),
+    )
+    refused.grant()
+    result = error_of(refused.tools.start({}, **IDS))
+    assert result["code"] == "invalid_setting"
+    assert "excluded_apps" in result["error"]
+    assert "plugin settings" in result["error"]
+    assert refused.attached == []
+
+
+@pytest.mark.parametrize("target", [False, "", "  ", 0, [], None])
+def test_start_refuses_a_target_that_is_not_one_before_freerund(
+    live: Fixture, target: object
+) -> None:
+    args = {} if target is None else {"target": target}
+    if target is None:
+        live.tools.start(args, **IDS)
+        assert live.client.args_of("start")["target"] == "screen"
+        return
+    assert "target must be" in error_of(live.tools.start(args, **IDS))["error"]
+    assert live.client.requests == []
 
 
 def test_start_refuses_unknown_audio_sources_before_freerund(live: Fixture) -> None:
@@ -251,6 +315,29 @@ def test_a_read_without_a_range_takes_the_last_10_s(live: Fixture) -> None:
     assert "end_us" not in live.client.args_of("read")
 
 
+def test_a_read_without_a_range_reads_the_recording_its_start_came_from(live: Fixture) -> None:
+    live.tools.read({}, **IDS)
+    assert live.client.args_of("read")["recording_id"] == "0123456789abcdef"
+
+
+def test_a_timeline_of_another_recording_is_left_out_with_a_note(live: Fixture) -> None:
+    live.client.answers["events"] = DaemonRequestError(
+        "recording_changed", "recording 0123456789abcdef has ended; recording ab runs now"
+    )
+    header = header_of(live.tools.read({"start_s": 1, "end_s": 2}, **IDS))
+    assert "The timeline could not be read: recording_changed" in header
+    assert "Marks:" not in header
+
+
+def test_a_read_of_a_recording_that_ended_says_the_recording_changed(live: Fixture) -> None:
+    live.client.answers["read"] = DaemonRequestError(
+        "recording_changed", "recording 0123456789abcdef has ended; recording ab runs now"
+    )
+    refused = error_of(live.tools.read({}, **IDS))
+    assert refused["code"] == "recording_changed"
+    assert refused["error"].startswith("The recording changed while freerun read it:")
+
+
 def test_a_read_without_a_range_starts_no_earlier_than_the_replay_buffer(live: Fixture) -> None:
     live.client.answers["metadata"] = {**METADATA, "duration_us": 6_000_000}
     live.tools.read({}, **IDS)
@@ -292,7 +379,11 @@ def test_a_read_returns_the_header_frames_and_clip_untouched(live: Fixture) -> N
     urls = [part["image_url"]["url"] for part in content[2:6:2]]
     assert urls == [JPEG_DATA_URL_PREFIX + jpeg_b64(0), JPEG_DATA_URL_PREFIX + jpeg_b64(1)]
     assert content[-1] == {"type": "input_audio", "input_audio": {"data": WAV, "format": "wav"}}
-    assert live.client.args_of("events") == {"start_us": 1_000_000, "end_us": 2_000_001}
+    assert live.client.args_of("events") == {
+        "start_us": 1_000_000,
+        "end_us": 2_000_001,
+        "recording_id": "0123456789abcdef",
+    }
 
 
 def test_a_route_without_audio_asks_for_no_clip_and_says_so() -> None:
@@ -410,7 +501,7 @@ def test_live_metadata_reports_seconds_and_the_timeline(live: Fixture) -> None:
     assert report["duration_s"] == 25.0
     assert report["span"] == {"start_s": 3.0, "end_s": 24.99}
     assert "Marks: 'go' at 1.10 s." in report["timeline"]
-    assert live.client.args_of("events") == {"start_us": 0}
+    assert live.client.args_of("events") == {"start_us": 0, "recording_id": "0123456789abcdef"}
 
 
 def test_a_video_file_path_goes_to_the_file_tools_without_consent(tmp_path: Path) -> None:

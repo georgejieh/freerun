@@ -28,6 +28,8 @@ pub enum ErrorCode {
     Cancelled,
     /// The running recording belongs to another owner than the request names.
     NotOwner,
+    /// The request names a recording that is no longer the running one.
+    RecordingChanged,
     /// The daemon failed.
     Internal,
 }
@@ -45,6 +47,7 @@ impl ErrorCode {
             Self::ConsentRequired => "consent_required",
             Self::Cancelled => "cancelled",
             Self::NotOwner => "not_owner",
+            Self::RecordingChanged => "recording_changed",
             Self::Internal => "internal",
         }
     }

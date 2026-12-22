@@ -214,15 +214,22 @@ def _write_atomic(folder: Path, name: str, data: bytes) -> None:
 def cached_binary(folder: Path, release: Release) -> Path | None:
     """The cached `freerund.exe` in `folder` when its SHA-256 matches its record, else None.
 
-    A binary that does not match is deleted, with its record.
+    A binary that does not match its record is deleted, with the record. A binary without a
+    record is left alone: another process may have installed it and be about to write the
+    record, and the download that follows replaces it.
     """
     binary = folder / BINARY_NAME
     record = folder / RECORD_NAME
     try:
         fields = json.loads(record.read_bytes())
-        digest = sha256_file(binary)
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError):
-        fields, digest = None, None
+        fields = None
+    try:
+        digest = sha256_file(binary)
+    except OSError:
+        digest = None
     if (
         isinstance(fields, dict)
         and fields.get("version") == release.version

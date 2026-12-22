@@ -236,6 +236,16 @@ def test_a_cache_without_its_record_is_replaced(release: Release, tmp_path: Path
     assert release.github.requested
 
 
+def test_a_binary_another_install_has_not_recorded_yet_is_left_in_place(
+    release: Release, tmp_path: Path
+) -> None:
+    binary = ensure_daemon(Settings(), cache_dir=tmp_path)
+    (binary.parent / "freerund.json").unlink()
+    found = install.cached_binary(binary.parent, install.Release(VERSION, TARGET))
+    assert found is None
+    assert binary.read_bytes() == BINARY
+
+
 def test_an_arm64_machine_asks_for_the_arm64_build(
     release: Release, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -298,6 +308,32 @@ def test_a_mismatched_attestation_refuses(
     release: Release, tmp_path: Path, field: str, value: str
 ) -> None:
     release.statements = [provenance_statement(release.digest, **{field: value})]
+    release.serve()
+    refused(tmp_path, "attestation")
+
+
+SOURCE_URI = "git+https://github.com/georgejieh/freerun@refs/heads/main"
+
+
+@pytest.mark.parametrize(
+    "dependencies",
+    [
+        [{"uri": SOURCE_URI, "digest": {"gitCommit": "f" * 40}},
+         {"uri": "git+https://github.com/someone/tool@refs/heads/main",
+          "digest": {"gitCommit": COMMIT}}],
+        [{"uri": "git+https://github.com/someone/tool@refs/heads/main",
+          "digest": {"gitCommit": COMMIT}}],
+        [{"uri": SOURCE_URI, "digest": {"gitCommit": COMMIT}},
+         {"uri": SOURCE_URI, "digest": {"gitCommit": "f" * 40}}],
+        [],
+    ],
+)  # fmt: skip
+def test_the_commit_must_be_on_the_one_dependency_that_is_this_repository(
+    release: Release, tmp_path: Path, dependencies: list[dict[str, object]]
+) -> None:
+    statement = provenance_statement(release.digest)
+    statement["predicate"]["buildDefinition"]["resolvedDependencies"] = dependencies
+    release.statements = [statement]
     release.serve()
     refused(tmp_path, "attestation")
 

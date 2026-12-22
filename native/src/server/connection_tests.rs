@@ -71,10 +71,15 @@ struct TestClient {
 impl TestClient {
     /// Connects a client to a new daemon whose connection runs on its own thread.
     fn connect() -> Self {
-        let (to_daemon, from_client) = mpsc::channel();
-        let (to_client, from_daemon) = mpsc::channel();
         let (events_sender, events) = mpsc::channel();
         let daemon = Arc::new(Daemon::new(KEY, events_sender));
+        Self::join(daemon, events)
+    }
+
+    /// Connects a client to `daemon`, which reports to `events`.
+    fn join(daemon: Arc<Daemon>, events: Receiver<DaemonEvent>) -> Self {
+        let (to_daemon, from_client) = mpsc::channel();
+        let (to_client, from_daemon) = mpsc::channel();
         let link = MemoryLink {
             from_client: Mutex::new(from_client),
             to_client: Mutex::new(Some(to_client)),
@@ -142,7 +147,21 @@ impl TestClient {
 
     /// A client that has completed the handshake.
     fn attached() -> Self {
-        let client = Self::connect();
+        Self::handshake(Self::connect())
+    }
+
+    /// Another client of this client's daemon that has completed the handshake. Only this
+    /// client sees the daemon's events.
+    fn another(&self) -> Self {
+        Self::handshake(Self::join(Arc::clone(&self.daemon), mpsc::channel().1))
+    }
+
+    /// Ends the connection the way a client that crashed or closed its pipe does.
+    fn disconnect(&mut self) {
+        self.to_daemon = None;
+    }
+
+    fn handshake(client: Self) -> Self {
         let (server_nonce, client_nonce) = client.answer(&KEY);
         let accepted = client.next_fields();
         assert_eq!(accepted["ok"], true);
@@ -185,7 +204,7 @@ fn hello_reports_protocol_and_build_after_the_handshake() {
     let client = TestClient::attached();
     let hello = client.request(1, "hello", json!({}));
     assert_eq!(hello["id"], 1);
-    assert_eq!(hello["protocol"], 2);
+    assert_eq!(hello["protocol"], 3);
     assert_eq!(hello["build"], env!("CARGO_PKG_VERSION"));
 }
 

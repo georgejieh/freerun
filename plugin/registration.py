@@ -1,6 +1,5 @@
 """Registration of freerun's tools, hooks, command and skills with Hermes."""
 
-import dataclasses
 from pathlib import Path
 
 from . import schemas
@@ -13,7 +12,7 @@ from .offers import ToolOffers
 from .pause import ForegroundPause
 from .route import RouteTable
 from .routes_guard import RoutesGuard
-from .settings import Settings
+from .settings import Settings, setting_names
 
 TOOLSET = "freerun"
 SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
@@ -21,7 +20,7 @@ SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
 
 def register(ctx: object) -> None:
     """Register the tools and hooks; Hermes calls this once when the plugin is enabled."""
-    raw = {field.name: ctx.get_config(field.name) for field in dataclasses.fields(Settings)}
+    raw = {name: ctx.get_config(name) for name in setting_names()}
     settings = Settings.from_mapping(raw)
     routes = RouteTable()
     consent = Consent(ctx)
@@ -57,8 +56,8 @@ def register(ctx: object) -> None:
     ctx.register_hook("post_tool_call", guard.on_post_tool_call)
     ctx.register_hook("pre_llm_call", acting.on_pre_llm_call)
     ctx.register_hook("post_compaction", consent.on_post_compaction)
-    # The recording hooks look up the ending session's conversation, so they run before Consent
-    # forgets it.
+    # The recording hooks look up the ending session's conversation and end it in Consent, so they
+    # run before Consent's own hooks, which then find nothing left to drop.
     ctx.register_hook("on_session_finalize", tools.on_session_finalize)
     ctx.register_hook("on_session_reset", tools.on_session_reset)
     ctx.register_hook("on_session_finalize", consent.on_session_finalize)

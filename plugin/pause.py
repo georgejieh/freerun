@@ -120,7 +120,7 @@ class ForegroundPause:
     def _idle_ms(self) -> int | None:
         """How long the user has been idle, or None when no recording watches their input."""
         try:
-            status = self._live.request("status", {}, HOOK_TIMEOUT_S, may_start=False)
+            status = self._live.request("status", {}, HOOK_TIMEOUT_S)
         except FAILURES:
             return None
         if not isinstance(status, dict) or status.get("recording") is not True:
@@ -142,6 +142,6 @@ class ForegroundPause:
             "label": label,
         }
         try:
-            self._live.request("event", fields, HOOK_TIMEOUT_S, may_start=False)
+            self._live.request("event", fields, HOOK_TIMEOUT_S)
         except FAILURES as error:
             logger.debug("freerun could not put the pause of %s on the timeline: %s", label, error)

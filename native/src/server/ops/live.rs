@@ -53,7 +53,7 @@ impl Session {
 
     pub(super) fn start(&self, fields: &Map<String, Value>) -> Outcome {
         let args = parse_start(fields)?;
-        let recording = self.daemon.live().start(&args)?;
+        let recording = self.daemon.live().start_on(&args, Some(self.connection))?;
         let mut answer = recording.identity();
         answer.insert("source_size".into(), size_json(recording.info.source_size));
         answer.insert("started_unix_ms".into(), json!(recording.started_unix_ms));
@@ -78,7 +78,7 @@ impl Session {
         } else {
             parse_event(fields)?
         };
-        let recording = self.daemon.live().require()?;
+        let recording = self.recording(fields)?;
         let t_us = event_time(&recording, &args)?;
         let label = args.label.clone();
         let timeline = &recording.timeline;
@@ -116,13 +116,13 @@ impl Session {
         Ok(answer)
     }
 
-    pub(super) fn metadata(&self) -> Outcome {
-        Ok(self.daemon.live().require()?.metadata())
+    pub(super) fn metadata(&self, fields: &Map<String, Value>) -> Outcome {
+        Ok(self.recording(fields)?.metadata())
     }
 
     pub(super) fn events(&self, fields: &Map<String, Value>) -> Outcome {
         let (start_us, end_us) = parse_events(fields)?;
-        let recording = self.daemon.live().require()?;
+        let recording = self.recording(fields)?;
         let all = recording.timeline.lock().events_in(start_us, end_us);
         let mut events = Vec::with_capacity(all.len());
         let mut bytes = 0;
@@ -145,6 +145,28 @@ impl Session {
         })))
     }
 
+    /// The running recording, which must be the one the request's `recording_id` names when it
+    /// names one: `recording_changed` tells a client that a recording it was using has ended
+    /// and another one runs.
+    fn recording(&self, fields: &Map<String, Value>) -> Result<Arc<Recording>, Failure> {
+        let recording = self.daemon.live().require()?;
+        match fields.get("recording_id") {
+            None | Some(Value::Null) => Ok(recording),
+            Some(Value::String(id)) if *id == recording.id => Ok(recording),
+            Some(Value::String(id)) => Err(Failure::new(
+                ErrorCode::RecordingChanged,
+                format!(
+                    "recording {id} has ended; recording {} runs now",
+                    recording.id
+                ),
+            )),
+            Some(_) => Err(Failure::new(
+                ErrorCode::BadRequest,
+                "`recording_id` must be text",
+            )),
+        }
+    }
+
     /// Starts a `read` or `watch` on a thread of its own, which answers with a blob or an
     /// error.
     pub(super) fn read(
@@ -155,7 +177,7 @@ impl Session {
         key: Option<&str>,
     ) -> Result<(), Failure> {
         let live = self.daemon.live();
-        let recording = live.require()?;
+        let recording = self.recording(fields)?;
         let long_edge = recording.info.size.width.max(recording.info.size.height);
         let job = if op == "read" {
             ReadJob::Read(parse_read(fields, long_edge)?)
