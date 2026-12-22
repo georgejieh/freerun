@@ -126,6 +126,9 @@ class FakePipe:
         for message in self.answer(request):
             self.outbox.put(wire.encode(message))
 
+    def send_bytes_by(self, buf: bytes, deadline: float) -> None:
+        self.send_bytes(buf)
+
     def close(self) -> None:
         pass
 

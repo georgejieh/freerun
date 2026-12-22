@@ -16,8 +16,10 @@ on a mismatch, so neither sends a request to a peer that does not hold the key i
 import contextlib
 import hashlib
 import hmac
+import math
 import secrets
 import sys
+import threading
 import time
 from collections.abc import Callable
 from typing import Protocol
@@ -64,8 +66,16 @@ class Connection(Protocol):
         """Writes one whole message."""
         ...
 
+    def send_bytes_by(self, buf: bytes, deadline: float) -> None:
+        """Writes one whole message by `deadline`, a `time.monotonic` time.
+
+        Raises `TimeoutError` when the other end has not taken it by then; part of it may have
+        been written, so the connection must be closed.
+        """
+        ...
+
     def close(self) -> None:
-        """Closes the handle."""
+        """Ends a write in progress and closes the handle."""
         ...
 
 
@@ -198,7 +208,79 @@ def open_pipe(endpoint: str, deadline: float) -> Connection:
         except OSError:
             _winapi.CloseHandle(handle)
             raise
-        return PipeConnection(handle)
+        return Pipe(PipeConnection(handle))
+
+
+class Handle(Connection, Protocol):
+    """A connection over an OS handle, which `Pipe` writes to directly."""
+
+    def fileno(self) -> int:
+        """The pipe handle."""
+        ...
+
+
+class Pipe:
+    """A client end of freerund's pipe whose writes end at a deadline.
+
+    Reads go through the `PipeConnection` it wraps. `send_bytes_by` writes with an overlapped
+    `WriteFile` and cancels the write when the deadline passes, since `PipeConnection` waits
+    for a write without limit. `close` cancels a write in progress and waits for it to finish
+    before the handle is closed, so no write uses a closed handle.
+    """
+
+    def __init__(self, connection: Handle) -> None:
+        self._connection = connection
+        # Held while a write runs; `close` takes it before closing the handle.
+        self._write_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._writing: object | None = None
+
+    def poll(self, timeout: float = 0.0) -> bool:
+        """Whether a message can be read, waiting up to `timeout` seconds."""
+        return self._connection.poll(timeout)
+
+    def recv_bytes(self, maxlength: int | None = None) -> bytes:
+        """One whole message."""
+        return self._connection.recv_bytes(maxlength)
+
+    def send_bytes(self, buf: bytes) -> None:
+        """Writes one whole message, waiting as long as that takes."""
+        with self._write_lock:
+            self._connection.send_bytes(buf)
+
+    def send_bytes_by(self, buf: bytes, deadline: float) -> None:
+        """Writes one whole message by `deadline`; see `Connection.send_bytes_by`."""
+        import _winapi  # noqa: PLC0415
+
+        with self._write_lock:
+            handle = self._connection.fileno()
+            overlapped, error = _winapi.WriteFile(handle, buf, overlapped=True)
+            with self._lock:
+                self._writing = overlapped
+            try:
+                if error == _winapi.ERROR_IO_PENDING:
+                    wait_ms = max(0, math.ceil((deadline - time.monotonic()) * 1000))
+                    if _winapi.WaitForSingleObject(overlapped.event, wait_ms) != (
+                        _winapi.WAIT_OBJECT_0
+                    ):
+                        overlapped.cancel()
+                written, error = overlapped.GetOverlappedResult(True)  # noqa: FBT003
+            finally:
+                with self._lock:
+                    self._writing = None
+        if error == _winapi.ERROR_OPERATION_ABORTED:
+            raise TimeoutError("freerund did not take the message in time")
+        if error != 0 or written != len(buf):
+            raise BrokenPipeError(f"the pipe took {written} of {len(buf)} bytes")
+
+    def close(self) -> None:
+        """Cancels a write in progress, waits for it to end, and closes the handle."""
+        with self._lock:
+            writing = self._writing
+        if writing is not None:
+            writing.cancel()  # type: ignore[attr-defined]
+        with self._write_lock:
+            self._connection.close()
 
 
 def call(connection: Connection, fields: dict[str, object], deadline: float) -> dict[str, object]:
