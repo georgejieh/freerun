@@ -31,6 +31,8 @@ INFO = VideoInfo(
 )
 # Enough for a version lookup that waits on a lock to give up, well before the read's own limit.
 VERSION_WAIT_S = 0.05
+# A deadline minus the read timeout can round to just below the time the read began.
+FLOAT_SLACK_S = 1e-6
 
 
 @pytest.mark.media
@@ -219,7 +221,8 @@ def test_every_process_of_a_read_shares_one_deadline(
     finished_s = time.monotonic()
     assert len(deadlines_s) >= 4
     assert len(set(deadlines_s)) == 1
-    assert started_s <= deadlines_s[0] - video_file.READ_TIMEOUT_S <= finished_s
+    read_began_s = deadlines_s[0] - video_file.READ_TIMEOUT_S
+    assert started_s - FLOAT_SLACK_S <= read_began_s <= finished_s + FLOAT_SLACK_S
 
 
 @pytest.mark.parametrize(
