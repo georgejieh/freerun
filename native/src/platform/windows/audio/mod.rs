@@ -208,6 +208,11 @@ impl AudioCapture {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
+    /// Asks the audio thread to stop reading, without waiting for it.
+    pub fn signal_stop(&self) {
+        self.stop.stop();
+    }
+
     /// Stops the audio thread and waits for it.
     pub fn stop(mut self) {
         self.stop.stop();

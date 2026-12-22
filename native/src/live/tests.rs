@@ -12,6 +12,7 @@ use super::recording::{LiveMedia, Recording, RecordingInfo, RecordingParts};
 use super::workers::{DecodeWorkers, DecoderFactory};
 use super::*;
 use crate::audio::AudioSource;
+use crate::capture::{CaptureEvent, CaptureEventKind, EndReason};
 use crate::clock::RecordingClock;
 use crate::encoder::EncoderStatus;
 use crate::hot::HotRing;
@@ -77,6 +78,13 @@ fn silent_recording() -> Recording {
 }
 
 fn recording_of(media: Box<dyn LiveMedia>) -> Recording {
+    recording_with(media, Vec::new())
+}
+
+fn recording_with(
+    media: Box<dyn LiveMedia>,
+    pcm: Vec<(AudioSource, Arc<Mutex<crate::hot::PcmRing>>)>,
+) -> Recording {
     let factory: DecoderFactory =
         Arc::new(|| Ok(Box::new(pattern::PatternDecoder::default()) as Box<_>));
     Recording::new(RecordingParts {
@@ -92,7 +100,7 @@ fn recording_of(media: Box<dyn LiveMedia>) -> Recording {
         clock: RecordingClock::start(),
         timeline: Arc::new(Timeline::new()),
         ring: Arc::new(Mutex::new(HotRing::new(1 << 20))),
-        pcm: Vec::new(),
+        pcm,
         workers: DecodeWorkers::start(1, factory).unwrap(),
         media,
     })
@@ -314,12 +322,13 @@ fn a_wait_for_media_that_never_comes_ends_two_seconds_after_the_range() {
 }
 
 #[test]
-fn a_stopped_recording_ends_a_future_read_once_its_end_passes() {
+fn a_future_read_of_a_stopped_recording_ends_at_the_stop_without_waiting() {
     let live = Live::new(Box::new(Unsupported));
     live.start(&pattern_args()).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     let recording = live.stop(None).unwrap();
-    let end_us = recording.clock.now_us() + 300_000;
+    let stopped_us = recording.ended_us().unwrap();
+    let end_us = recording.clock.now_us() + 5_000_000;
     let asked = Instant::now();
     let output = run_read(
         &recording,
@@ -331,8 +340,123 @@ fn a_stopped_recording_ends_a_future_read_once_its_end_passes() {
     )
     .unwrap();
     let waited = asked.elapsed();
-    assert!(waited < Duration::from_millis(1_000), "{waited:?}");
-    assert!(header(&output)["frames"].as_array().unwrap().len() >= 2);
+    assert!(waited < Duration::from_millis(2_000), "{waited:?}");
+    let header = header(&output);
+    assert_eq!(header["end_us"], stopped_us);
+    assert!(header["notes"][0].as_str().unwrap().contains("ended at"));
+    assert!(header["frames"].as_array().unwrap().len() >= 2);
+}
+
+#[test]
+fn nothing_after_the_stop_is_read_and_the_duration_stays_put() {
+    let live = Live::new(Box::new(Unsupported));
+    live.start(&pattern_args()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let recording = live.stop(None).unwrap();
+    let stopped_us = recording.ended_us().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(recording.status()["duration_us"], stopped_us);
+    let output = run_read(
+        &recording,
+        &ReadArgs {
+            start: ReadStart::At(0),
+            end_us: None,
+            frames: frames(10.0),
+        },
+    )
+    .unwrap();
+    let header = header(&output);
+    assert_eq!(header["end_us"], stopped_us);
+    let frames = header["frames"].as_array().unwrap();
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame["t_us"].as_u64().unwrap() < stopped_us)
+    );
+    assert_eq!(header["audio"]["end_us"], stopped_us);
+}
+
+#[test]
+fn a_watch_ends_when_its_recording_stops() {
+    let live = Arc::new(Live::new(Box::new(Unsupported)));
+    let recording = live.start(&pattern_args()).unwrap();
+    let stopper = Arc::clone(&live);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        let _ = stopper.stop(None);
+    });
+    let mut renew = StopSignal::new;
+    let asked = Instant::now();
+    let output = watch(
+        &recording,
+        &WatchArgs {
+            duration_us: 10_000_000,
+            until_event: true,
+            frames: frames(10.0),
+        },
+        Cancel::new(StopSignal::new(), &mut renew),
+    )
+    .unwrap();
+    assert!(asked.elapsed() < Duration::from_millis(1_500));
+    let header = header(&output);
+    assert_eq!(header["end_us"], recording.ended_us().unwrap());
+    assert!(header["frames"].as_array().unwrap().len() >= 2);
+    let mut renew = StopSignal::new;
+    let refused = watch(
+        &recording,
+        &WatchArgs {
+            duration_us: 1_000_000,
+            until_event: false,
+            frames: frames(10.0),
+        },
+        Cancel::new(StopSignal::new(), &mut renew),
+    )
+    .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::NotRecording);
+}
+
+#[test]
+fn capture_that_ends_by_itself_ends_the_whole_recording() {
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let live = Live::new(Box::new(CommandedBackend(Mutex::new(Some(Commanded {
+        commands: None,
+        stopped: Arc::clone(&stopped),
+    })))));
+    let screen = StartArgs {
+        target: TargetSpec::Screen,
+        ..pattern_args()
+    };
+    let recording = live.start(&screen).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let closed_us = recording.clock.now_us();
+    recording.timeline.capture_event(CaptureEvent {
+        t_us: closed_us,
+        kind: CaptureEventKind::Ended(EndReason::TargetClosed),
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !stopped.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        stopped.load(std::sync::atomic::Ordering::Acquire),
+        "audio, capture and the controls stop with capture"
+    );
+    assert_eq!(recording.ended_us(), Some(closed_us));
+    assert!(!recording.is_running());
+    std::thread::sleep(Duration::from_millis(100));
+    let status = recording.status();
+    assert_eq!(status["state"], "ended");
+    assert_eq!(status["reason"], "target_closed");
+    assert_eq!(status["duration_us"], closed_us);
+    assert_eq!(
+        live.current().map(|held| held.id.clone()),
+        Some(recording.id.clone()),
+        "the ended recording stays readable until it is stopped"
+    );
+    let busy = live.start(&screen).unwrap_err();
+    assert_eq!(busy.code, ErrorCode::Busy);
+    assert!(busy.message.contains("has ended"), "{}", busy.message);
+    assert_eq!(live.stop(None).unwrap().ended_us(), Some(closed_us));
 }
 
 #[test]
@@ -435,4 +559,95 @@ fn a_cancelled_watch_keeps_what_it_saw_and_streams_under_a_new_signal() {
     assert!(!output.stop.is_stopped());
     renewed.stop();
     assert!(output.stop.is_stopped());
+}
+
+#[test]
+fn a_read_before_any_media_says_what_is_missing() {
+    let mut ring = crate::hot::PcmRing::new(10, crate::audio::RING_RATE, 2).unwrap();
+    ring.push(0, &vec![100; 4_800 * 2]).unwrap();
+    let recording = recording_with(
+        Box::new(Silent),
+        vec![(AudioSource::Mic, Arc::new(Mutex::new(ring)))],
+    );
+    std::thread::sleep(Duration::from_millis(700));
+    let output = run_read(
+        &recording,
+        &ReadArgs {
+            start: ReadStart::At(0),
+            end_us: None,
+            frames: frames(2.0),
+        },
+    )
+    .unwrap();
+    let header = header(&output);
+    let notes: Vec<&str> = header["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|note| note.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "no frame has been stored yet",
+            "the clip has no `mic` audio after 100000 us; it is silent there",
+        ]
+    );
+    assert_eq!(header["frames"], Value::Array(Vec::new()));
+}
+
+/// Capture of a window, whose area the test sets.
+struct Windowed;
+
+impl LiveMedia for Windowed {
+    fn encoder_status(&self) -> Option<EncoderStatus> {
+        None
+    }
+
+    fn dropped_frames(&self) -> u64 {
+        0
+    }
+
+    fn screen_area(&self) -> Option<crate::screen::ScreenArea> {
+        Some(crate::screen::ScreenArea {
+            kind: crate::screen::AreaKind::WindowFrame,
+            x: 10,
+            y: 20,
+            width: 768,
+            height: 432,
+        })
+    }
+
+    fn stop(self: Box<Self>) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_window_mapping_says_when_it_holds() {
+    let recording = recording_of(Box::new(Windowed));
+    std::thread::sleep(Duration::from_millis(20));
+    let output = run_read(
+        &recording,
+        &ReadArgs {
+            start: ReadStart::At(0),
+            end_us: None,
+            frames: frames(2.0),
+        },
+    )
+    .unwrap();
+    let header = header(&output);
+    let at_us = header["screen"]["at_us"].as_u64().unwrap();
+    assert!(at_us >= 20_000, "{at_us}");
+    assert!(
+        header["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().contains("where the window was at")),
+        "{:?}",
+        header["notes"]
+    );
+    recording.stop().unwrap();
+    assert!(recording.screen_json().is_null());
 }

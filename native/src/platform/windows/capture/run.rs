@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
-use super::blackout::Blackout;
-use super::pool::SlotPool;
+use super::blackout::{Blackout, RESCAN_INTERVAL};
+use super::pool::{SlotLease, SlotPool};
 use super::probe;
 use super::scaler::Scaler;
 use super::target::{Reopen, Target};
@@ -94,6 +94,8 @@ struct Running {
     lost_since: Option<Instant>,
     next_reopen: Instant,
     next_excluded_check: Instant,
+    /// When the monitor's place on the desktop is read again for the blackout.
+    next_geometry_check: Instant,
     /// The windows of excluded apps, on a monitor target with apps to exclude.
     blackout: Option<Blackout>,
 }
@@ -145,6 +147,7 @@ impl Running {
             lost_since: None,
             next_reopen: now,
             next_excluded_check: now,
+            next_geometry_check: now + RESCAN_INTERVAL,
             blackout,
         })
     }
@@ -200,13 +203,20 @@ impl Running {
         let Some(source) = self.source.as_mut() else {
             return true;
         };
+        // The slot is taken before the source is asked, so a new picture is never taken and
+        // then dropped for want of one: while every slot is held, the source keeps its newest
+        // picture for a later tick, and no older picture is repeated in its place.
+        let Some((slot, lease)) = self.pool.lease() else {
+            CaptureCounters::add(&self.counters.dropped);
+            return true;
+        };
         match source.acquire() {
             Ok(Some(frame)) => {
-                if self.take(frame, sink).is_err() {
+                if self.take(frame, slot, lease, sink).is_err() {
                     self.lose();
                 }
             }
-            Ok(None) => self.repeat(t_us, sink),
+            Ok(None) => self.repeat(t_us, slot, lease, sink),
             Err(SourceError::Lost(_)) => self.lose(),
         }
         true
@@ -229,13 +239,27 @@ impl Running {
             // which opening it again tells apart.
             self.lose();
         }
-        match &self.target {
+        match &mut self.target {
             Target::Window(window) => {
                 observation.is_target_gone = window.is_gone();
                 observation.is_minimised = window.is_minimised();
                 observation.is_excluded = window.is_excluded();
             }
-            Target::Monitor { rect, .. } => {
+            Target::Monitor {
+                device_name, rect, ..
+            } => {
+                if let Some(blackout) = self.blackout.as_mut()
+                    && now >= self.next_geometry_check
+                {
+                    // A display change can move the monitor or change its resolution without
+                    // closing the source, so the blackout follows the monitor's place.
+                    self.next_geometry_check = now + RESCAN_INTERVAL;
+                    let found = probe::monitor_rect(device_name);
+                    if let Some(found) = found {
+                        *rect = found;
+                    }
+                    blackout.set_monitor(found);
+                }
                 if now >= self.next_excluded_check {
                     self.next_excluded_check = now + EXCLUDED_CHECK_INTERVAL;
                     observation.excluded_windows = Some(probe::excluded_windows(*rect));
@@ -274,6 +298,10 @@ impl Running {
         self.source = Some(source);
         self.lost_since = None;
         self.floor_t_us = self.clock.now_us();
+        if let (Target::Monitor { rect, .. }, Some(blackout)) = (&self.target, &mut self.blackout) {
+            // Opening the monitor again read its place, which a display change can move.
+            blackout.set_monitor(Some(*rect));
+        }
     }
 
     fn lose(&mut self) {
@@ -287,14 +315,16 @@ impl Running {
         self.target.reopen(&self.gpu, self.method)
     }
 
-    /// Scales a new picture and hands it to the sink.
-    fn take<S: FrameSink>(&mut self, frame: SourceFrame, sink: &mut S) -> Result<(), CaptureError> {
+    /// Scales a new picture into `slot` and hands it to the sink.
+    fn take<S: FrameSink>(
+        &mut self,
+        frame: SourceFrame,
+        slot: usize,
+        lease: SlotLease,
+        sink: &mut S,
+    ) -> Result<(), CaptureError> {
         let taken_hns = qpc_now_hns();
         let now_us = self.clock.now_us();
-        let Some((slot, lease)) = self.pool.lease() else {
-            CaptureCounters::add(&self.counters.dropped);
-            return Ok(());
-        };
         let blackout = self
             .blackout
             .as_mut()
@@ -349,13 +379,9 @@ impl Running {
         Ok(())
     }
 
-    /// Hands the last picture over again, in a new slot, at the tick's time.
-    fn repeat<S: FrameSink>(&mut self, tick_us: u64, sink: &mut S) {
+    /// Hands the last picture over again, in `slot`, at the tick's time.
+    fn repeat<S: FrameSink>(&mut self, tick_us: u64, slot: usize, lease: SlotLease, sink: &mut S) {
         let Some(last) = self.last_slot else {
-            return;
-        };
-        let Some((slot, lease)) = self.pool.lease() else {
-            CaptureCounters::add(&self.counters.dropped);
             return;
         };
         {

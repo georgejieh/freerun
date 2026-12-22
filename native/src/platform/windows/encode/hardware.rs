@@ -323,8 +323,10 @@ fn feed(
                     return Ok(());
                 }
             }
-            Message::EventsEnded => return Ok(()),
+            Message::EventsEnded if drain_until.is_some() => return Ok(()),
+            Message::EventsEnded => return Err(RunError::EventsEnded),
             Message::Stop => {
+                worker.is_stopping.set(true);
                 if drain_until.is_some() {
                     continue;
                 }

@@ -3,8 +3,10 @@
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use freerund::capture::CaptureEvent;
-use freerund::platform::windows::capture::{FrameSink, ScaledFrame};
+use freerund::platform::windows::capture::{FrameSink, ScaledFrame, SlotLease};
 use freerund::platform::windows::gpu::Gpu;
 use freerund::scale::Size;
 use windows::Win32::Graphics::Direct3D11::{D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE};
@@ -72,10 +74,19 @@ impl Recording {
     }
 }
 
+/// The leases of the pictures a sink keeps while `hold` is set, as an encoder that falls behind
+/// keeps them.
+#[derive(Debug, Default)]
+pub struct Holding {
+    pub hold: AtomicBool,
+    pub leases: Mutex<Vec<SlotLease>>,
+}
+
 /// A sink that records pictures and events into a shared `Recording`.
 pub struct RecordingSink {
     recording: Arc<Recording>,
     reads_luma: bool,
+    holding: Option<Arc<Holding>>,
 }
 
 impl RecordingSink {
@@ -87,9 +98,16 @@ impl RecordingSink {
             Self {
                 recording: Arc::clone(&recording),
                 reads_luma,
+                holding: None,
             },
             recording,
         )
+    }
+
+    /// The sink, keeping the leases of its pictures in `holding` while it says so.
+    pub fn holding(mut self, holding: Arc<Holding>) -> Self {
+        self.holding = Some(holding);
+        self
     }
 }
 
@@ -108,6 +126,15 @@ impl FrameSink for RecordingSink {
             thumbnail: frame.thumbnail.to_vec(),
             luma,
         };
+        if let Some(holding) = &self.holding
+            && holding.hold.load(Ordering::Acquire)
+        {
+            holding
+                .leases
+                .lock()
+                .expect("the lease lock")
+                .push(frame.lease);
+        }
         self.recording.lock().frames.push(record);
         self.recording.changed.notify_all();
     }

@@ -211,7 +211,7 @@ fn metadata_and_read_headers_map_frames_to_the_screen() {
     let expected = json!({
         "area": "monitor", "x": -1536, "y": 0, "width": 1536, "height": 864,
         "content": {"left": 0, "top": 0, "width": 768, "height": 432},
-        "scale_x": 2.0, "scale_y": 2.0,
+        "scale_x": 2.0, "scale_y": 2.0, "at_us": 0,
     });
     let metadata = client.request(2, "metadata", json!({}));
     assert_eq!(metadata["screen"], expected);
@@ -353,4 +353,34 @@ fn reads_past_the_limit_are_busy_and_bad_arguments_are_refused() {
         json!({"start_us": 0, "fps": 1, "crop": [0, 0, 1, 1]}),
     );
     assert_eq!(error_code(&crop), "unsupported");
+}
+
+#[test]
+fn a_read_keeps_its_slot_until_its_blob_is_sent() {
+    let (events, _events) = std::sync::mpsc::channel();
+    let daemon = std::sync::Arc::new(crate::server::Daemon::new([5; 32], events));
+    let (outbox, queued) = std::sync::mpsc::channel();
+    let mut session = super::Session::new(std::sync::Arc::clone(&daemon), outbox);
+    let request = |id: u32, fields: Value| {
+        let mut fields = fields.as_object().cloned().unwrap();
+        fields.insert("v".into(), json!(1));
+        fields.insert("id".into(), json!(id));
+        serde_json::to_vec(&Value::Object(fields)).unwrap()
+    };
+    session.handle(&request(
+        1,
+        json!({"op": "start", "target": "test_pattern", "fps": 30}),
+    ));
+    std::thread::sleep(Duration::from_millis(300));
+    session.handle(&request(2, json!({"op": "read", "start_us": 0, "fps": 2})));
+    // Nothing writes to the client here, so the finished blob waits, as for a slow client.
+    let blob = loop {
+        if let super::Outgoing::Blob(blob) = queued.recv_timeout(Duration::from_secs(5)).unwrap() {
+            break blob;
+        }
+    };
+    assert_eq!(daemon.live().reads_running(), 1);
+    drop(blob);
+    assert_eq!(daemon.live().reads_running(), 0);
+    session.end();
 }

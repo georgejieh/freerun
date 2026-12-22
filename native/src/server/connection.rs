@@ -18,6 +18,7 @@ use super::handshake;
 use super::ops::{Flow, Session};
 use super::stop::{Pending, StopSignal};
 use super::{Daemon, Link, LinkError};
+use crate::live::ReadSlot;
 use crate::wire::{CHUNK_HEADER_BYTES, MAX_CHUNK_DATA_BYTES, write_chunk};
 
 /// How long a client has to answer the handshake challenge.
@@ -48,6 +49,9 @@ pub struct BlobStream {
     pending: Pending,
     pause: Duration,
     next_chunk_at: Instant,
+    /// The read slot of the read that made the blob, held until the blob is sent or dropped, so
+    /// the blobs waiting to be sent count against the reads that may run at once.
+    slot: Option<ReadSlot>,
 }
 
 impl BlobStream {
@@ -71,7 +75,14 @@ impl BlobStream {
             pending,
             pause,
             next_chunk_at: Instant::now(),
+            slot: None,
         }
+    }
+
+    /// The stream, holding `slot` until it is sent or dropped.
+    pub fn holding(mut self, slot: ReadSlot) -> Self {
+        self.slot = Some(slot);
+        self
     }
 
     fn header(&self) -> Vec<u8> {

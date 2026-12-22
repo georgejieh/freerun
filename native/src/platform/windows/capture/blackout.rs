@@ -5,6 +5,10 @@
 //! rectangle is read again for every picture, which costs one DWM call per window. A window
 //! that opens is blacked out from the next list on, so for up to `RESCAN_INTERVAL` it can be
 //! recorded. Windows are covered whole, wherever other windows lie over them.
+//!
+//! The capture loop gives the monitor's place on the desktop again whenever it reads it, so a
+//! moved monitor or a new resolution is followed. A picture whose size is not the monitor's,
+//! or taken while the monitor's place is not known, is blacked out whole.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -22,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PWSTR};
 
 use super::probe;
-use crate::exclusion::{DesktopRect, ExcludedApps, picture_rect};
+use crate::exclusion::{DesktopRect, ExcludedApps, blackout_rects};
 use crate::scale::{Rect, Size};
 
 /// Time between lists of the excluded apps' windows.
@@ -32,10 +36,12 @@ pub const RESCAN_INTERVAL: Duration = Duration::from_millis(250);
 /// the newest picture.
 pub(super) struct Blackout {
     apps: Arc<ExcludedApps>,
-    /// The recorded monitor, on the desktop.
-    monitor: DesktopRect,
+    /// The recorded monitor on the desktop, or `None` when it could not be found.
+    monitor: Option<DesktopRect>,
     windows: Vec<HWND>,
     next_scan: Instant,
+    /// The frames of the shown windows in the newest picture, on the desktop.
+    frames: Vec<DesktopRect>,
     rects: Vec<Rect>,
 }
 
@@ -44,11 +50,17 @@ impl Blackout {
     pub(super) fn new(apps: Arc<ExcludedApps>, monitor: RECT) -> Option<Self> {
         (!apps.is_empty()).then(|| Self {
             apps,
-            monitor: desktop(monitor),
+            monitor: Some(desktop(monitor)),
             windows: Vec::new(),
             next_scan: Instant::now(),
+            frames: Vec::new(),
             rects: Vec::new(),
         })
+    }
+
+    /// Notes where the monitor lies now, or that it could not be found.
+    pub(super) fn set_monitor(&mut self, monitor: Option<RECT>) {
+        self.monitor = monitor.map(desktop);
     }
 
     /// The rectangles to black out in a picture of `picture` size that shows the monitor.
@@ -58,21 +70,20 @@ impl Blackout {
             self.next_scan = now + RESCAN_INTERVAL;
             self.windows = excluded_windows(&self.apps);
         }
-        self.rects.clear();
+        self.frames.clear();
         for &window in &self.windows {
-            if !is_shown(window) {
-                continue;
-            }
-            if let Some(frame) = probe::window_frame(window)
-                && let Some(rect) = picture_rect(desktop(frame), self.monitor, picture)
+            if is_shown(window)
+                && let Some(frame) = probe::window_frame(window)
             {
-                self.rects.push(rect);
+                self.frames.push(desktop(frame));
             }
         }
+        blackout_rects(&self.frames, self.monitor, picture, &mut self.rects);
         &self.rects
     }
 
-    /// The windows blacked out in the newest picture.
+    /// The rectangles blacked out in the newest picture: one for each window, or one for a
+    /// picture blacked out whole.
     pub(super) fn window_count(&self) -> u32 {
         u32::try_from(self.rects.len()).unwrap_or(u32::MAX)
     }

@@ -72,7 +72,8 @@ impl Live {
         }
     }
 
-    /// The running recording.
+    /// The recording in the slot: a running one, or one whose capture ended by itself and
+    /// that nobody has stopped yet.
     pub fn current(&self) -> Option<Arc<Recording>> {
         self.recording
             .lock()
@@ -117,13 +118,18 @@ impl Live {
                     format!("recording {} was started by another owner", recording.id),
                 ));
             }
-            return Err(Failure::new(
-                ErrorCode::Busy,
+            let message = if recording.is_running() {
                 format!(
                     "recording {} is running; one daemon runs one recording",
                     recording.id
-                ),
-            ));
+                )
+            } else {
+                format!(
+                    "recording {} has ended and is still held for reads; `stop` it first",
+                    recording.id
+                )
+            };
+            return Err(Failure::new(ErrorCode::Busy, message));
         }
         let started = match args.target {
             TargetSpec::TestPattern => pattern::PatternBackend.start(args)?,
@@ -135,30 +141,38 @@ impl Live {
             .last_user_stop
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
-        if let Some(commands) = recording.take_commands() {
+        let weak = Arc::downgrade(&recording);
+        let spawned = std::thread::Builder::new()
+            .name("freerund-capture-end".into())
+            .spawn(move || recording::end_with_capture(weak))
+            .map(drop)
+            .map_err(|error| format!("the capture end thread did not start: {error}"));
+        let spawned = spawned.and_then(|()| {
+            let Some(commands) = recording.take_commands() else {
+                return Ok(());
+            };
             let slot = StopSlot {
                 recording: Arc::clone(&self.recording),
                 last_user_stop: Arc::clone(&self.last_user_stop),
             };
             let weak = Arc::downgrade(&recording);
-            let spawned = std::thread::Builder::new()
+            std::thread::Builder::new()
                 .name("freerund-controls".into())
-                .spawn(move || controls::run(commands, weak, slot));
-            if let Err(error) = spawned {
-                *held = None;
-                drop(held);
-                let _ = recording.stop();
-                return Err(Failure::new(
-                    ErrorCode::Internal,
-                    format!("the controls thread did not start: {error}"),
-                ));
-            }
+                .spawn(move || controls::run(commands, weak, slot))
+                .map(drop)
+                .map_err(|error| format!("the controls thread did not start: {error}"))
+        });
+        if let Err(error) = spawned {
+            *held = None;
+            drop(held);
+            let _ = recording.stop();
+            return Err(Failure::new(ErrorCode::Internal, error));
         }
         Ok(recording)
     }
 
-    /// Stops the running recording and forgets it. Reads that hold it finish with what it
-    /// holds. With an `owner`, only a recording that owner started is stopped; any other
+    /// Stops the running recording, or one whose capture ended, and forgets it. Reads that
+    /// hold it finish with what it holds. With an `owner`, only a recording that owner started is stopped; any other
     /// answers `not_owner` and keeps running.
     pub fn stop(&self, owner: Option<&str>) -> Result<Arc<Recording>, Failure> {
         let mut held = self

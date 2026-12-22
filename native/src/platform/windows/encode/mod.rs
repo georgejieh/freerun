@@ -12,6 +12,7 @@ mod media;
 mod output;
 mod software;
 
+use std::cell::Cell;
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -94,6 +95,34 @@ pub(super) enum RunError {
     /// The encoder returned frames out of capture order.
     #[error("the encoder returned frames out of capture order")]
     Reordered,
+    /// The hardware encoder's events ended while it was still encoding.
+    #[error("the hardware encoder stopped sending events")]
+    EventsEnded,
+}
+
+/// What the encoder's thread does once the hardware encoder has stopped.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterHardware {
+    /// Encoding is over.
+    Done,
+    /// The software encoder takes over the recording.
+    Fallback,
+    /// Encoding failed for this reason, and the recording ends.
+    Fail(String),
+}
+
+impl AfterHardware {
+    /// What follows a hardware encoder that stopped with `result`, `is_stopping` telling
+    /// whether it had been asked to stop. A replacement encoder is never started while
+    /// stopping: its loop would wait for a stop message that was already taken.
+    fn of(result: Result<(), RunError>, is_stopping: bool) -> Self {
+        match result {
+            Ok(()) => Self::Done,
+            Err(RunError::Reordered) if is_stopping => Self::Done,
+            Err(RunError::Reordered) => Self::Fallback,
+            Err(error) => Self::Fail(error.to_string()),
+        }
+    }
 }
 
 impl From<OutOfOrder> for RunError {
@@ -160,6 +189,7 @@ impl Encoder {
                         events,
                         counters,
                         failure,
+                        is_stopping: Cell::new(false),
                     };
                     worker.run(options, output, &started_sender);
                 }
@@ -223,7 +253,17 @@ impl Encoder {
             change_score: frame.change_score,
             is_restart: frame.is_restart,
         };
-        let _ = self.sender.send(Message::Frame(input));
+        self.deliver(Message::Frame(input));
+    }
+
+    /// Sends `message` to the encoder's thread. A thread that is gone takes no more frames, so
+    /// the encoder counts as failed, and the recording ends.
+    fn deliver(&self, message: Message) {
+        if self.sender.send(message).is_err()
+            && let Ok(mut failure) = self.failure.lock()
+        {
+            failure.get_or_insert_with(|| "the encoder thread stopped unexpectedly".into());
+        }
     }
 
     /// Stops the encoder after the frames it holds are encoded, or a short wait.
@@ -255,6 +295,8 @@ struct Worker {
     events: Sender<Message>,
     counters: Arc<EncoderCounters>,
     failure: Arc<Mutex<Option<String>>>,
+    /// Whether the encoder's thread has taken the stop message.
+    is_stopping: Cell<bool>,
 }
 
 type Started = mpsc::SyncSender<Result<Arc<Mutex<EncoderStatus>>, EncoderError>>;
@@ -286,21 +328,21 @@ impl Worker {
                     }));
                     let _ = started.send(Ok(Arc::clone(&status)));
                     let mut stage = OutputStage::new(settings.fps, output, self.counters.clone());
-                    match hardware::run(encoder, &self, &mut stage) {
-                        Err(RunError::Reordered) => {
-                            self.run_software(
-                                FallbackReason::ReorderedOutput,
-                                stage.into_output(),
-                                |opened| match opened {
-                                    Ok(software) => {
-                                        *status.lock().unwrap_or_else(PoisonError::into_inner) =
-                                            software;
-                                    }
-                                    Err(error) => self.fail(error.to_string()),
-                                },
-                            );
-                        }
-                        result => self.fail_on(result),
+                    let result = hardware::run(encoder, &self, &mut stage);
+                    match AfterHardware::of(result, self.is_stopping.get()) {
+                        AfterHardware::Done => {}
+                        AfterHardware::Fallback => self.run_software(
+                            FallbackReason::ReorderedOutput,
+                            stage.into_output(),
+                            |opened| match opened {
+                                Ok(software) => {
+                                    *status.lock().unwrap_or_else(PoisonError::into_inner) =
+                                        software;
+                                }
+                                Err(error) => self.fail(error.to_string()),
+                            },
+                        ),
+                        AfterHardware::Fail(reason) => self.fail(reason),
                     }
                     return;
                 }
@@ -364,4 +406,57 @@ impl Worker {
 
 fn names(refused: &[&'static str]) -> Vec<String> {
     refused.iter().map(|name| (*name).to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reordered_output_falls_back_to_software_unless_the_encoder_is_stopping() {
+        assert_eq!(
+            AfterHardware::of(Err(RunError::Reordered), false),
+            AfterHardware::Fallback
+        );
+        assert_eq!(
+            AfterHardware::of(Err(RunError::Reordered), true),
+            AfterHardware::Done
+        );
+        assert_eq!(AfterHardware::of(Ok(()), false), AfterHardware::Done);
+        assert_eq!(AfterHardware::of(Ok(()), true), AfterHardware::Done);
+    }
+
+    #[test]
+    fn events_that_end_while_encoding_fail_the_recording() {
+        assert_eq!(
+            AfterHardware::of(Err(RunError::EventsEnded), false),
+            AfterHardware::Fail("the hardware encoder stopped sending events".into())
+        );
+    }
+
+    #[test]
+    fn a_frame_for_an_encoder_whose_thread_is_gone_fails_the_encoder() {
+        let (sender, receiver) = mpsc::channel();
+        drop(receiver);
+        let encoder = Encoder {
+            sender,
+            status: Arc::new(Mutex::new(EncoderStatus {
+                kind: EncoderKind::Software,
+                name: software::NAME.into(),
+                fps: SOFTWARE_FPS,
+                bitrate: 0,
+                fallback: None,
+                refused_settings: Vec::new(),
+            })),
+            counters: Arc::new(EncoderCounters::default()),
+            failure: Arc::new(Mutex::new(None)),
+            thread: None,
+        };
+        assert_eq!(encoder.failure(), None);
+        encoder.deliver(Message::EventsEnded);
+        assert_eq!(
+            encoder.failure().as_deref(),
+            Some("the encoder thread stopped unexpectedly")
+        );
+    }
 }

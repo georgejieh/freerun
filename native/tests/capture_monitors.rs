@@ -6,14 +6,18 @@
 
 mod support;
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use freerund::capture::{CaptureEventKind, SourceMethod};
 use freerund::clock::RecordingClock;
 use freerund::hot::UNCHANGED_SCORE;
-use freerund::platform::windows::capture::{Capture, CaptureInfo, CaptureOptions, CaptureTarget};
+use freerund::platform::windows::capture::{
+    Capture, CaptureInfo, CaptureOptions, CaptureTarget, POOL_SLOTS,
+};
 use freerund::scale::{READ_LONG_EDGE, fit_rect, read_size};
-use support::sink::{Recording, RecordingSink};
+use support::sink::{Holding, Recording, RecordingSink};
 use support::window::{BLACK, TestWindow, WHITE, WindowSpec};
 use support::{WAIT, start, window};
 use windows::Win32::Foundation::POINT;
@@ -283,4 +287,78 @@ fn the_pointer_is_drawn_in_duplicated_frames() {
         "darkest luma at the first spot {first_before} then {first_after}, \
          at the second spot {second_before} then {second_after}"
     );
+}
+
+/// The luma of the scaled picture at (`x`, `y`) on the primary monitor.
+fn luma_at(luma: &[u8], info: &CaptureInfo, (x, y): (u32, u32)) -> u8 {
+    let placed = fit_rect(info.source_size, info.read_size);
+    let column = placed.left as u64
+        + u64::from(x) * u64::from(placed.width) / u64::from(info.source_size.width);
+    let row = placed.top as u64
+        + u64::from(y) * u64::from(placed.height) / u64::from(info.source_size.height);
+    luma[row as usize * info.read_size.width as usize + column as usize]
+}
+
+#[test]
+#[ignore = "needs a desktop session and a GPU"]
+fn a_change_while_every_slot_is_held_shows_once_a_slot_is_free() {
+    let _monitor = lock_monitor();
+    let cover = TestWindow::open(WindowSpec {
+        left: 200,
+        top: 200,
+        width: 400,
+        height: 300,
+        color: BLACK,
+        is_topmost: true,
+    });
+    let holding = Arc::new(Holding::default());
+    let (sink, recording) = RecordingSink::new(true);
+    let sink = sink.holding(Arc::clone(&holding));
+    // Duplication delivers a picture only when the desktop changed, so a change it delivered
+    // and capture then dropped would not come again on a still desktop.
+    let capture = Capture::start(
+        CaptureTarget::Monitor(0),
+        CaptureOptions {
+            method: Some(SourceMethod::Dxgi),
+            ..CaptureOptions::default()
+        },
+        RecordingClock::start(),
+        move |_, _| Ok(sink),
+    )
+    .expect("capture starts");
+    let info = *capture.info();
+    let centre = (400, 350);
+    recording.wait_for("the black window", WAIT, |recorded| {
+        let luma = recorded.frames.last()?.luma.as_ref()?;
+        (luma_at(luma, &info, centre) < 40).then_some(())
+    });
+    holding.hold.store(true, Ordering::Release);
+    let deadline = Instant::now() + WAIT;
+    while holding.leases.lock().expect("the lease lock").len() < POOL_SLOTS {
+        assert!(Instant::now() < deadline, "the sink never held every slot");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Every slot is held, as by an encoder that fell behind, when the window changes.
+    cover.set_color(WHITE);
+    std::thread::sleep(Duration::from_millis(1_000));
+    let held_at = recording.lock().frames.len();
+    holding.hold.store(false, Ordering::Release);
+    holding.leases.lock().expect("the lease lock").clear();
+    // A still desktop gives duplication nothing new, so the change has to come from the
+    // picture the source kept, within a few ticks.
+    recording.wait_for(
+        "the white window once slots came free",
+        Duration::from_secs(1),
+        |recorded| {
+            recorded
+                .frames
+                .iter()
+                .skip(held_at)
+                .filter_map(|frame| frame.luma.as_ref())
+                .any(|luma| luma_at(luma, &info, centre) > 200)
+                .then_some(())
+        },
+    );
+    capture.stop().expect("capture stops");
+    cover.close();
 }

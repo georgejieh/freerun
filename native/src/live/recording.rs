@@ -2,7 +2,8 @@
 //! decode workers, and the reports `status` and `metadata` give about it.
 
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
@@ -73,6 +74,9 @@ pub trait Backend: Send + Sync {
     fn start(&self, args: &StartArgs) -> Result<Recording, Failure>;
 }
 
+/// Longest time `end_with_capture` waits between checks that its recording still exists.
+const CAPTURE_END_CHECK: Duration = Duration::from_secs(1);
+
 /// The parts a backend starts a recording from.
 pub struct RecordingParts {
     /// What it captures.
@@ -114,6 +118,8 @@ pub struct Recording {
     pub workers: DecodeWorkers,
     /// Who started it, as the `start` request named them; only they may stop it by owner.
     pub owner: Option<String>,
+    /// When it ended, on its clock: when it was stopped, or when capture ended by itself.
+    ended_us: OnceLock<u64>,
     media: Mutex<Option<Box<dyn LiveMedia>>>,
 }
 
@@ -152,6 +158,7 @@ impl Recording {
             pcm: parts.pcm,
             workers: parts.workers,
             owner: None,
+            ended_us: OnceLock::new(),
             media: Mutex::new(Some(parts.media)),
         })
     }
@@ -184,8 +191,31 @@ impl Recording {
             .and_then(|media| media.take_commands())
     }
 
-    /// Stops capture and audio. The hot tier, audio and timeline stay readable.
+    /// The time on the recording's clock now, or the time it ended once it has.
+    pub fn now_us(&self) -> u64 {
+        self.ended_us
+            .get()
+            .copied()
+            .unwrap_or_else(|| self.clock.now_us())
+    }
+
+    /// When the recording ended, once it has.
+    pub fn ended_us(&self) -> Option<u64> {
+        self.ended_us.get().copied()
+    }
+
+    /// Stops capture, audio and the controls. The hot tier, audio and timeline stay readable up
+    /// to the time of the stop.
     pub fn stop(&self) -> Result<(), String> {
+        self.end_at(self.clock.now_us())
+    }
+
+    /// Ends the recording at `t_us`, unless it ended before: reads end there, and capture,
+    /// audio and the controls stop.
+    fn end_at(&self, t_us: u64) -> Result<(), String> {
+        // The first end stands; a stop after capture ended keeps the time capture ended.
+        let _ = self.ended_us.set(t_us);
+        self.timeline.notify();
         let media = self
             .media
             .lock()
@@ -210,25 +240,35 @@ impl Recording {
             .span()
     }
 
-    /// How frame pixels map to the screen, as of this call: from the area the target covers
-    /// when it is called (a window is looked up again), or from the area at the start when
-    /// that is all that is known. It is not a record per frame: when the window moved or
-    /// resized during the range a read covers, earlier frames may not match.
-    pub fn screen_transform(&self) -> Option<ScreenTransform> {
+    /// How frame pixels map to the screen, and the time on the recording's clock the mapping
+    /// holds for: the area the target covers when it is called, for a window, which is looked
+    /// up again; or the area at the start, at time 0, when that is all that is known. It is not
+    /// a record per frame: when the window moved or resized during the range a read covers,
+    /// earlier frames may not match.
+    pub fn screen_transform(&self) -> Option<(ScreenTransform, u64)> {
         let now = self
             .media
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .and_then(|media| media.screen_area());
-        now.or(self.info.screen)
-            .map(|area| ScreenTransform::new(area, self.info.size))
+        let (area, at_us) = match now {
+            Some(area) => (area, self.now_us()),
+            None => (self.info.screen?, 0),
+        };
+        Some((ScreenTransform::new(area, self.info.size), at_us))
     }
 
-    /// The transform as the wire shows it, or null.
+    /// The transform as the wire shows it, with `at_us`, the time it holds for, or null.
     pub fn screen_json(&self) -> Value {
         self.screen_transform()
-            .map_or(Value::Null, |transform| transform.to_json())
+            .map_or(Value::Null, |(transform, at_us)| {
+                let mut json = transform.to_json();
+                if let Value::Object(fields) = &mut json {
+                    fields.insert("at_us".into(), json!(at_us));
+                }
+                json
+            })
     }
 
     /// The `status` fields of a recording.
@@ -251,10 +291,10 @@ impl Recording {
             CaptureState::Paused(reason) => ("paused", Some(reason.as_str())),
             CaptureState::Ended(reason) => ("ended", Some(reason.as_str())),
         };
-        let state_name = if self.is_running() {
-            state_name
-        } else {
-            "stopped"
+        let state_name = match state {
+            _ if self.is_running() => state_name,
+            CaptureState::Ended(_) => state_name,
+            _ => "stopped",
         };
         let (ring_bytes, in_flight_bytes) = {
             let ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
@@ -265,7 +305,7 @@ impl Recording {
             "recording": true,
             "state": state_name,
             "reason": reason,
-            "duration_us": self.clock.now_us(),
+            "duration_us": self.now_us(),
             "encoder": encoder.as_ref().map(encoder_json),
             "decoder": decoder,
             "audio_sources": self.audio_states(),
@@ -291,7 +331,7 @@ impl Recording {
         let mut fields = self.identity();
         fields.extend(object(json!({
             "started_unix_ms": self.started_unix_ms,
-            "duration_us": self.clock.now_us(),
+            "duration_us": self.now_us(),
             "span": span.map(|(start_us, end_us)| json!({"start_us": start_us, "end_us": end_us})),
             "source_size": size_json(self.info.source_size),
             "has_audio": !self.pcm.is_empty(),
@@ -340,6 +380,43 @@ impl Recording {
                 json!({"source": source.as_str(), "state": state})
             })
             .collect()
+    }
+}
+
+/// Waits until the capture of `recording` ends by itself, as when its window closes or its
+/// encoder fails, then ends the whole recording at the time capture ended, so audio and the
+/// controls stop with it. Returns once the recording has ended or is gone.
+pub fn end_with_capture(recording: Weak<Recording>) {
+    loop {
+        let Some(held) = recording.upgrade() else {
+            return;
+        };
+        if held.ended_us().is_some() {
+            return;
+        }
+        let timeline = Arc::clone(&held.timeline);
+        drop(held);
+        let mut capture_ended_us = None;
+        let has_ended = || {
+            recording
+                .upgrade()
+                .is_none_or(|held| held.ended_us().is_some())
+        };
+        timeline.wait(
+            Instant::now() + CAPTURE_END_CHECK,
+            None,
+            has_ended,
+            |state| {
+                capture_ended_us = state.capture_ended_us();
+                capture_ended_us.is_some()
+            },
+        );
+        if let (Some(t_us), Some(held)) = (capture_ended_us, recording.upgrade()) {
+            // Nobody waits for this end; a failure to stop leaves the recording ended all the
+            // same.
+            let _ = held.end_at(t_us);
+            return;
+        }
     }
 }
 

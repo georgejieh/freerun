@@ -36,6 +36,17 @@ pub const SETTLE_US: u64 = 1_000_000;
 /// How far audio may lag the clock, in microseconds: the audio thread fills silence up to
 /// 100 ms behind it, every 50 ms.
 const AUDIO_LATE_US: u64 = 200_000;
+/// Longest range a read's clip covers, in microseconds; a longer range leaves the audio out,
+/// as the plugin does, so the clip and the memory that mixes it stay bounded.
+pub const MAX_CLIP_US: u64 = 240_000_000;
+/// How much of the range may lack frames or audio, in microseconds, before a note says so:
+/// more than the encoder's and the audio thread's usual lag.
+const MISSING_MEDIA_US: u64 = 500_000;
+
+/// An audio source and its ring.
+type SourceRing = (AudioSource, Arc<Mutex<PcmRing>>);
+/// The ring of each audio source a read's clip mixes.
+type Sources = [SourceRing];
 
 /// What a read or watch hands back to be streamed.
 #[derive(Debug)]
@@ -88,7 +99,7 @@ pub fn read(
     args: &ReadArgs,
     mut cancel: Cancel<'_>,
 ) -> Result<ReadOutput, Failure> {
-    let now_us = recording.clock.now_us();
+    let now_us = recording.now_us();
     let start_us = match args.start {
         ReadStart::At(start_us) => start_us,
         ReadStart::LastMark => recording
@@ -129,6 +140,7 @@ pub fn read(
     if end_us > now_us {
         wait_for_media(recording, &mut covered, &sources, &mut cancel);
     }
+    end_at_recording_end(recording, &mut covered)?;
     collect(recording, covered, &args.frames, &sources, cancel)
 }
 
@@ -140,7 +152,13 @@ pub fn watch(
     mut cancel: Cancel<'_>,
 ) -> Result<ReadOutput, Failure> {
     let sources = audio_rings(recording, &args.frames)?;
-    let start_us = recording.clock.now_us();
+    if let Some(ended_us) = recording.ended_us() {
+        return Err(Failure::new(
+            ErrorCode::NotRecording,
+            format!("the recording ended at {ended_us} us; there is nothing left to watch"),
+        ));
+    }
+    let start_us = recording.now_us();
     let mut covered = Covered {
         start_us,
         end_us: start_us + args.duration_us,
@@ -158,7 +176,7 @@ pub fn watch(
             || cancel.signal.is_stopped(),
             |state| {
                 event = state.first_activity_from(start_us);
-                event.is_some()
+                event.is_some() || recording.ended_us().is_some()
             },
         );
         if end == WaitEnd::Done
@@ -173,12 +191,16 @@ pub fn watch(
         wait_for_media(recording, &mut covered, &sources, &mut cancel);
     } else {
         cancel.end_phase();
-        covered.end_us = covered.end_us.min(recording.clock.now_us());
+        covered.end_us = covered
+            .end_us
+            .min(recording.now_us())
+            .max(covered.start_us + 1);
     }
     if cancel.was_cancelled {
         ended_by = "cancelled";
     }
     covered.extra.insert("ended_by".into(), json!(ended_by));
+    end_at_recording_end(recording, &mut covered)?;
     collect(recording, covered, &args.frames, &sources, cancel)
 }
 
@@ -186,27 +208,46 @@ fn out_of_range(message: impl Into<String>) -> Failure {
     Failure::new(ErrorCode::OutOfRange, message)
 }
 
+/// Cuts the range at the recording's end, once it has ended, so no media captured after the
+/// stop, or after capture ended, is read.
+fn end_at_recording_end(recording: &Recording, covered: &mut Covered) -> Result<(), Failure> {
+    let Some(ended_us) = recording.ended_us() else {
+        return Ok(());
+    };
+    if covered.end_us <= ended_us {
+        return Ok(());
+    }
+    if covered.start_us >= ended_us {
+        return Err(out_of_range(format!(
+            "the recording ended at {ended_us} us, before the start of the range"
+        )));
+    }
+    covered.end_us = ended_us;
+    covered.notes.push(format!(
+        "the recording ended at {ended_us} us, before the end of the range"
+    ));
+    Ok(())
+}
+
 /// The rings a read's clip mixes: every source the recording captures, or those asked for.
-fn audio_rings(
-    recording: &Recording,
-    frames: &FrameArgs,
-) -> Result<Vec<Arc<Mutex<PcmRing>>>, Failure> {
+fn audio_rings(recording: &Recording, frames: &FrameArgs) -> Result<Vec<SourceRing>, Failure> {
     let Some(asked) = &frames.audio_sources else {
         return Ok(recording
             .pcm
             .iter()
-            .map(|(_, ring)| Arc::clone(ring))
+            .map(|(source, ring)| (*source, Arc::clone(ring)))
             .collect());
     };
     asked
         .iter()
         .map(|&source: &AudioSource| {
-            recording.pcm_ring(source).cloned().ok_or_else(|| {
+            let ring = recording.pcm_ring(source).cloned().ok_or_else(|| {
                 Failure::new(
                     ErrorCode::BadRequest,
                     format!("the recording does not capture `{source}` audio"),
                 )
-            })
+            })?;
+            Ok((source, ring))
         })
         .collect()
 }
@@ -218,13 +259,14 @@ fn instant_at(recording: &Recording, t_us: u64) -> Instant {
 }
 
 /// Waits until the media of the range's end has arrived: a frame at or after the end, or the
-/// end passing while capture is paused, ended or stopped; and audio up to the end in every
-/// ring, or the end passing by `AUDIO_LATE_US`. The wait ends at the latest `LATE_GRACE_US`
-/// after the end, or on a cancel, which cuts the range at the time of the cancel.
+/// end passing while capture is paused or ended; and audio up to the end in every ring, or the
+/// end passing by `AUDIO_LATE_US`. The wait ends when the recording ends, at the latest
+/// `LATE_GRACE_US` after the end, or on a cancel, which cuts the range at the time of the
+/// cancel.
 fn wait_for_media(
     recording: &Recording,
     covered: &mut Covered,
-    sources: &[Arc<Mutex<PcmRing>>],
+    sources: &Sources,
     cancel: &mut Cancel<'_>,
 ) {
     let end_us = covered.end_us;
@@ -244,11 +286,13 @@ fn wait_for_media(
         |state| {
             let now_us = recording.clock.now_us();
             let is_past_end = now_us >= end_us;
+            if recording.ended_us().is_some() {
+                return true;
+            }
             let has_video = state.newest_unit_us().is_some_and(|t_us| t_us >= end_us)
-                || (is_past_end
-                    && (state.capture_state() != CaptureState::Running || !recording.is_running()));
+                || (is_past_end && state.capture_state() != CaptureState::Running);
             let has_audio = now_us >= end_us + AUDIO_LATE_US
-                || sources.iter().all(|ring| {
+                || sources.iter().all(|(_, ring)| {
                     let ring = ring.lock().unwrap_or_else(PoisonError::into_inner);
                     ring.span()
                         .is_some_and(|(_, held_end_us)| held_end_us >= end_us)
@@ -264,9 +308,7 @@ fn wait_for_media(
             LATE_GRACE_US / 1_000_000
         )),
         WaitEnd::Stopped => {
-            covered.end_us = end_us
-                .min(recording.clock.now_us())
-                .max(covered.start_us + 1);
+            covered.end_us = end_us.min(recording.now_us()).max(covered.start_us + 1);
             cancel.end_phase();
         }
     }
@@ -278,7 +320,7 @@ fn collect(
     recording: &Recording,
     mut covered: Covered,
     frames: &FrameArgs,
-    sources: &[Arc<Mutex<PcmRing>>],
+    sources: &Sources,
     mut cancel: Cancel<'_>,
 ) -> Result<ReadOutput, Failure> {
     if let Some((first_us, _)) = recording.video_span() {
@@ -318,8 +360,17 @@ fn collect(
             "{count} frames could not be decoded and are left out; the first failed with: {first}"
         ));
     }
-    let wav = (!sources.is_empty()).then(|| {
-        let rings: Vec<&Mutex<PcmRing>> = sources.iter().map(Arc::as_ref).collect();
+    note_missing_frames(recording, &mut covered);
+    let has_clip = !sources.is_empty() && covered.end_us - covered.start_us <= MAX_CLIP_US;
+    if !sources.is_empty() && !has_clip {
+        covered.notes.push(format!(
+            "audio left out: the range is longer than {} s",
+            MAX_CLIP_US / 1_000_000
+        ));
+    }
+    let wav = has_clip.then(|| {
+        note_missing_audio(sources, &mut covered);
+        let rings: Vec<&Mutex<PcmRing>> = sources.iter().map(|(_, ring)| ring.as_ref()).collect();
         to_base64(&wav_clip(&rings, covered.start_us, covered.end_us))
     });
     cancel.end_phase();
@@ -327,6 +378,43 @@ fn collect(
         blob: blob(recording, covered, fps, &selection, &entries, wav, &cancel),
         stop: cancel.signal,
     })
+}
+
+/// Notes when no frame was stored for the end of the range, as before the first frame of a
+/// recording or while capture is paused.
+fn note_missing_frames(recording: &Recording, covered: &mut Covered) {
+    let note = match recording.timeline.lock().newest_unit_us() {
+        None => "no frame has been stored yet".to_string(),
+        Some(newest_us) if newest_us + MISSING_MEDIA_US < covered.end_us => {
+            format!("the newest frame is from {newest_us} us; no frame was stored after it")
+        }
+        Some(_) => return,
+    };
+    covered.notes.push(note);
+}
+
+/// Notes each source whose ring holds no audio for part of the range: audio that was not yet
+/// recorded or has been dropped from the ring. The clip is silent there.
+fn note_missing_audio(sources: &Sources, covered: &mut Covered) {
+    for (source, ring) in sources {
+        let span = ring.lock().unwrap_or_else(PoisonError::into_inner).span();
+        let Some((held_start_us, held_end_us)) = span else {
+            covered.notes.push(format!(
+                "the clip has no `{source}` audio; none has been stored yet"
+            ));
+            continue;
+        };
+        if held_start_us > covered.start_us + MISSING_MEDIA_US {
+            covered.notes.push(format!(
+                "the clip has no `{source}` audio before {held_start_us} us; it is silent there"
+            ));
+        }
+        if held_end_us + MISSING_MEDIA_US < covered.end_us {
+            covered.notes.push(format!(
+                "the clip has no `{source}` audio after {held_end_us} us; it is silent there"
+            ));
+        }
+    }
 }
 
 /// Decodes the selection's plans on the workers. Returns the frames that were encoded, in time
