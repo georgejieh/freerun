@@ -113,6 +113,21 @@ def test_register_reads_settings(fake_ctx: object) -> None:
     assert fake_ctx.tools["freerun_read"]["handler"].__self__._settings.read_size == 512
 
 
+def test_register_tells_a_null_setting_from_a_missing_one(fake_ctx: object) -> None:
+    fake_ctx.config = {"excluded_apps": None}
+    register(fake_ctx)
+    settings = fake_ctx.tools["freerun_read"]["handler"].__self__._settings
+    [reason] = settings.capture_refusals
+    assert reason.startswith("the setting excluded_apps=None is null")
+
+
+def test_register_takes_defaults_for_settings_left_out(fake_ctx: object) -> None:
+    fake_ctx.config = {}
+    register(fake_ctx)
+    settings = fake_ctx.tools["freerun_read"]["handler"].__self__._settings
+    assert settings.capture_refusals == ()
+
+
 def test_every_skill_is_registered(fake_ctx: object) -> None:
     register(fake_ctx)
     folders = {path.parent.name for path in (ROOT / "skills").glob("*/SKILL.md")}

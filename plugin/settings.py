@@ -16,6 +16,8 @@ AUDIO_SOURCES = ("app", "system", "mic")
 PRIVACY_SETTINGS = frozenset({"excluded_apps", "screen_audio_sources", "window_audio_sources"})
 MAX_EXCLUDED_APPS = 64
 MAX_APP_NAME_CHARS = 255
+# Characters a Windows file name cannot hold; `*` and `?` are also wildcards.
+NOT_IN_FILE_NAMES = frozenset('<>:"/\\|?*')
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,16 +59,20 @@ class Settings:
     def from_mapping(cls, raw: Mapping[str, object]) -> "Settings":
         """Settings from `raw`; unknown keys are ignored, and an invalid value keeps the default.
 
-        An invalid value of a privacy setting also goes into `capture_refusals`, so capture does
-        not start with a default that records more than the user asked. When both hotkeys are
-        the same, the mark hotkey is turned off and the stop hotkey kept.
+        Only a setting left out of `raw` takes its default quietly. An explicit null is an
+        invalid value, except for `daemon_path`, whose default is null. An invalid value of a
+        privacy setting also goes into `capture_refusals`, so capture does not start with a
+        default that records more than the user asked. When both hotkeys are the same, the mark
+        hotkey is turned off and the stop hotkey kept.
         """
         values: dict[str, object] = {}
         refusals: list[str] = []
         for name in setting_names():
-            if name not in raw or raw[name] is None:
+            if name not in raw:
                 continue
             default = next(field.default for field in dataclasses.fields(cls) if field.name == name)
+            if raw[name] is None and default is None:
+                continue
             try:
                 values[name] = checked(name, raw[name], default)
             except ValueError as error:
@@ -103,6 +109,8 @@ def setting_names() -> tuple[str, ...]:
 
 def checked(name: str, value: object, default: object) -> object:
     """Setting `name` set to `value`. Raises ValueError saying why it is refused."""
+    if value is None:
+        raise ValueError("is null; give it a value, or leave it out for the default")
     check = FIELD_CHECKS.get(name)
     if check is not None:
         try:
@@ -125,7 +133,9 @@ def hotkey_setting(value: object) -> str:
 def app_names(value: object) -> tuple[str, ...]:
     """An `excluded_apps` setting as lower-case file names, each once.
 
-    Raises ValueError for anything but a list of executable file names without folders.
+    Raises ValueError for anything but a list of executable file names without folders. A name
+    with a wildcard, or another character a Windows file name cannot hold, is refused rather
+    than taken as a pattern.
     """
     if not isinstance(value, list | tuple) or not all(isinstance(name, str) for name in value):
         raise ValueError("it is not a list of executable file names such as 1Password.exe")
@@ -135,7 +145,8 @@ def app_names(value: object) -> tuple[str, ...]:
         is_file_name = (
             trimmed not in {"", ".", ".."}
             and len(trimmed) <= MAX_APP_NAME_CHARS
-            and not any(mark in trimmed for mark in "\\/:")
+            and not trimmed.endswith(".")
+            and not any(mark in NOT_IN_FILE_NAMES or ord(mark) < 32 for mark in trimmed)
         )
         if not is_file_name:
             raise ValueError(f"{name!r} is not an executable's file name; name the file alone")

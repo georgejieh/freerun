@@ -29,8 +29,28 @@ def test_settings_ignore_unknown_and_mistyped_keys(caplog: pytest.LogCaptureFixt
     assert "max_frames_per_read" in caplog.text
 
 
-def test_settings_treat_none_as_absent() -> None:
-    assert Settings.from_mapping({"read_size": None}) == Settings()
+def test_an_explicit_null_is_an_invalid_value_not_the_default(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING):
+        assert Settings.from_mapping({"read_size": None}) == Settings()
+    assert "read_size=None is null" in caplog.text
+    assert Settings.from_mapping({"daemon_path": None}).capture_refusals == ()
+
+
+@pytest.mark.parametrize("name", ["excluded_apps", "screen_audio_sources", "window_audio_sources"])
+def test_a_null_privacy_setting_refuses_capture(name: str) -> None:
+    [reason] = Settings.from_mapping({name: None}).capture_refusals
+    assert reason.startswith(f"the setting {name}=None is null")
+
+
+@pytest.mark.parametrize(
+    "name", ["*.exe", "pass?.exe", "a<b.exe", "a>b.exe", 'a"b.exe', "a|b.exe", "a\tb.exe", "a.exe."]
+)
+def test_excluded_apps_refuse_wildcards_and_characters_no_file_name_holds(name: str) -> None:
+    [reason] = Settings.from_mapping({"excluded_apps": [name]}).capture_refusals
+    assert "is not an executable's file name" in reason
+    assert Settings.from_mapping({"excluded_apps": ["key pass (x86).exe"]}).capture_refusals == ()
 
 
 @pytest.mark.parametrize(
@@ -184,7 +204,6 @@ def test_one_bad_excluded_app_keeps_capture_from_starting_rather_than_dropping_t
         {"read_fps": "2"},
         {"hotkey_stop": 5},
         {"guard_screen_search": 0},
-        {"excluded_apps": None},
         {"window_audio_sources": []},
     ],
 )

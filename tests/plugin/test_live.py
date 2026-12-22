@@ -265,6 +265,12 @@ def test_start_records_the_screen_with_the_screen_audio_by_default(live: Fixture
     assert "ok" not in result
 
 
+def test_an_explicit_null_target_is_refused_not_taken_for_the_screen(live: Fixture) -> None:
+    result = json.loads(live.tools.start({"target": None}, **IDS))
+    assert "error" in result
+    assert "start" not in live.client.ops()
+
+
 def test_start_finds_a_window_by_title_and_records_its_app(
     live: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:

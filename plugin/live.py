@@ -185,9 +185,11 @@ class LiveTools:
         return json.dumps({**started, "note": START_NOTE})
 
     def _start_fields(self, args: Mapping[str, object], owner: str) -> dict[str, object]:
-        """The `start` request for `args` and `owner`. Raises ValueError for bad arguments."""
-        target = args.get("target")
-        target, is_window = resolve_target("screen" if target is None else target)
+        """The `start` request for `args` and `owner`. Raises ValueError for bad arguments.
+
+        A target left out is the screen; an explicit null is refused like any other bad target.
+        """
+        target, is_window = resolve_target(args.get("target", "screen"))
         sources = audio_sources(args.get("audio_sources"))
         if sources is None:
             sources = list(

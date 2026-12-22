@@ -58,7 +58,7 @@ Recording on Windows needs `freerund`. When the `daemon_path` setting is not set
 
 ## Settings
 
-freerun reads these plugin settings from Hermes. A value it cannot use is logged and replaced by the default, with one exception: `excluded_apps`, `screen_audio_sources` and `window_audio_sources` narrow what a recording takes in, and their defaults take in more, so while one of them holds a value freerun cannot use, freerun does not record at all, and `freerun_start` and `/freerun start` say which setting to fix.
+freerun reads these plugin settings from Hermes. A setting left out takes its default. A value it cannot use, null included, is logged and replaced by the default, with one exception: `excluded_apps`, `screen_audio_sources` and `window_audio_sources` narrow what a recording takes in, and their defaults take in more, so while one of them holds a value freerun cannot use, freerun does not record at all, and `freerun_start` and `/freerun start` say which setting to fix.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
@@ -72,7 +72,7 @@ freerun reads these plugin settings from Hermes. A value it cannot use is logged
 | `hotkey_mark` | `ctrl+alt+m` | Hotkey that puts a mark labelled `hotkey` on the recording. Empty turns it off |
 | `hotkey_stop` | `ctrl+alt+shift+x` | Hotkey that stops the recording. Empty turns it off |
 | `stop_on_double_esc` | false | Stop the recording when Esc is pressed twice within 400 ms |
-| `excluded_apps` | `[]` | Executable file names, such as `1Password.exe`, compared without case. Their windows are blacked out in monitor recordings, and a window of theirs cannot be recorded |
+| `excluded_apps` | `[]` | Executable file names, such as `1Password.exe`, compared without case. A name with a folder, a wildcard such as `*` or `?`, or another character a Windows file name cannot hold is refused. Their windows are blacked out in monitor recordings, and a window of theirs cannot be recorded |
 
 A hotkey is `ctrl`, `alt` and `shift` joined by `+` with one key: a letter, a digit, F1 to F24, or `space`, `enter`, `tab`, `backspace`, `esc`, `insert`, `delete`, `home`, `end`, `pageup`, `pagedown`, `left`, `up`, `right` or `down`. It needs `ctrl` or `alt`. F12 is refused, because Windows keeps it for debuggers. When both hotkeys are the same, the mark hotkey is turned off. The hotkeys are registered only while a recording runs; when another program holds one, the recording still starts, and `freerun_status` and the timeline say which hotkey failed.
 

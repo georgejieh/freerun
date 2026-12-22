@@ -15,12 +15,15 @@ from .routes_guard import RoutesGuard
 from .settings import Settings, setting_names
 
 TOOLSET = "freerun"
+# What `get_config` returns for a setting the user left out, told apart from an explicit null.
+MISSING = object()
 SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
 
 
 def register(ctx: object) -> None:
     """Register the tools and hooks; Hermes calls this once when the plugin is enabled."""
-    raw = {name: ctx.get_config(name) for name in setting_names()}
+    values = {name: ctx.get_config(name, MISSING) for name in setting_names()}
+    raw = {name: value for name, value in values.items() if value is not MISSING}
     settings = Settings.from_mapping(raw)
     routes = RouteTable()
     consent = Consent(ctx)
