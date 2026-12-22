@@ -36,7 +36,7 @@ Each name used in more than one file means one thing in Python, Rust, the wire p
 | audio onset | A time, in seconds on the source's clock, where a sound begins in the audio of a read. The read header lists them. A sound already present at the start of the read is not an onset |
 | read | One request for frames and a clip over a time range, at a frame rate, size and crop. The answer to a read of a video file is a `ReadResult`; the answer to a read of the live recording is a read blob |
 | read blob | The blob that answers `read` and `watch`, of type `application/x-freerun-read`: a JSON header on one line, a line feed, then the base64 JPEGs and WAV back to back, each placed by `offset` and `length`. The plugin parses it into a `LiveRead` |
-| read slot | One of the 2 reads or watches that may run at once across a daemon. A request that finds both taken answers `busy` |
+| read slot | One of the 2 reads or watches that may run at once across a daemon. A read keeps its slot until its blob has been sent. A request that finds both taken answers `busy` |
 | watch | A read of what happens from the time of the request for `seconds`. With `until_event` it ends 1 s after the first change burst or audio onset, and `ended_by` says why it ended: `end`, `change`, `audio_onset` or `cancelled` |
 | test pattern | The `test_pattern` target of debug builds: a recording with no capture device whose colour steps every second and whose audio sources hold a tone in odd seconds, for tests through the pipe. Its screen area is a 1536x864 monitor at (-1536, 0) |
 | `LiveRequest` | A live `read` or `watch` as the plugin sends it: its wire arguments, whether its start still has to be found, whether frames are wanted, and its notes |

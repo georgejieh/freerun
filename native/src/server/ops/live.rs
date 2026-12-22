@@ -218,13 +218,14 @@ impl ReadTask {
             ReadJob::Watch(args) => read::watch(&recording, args, cancel),
         };
         drop(recording);
-        drop(slot);
         match result {
             Ok(output) => {
                 // A repeat of a finished watch watches again; only a running one is busy.
                 if let Some(key) = &key {
                     daemon.dedupe().forget(key);
                 }
+                // The blob keeps the read slot until it is sent, so blobs that wait for a slow
+                // client count against the reads that may run at once.
                 let stream = BlobStream::new(
                     id,
                     CONTENT_TYPE,
@@ -232,10 +233,12 @@ impl ReadTask {
                     output.stop,
                     pending,
                     Duration::ZERO,
-                );
+                )
+                .holding(slot);
                 let _ = outbox.send(Outgoing::Blob(stream));
             }
             Err(failure) => {
+                drop(slot);
                 pending.finish(id);
                 complete(&daemon, &outbox, id, key.as_deref(), Err(failure));
             }
