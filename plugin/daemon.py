@@ -40,6 +40,7 @@ __all__ = [
     "DaemonNotRunning",
     "DaemonRefused",
     "DaemonRequestError",
+    "DaemonUnreachable",
     "DaemonUnsupported",
     "PendingRequest",
 ]
@@ -63,7 +64,23 @@ class DaemonUnsupported(DaemonError):  # noqa: N818 (the name says what happened
 
 
 class DaemonNotRunning(DaemonError):  # noqa: N818 (the name says what happened)
-    """No freerund runs, and the caller asked not to start one."""
+    """No freerund runs, and the caller asked not to start one.
+
+    Raised only when `daemon.json` is missing or no pipe has the name it gives, so no recording
+    can be running.
+    """
+
+
+class DaemonUnreachable(DaemonError):  # noqa: N818 (the name says what happened)
+    """A freerund runs that this client cannot use, and the caller asked not to replace it.
+
+    It speaks another protocol version, its pipe stayed busy, or it did not finish the attach in
+    time. It may be recording; `reason` says what went wrong.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"a freerund this plugin cannot use is running: {reason}")
+        self.reason = reason
 
 
 class DaemonRequestError(DaemonError):
@@ -206,6 +223,11 @@ class _Channel:
         waiter.done.set()
 
     def _end(self, gone: DaemonGone) -> None:
+        if not self._is_closing:
+            logger.warning(
+                "freerun: %s; freerund stops a recording this process started on the connection",
+                gone,
+            )
         with self._lock:
             self._gone = gone
             waiters, self._waiters = self._waiters, {}
@@ -398,11 +420,14 @@ class DaemonClient:
         daemon_path: Path | None = None
         while True:
             info = DaemonInfo.read(self._runtime_dir)
+            problem = None
             if info is not None and info.endpoint not in retired:
-                channel = self._open(info, deadline, retired, may_retire=may_start)
+                channel, problem = self._open(info, deadline, retired, may_retire=may_start)
                 if channel is not None:
                     return channel
             if not may_start:
+                if problem is not None:
+                    raise DaemonUnreachable(problem)
                 raise DaemonNotRunning(f"freerund is not running in {self._runtime_dir}")
             if spawns >= SPAWN_ATTEMPTS or time.monotonic() >= deadline:
                 raise DaemonError(f"freerund did not start in {self._runtime_dir}")
@@ -415,32 +440,47 @@ class DaemonClient:
 
     def _open(
         self, info: DaemonInfo, deadline: float, retired: set[str], *, may_retire: bool = True
-    ) -> _Channel | None:
-        """A channel to the daemon `info` describes, or None when it is gone or is retired.
+    ) -> tuple[_Channel | None, str | None]:
+        """A channel to the daemon `info` describes, or None and why it could not be used.
 
-        A daemon of another protocol version is retired only when `may_retire` is true.
+        The reason is None when no pipe has the name `info` gives, so no daemon runs there.
+        Otherwise it says why the daemon that runs there could not be used: it may still be
+        recording. A daemon of another protocol version is retired only when `may_retire` is
+        true.
         """
         try:
             connection = daemon_pipe.open_pipe(info.endpoint, deadline)
-        except (DaemonGone, TimeoutError):
-            return None
+        except DaemonGone:
+            return None, None
+        except TimeoutError:
+            return None, "its pipe stayed busy"
         try:
             handshake_deadline = min(deadline, time.monotonic() + HANDSHAKE_TIMEOUT_S)
             daemon_pipe.handshake(connection, info.key, handshake_deadline)
             hello = daemon_pipe.call(connection, {"v": 1, "id": 0, "op": "hello"}, deadline)
             if hello.get("protocol") == PROTOCOL_VERSION:
-                return _Channel(connection, info)
+                return _Channel(connection, info), None
+            problem = (
+                f"it speaks protocol {hello.get('protocol')!r}, and this plugin speaks "
+                f"{PROTOCOL_VERSION}"
+            )
             if not may_retire:
                 connection.close()
-                return None
+                return None, problem
             logger.info("freerund speaks protocol %r; restarting it", hello.get("protocol"))
             retired.add(info.endpoint)
             daemon_pipe.retire(connection, f"{self._token}-retire", deadline)
-        except (DaemonGone, TimeoutError, wire.WireError):
+        except TimeoutError:
             connection.close()
-            return None
+            return None, "it did not answer in time"
+        except DaemonGone as error:
+            connection.close()
+            return None, f"it ended the connection: {error}"
+        except wire.WireError as error:
+            connection.close()
+            return None, f"it broke the wire format: {error}"
         except BaseException:
             connection.close()
             raise
         connection.close()
-        return None
+        return None, None

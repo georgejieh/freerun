@@ -6,6 +6,7 @@ Every daemon a test starts is stopped when the test ends.
 """
 
 import base64
+import contextlib
 import json
 import os
 import secrets
@@ -25,8 +26,10 @@ from freerun.plugin.daemon import (
     DaemonError,
     DaemonGone,
     DaemonInfo,
+    DaemonNotRunning,
     DaemonRefused,
     DaemonRequestError,
+    DaemonUnreachable,
     DaemonUnsupported,
 )
 from freerun.plugin.install_error import InstallError
@@ -391,6 +394,75 @@ def test_protocol_version_mismatch_restarts_the_daemon(daemons: Daemons) -> None
     assert ops == ["hello", "shutdown"]
     assert client.request("hello", timeout_s=WAIT_S)["protocol"] == 3
     assert client.daemon_pid != os.getpid()
+
+
+def serve_old_protocol(listener: Listener, key: bytes, ops: list[str]) -> None:
+    """One connection of a daemon that proves the key and answers every request as protocol 99."""
+    with listener.accept() as connection:
+        server_nonce = secrets.token_bytes(32)
+        challenge = {"v": 1, "id": 0, "op": "challenge", "nonce": server_nonce.hex()}
+        connection.send_bytes(json.dumps(challenge).encode())
+        client_nonce = bytes.fromhex(json.loads(connection.recv_bytes())["nonce"])
+        proof = daemon_pipe.server_proof(key, server_nonce, client_nonce)
+        connection.send_bytes(
+            json.dumps({"v": 1, "id": 0, "ok": True, "proof": proof.hex()}).encode()
+        )
+        with contextlib.suppress(EOFError, OSError):
+            while True:
+                request = json.loads(connection.recv_bytes())
+                ops.append(request["op"])
+                reply = {"v": 1, "id": request["id"], "ok": True, "protocol": 99}
+                connection.send_bytes(json.dumps(reply).encode())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="freerund's pipe exists on Windows only")
+def test_a_daemon_of_another_protocol_is_unreachable_not_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    installs: list[Settings] = []
+    monkeypatch.setattr(daemon, "ensure_daemon", installs.append)
+    endpoint = rf"\\.\pipe\freerun-test-{secrets.token_hex(8)}"
+    key = secrets.token_bytes(32)
+    info = {"pid": os.getpid(), "endpoint": endpoint, "key": key.hex()}
+    (tmp_path / "daemon.json").write_text(json.dumps(info))
+    ops: list[str] = []
+    with Listener(endpoint, family="AF_PIPE") as listener:
+        old = threading.Thread(target=serve_old_protocol, args=(listener, key, ops))
+        old.start()
+        client = DaemonClient(Settings(), tmp_path)
+        with pytest.raises(DaemonUnreachable, match="protocol 99") as raised:
+            client.request("status", timeout_s=WAIT_S, may_start=False)
+        old.join(WAIT_S)
+    assert ops == ["hello"]
+    assert installs == []
+    assert client.spawned == []
+
+
+def test_a_busy_pipe_is_unreachable_not_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def busy(endpoint: str, deadline: float) -> daemon_pipe.Connection:
+        raise TimeoutError(f"{endpoint} stayed busy")
+
+    monkeypatch.setattr(daemon_pipe, "open_pipe", busy)
+    monkeypatch.setattr(sys, "platform", "win32")
+    info = {"pid": 1, "endpoint": r"\\.\pipe\freerun-busy", "key": "00" * 32}
+    (tmp_path / "daemon.json").write_text(json.dumps(info))
+    with pytest.raises(DaemonUnreachable, match="busy"):
+        DaemonClient(Settings(), tmp_path).request("status", timeout_s=1.0, may_start=False)
+
+
+def test_a_missing_pipe_means_no_daemon_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def missing(endpoint: str, deadline: float) -> daemon_pipe.Connection:
+        raise DaemonGone(f"no daemon listens on {endpoint}")
+
+    monkeypatch.setattr(daemon_pipe, "open_pipe", missing)
+    info = {"pid": 1, "endpoint": r"\\.\pipe\freerun-gone", "key": "00" * 32}
+    (tmp_path / "daemon.json").write_text(json.dumps(info))
+    with pytest.raises(DaemonNotRunning):
+        DaemonClient(Settings(), tmp_path).request("status", timeout_s=1.0, may_start=False)
 
 
 @pytest.mark.native

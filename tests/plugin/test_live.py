@@ -8,7 +8,13 @@ import pytest
 from freerun.plugin import window_target
 from freerun.plugin.budget import Limits
 from freerun.plugin.consent import CONSENT_REQUIRED, NOT_MAIN_AGENT, Consent
-from freerun.plugin.daemon import DaemonClient, DaemonNotRunning, DaemonRequestError
+from freerun.plugin.command import FreerunCommand
+from freerun.plugin.daemon import (
+    DaemonClient,
+    DaemonNotRunning,
+    DaemonRequestError,
+    DaemonUnreachable,
+)
 from freerun.plugin.handlers import FileTools
 from freerun.plugin.live import START_NOTE, LiveTools
 from freerun.plugin.live_errors import FULL_RESOLUTION, NOT_RECORDING_READ
@@ -153,6 +159,27 @@ def test_status_without_freerund_says_nothing_records() -> None:
     fixture.grant()
     fixture.tools._attach = no_daemon
     assert json.loads(fixture.tools.status({}, **IDS)) == {"recording": False}
+
+
+@pytest.mark.parametrize("tool", ["status", "stop", "metadata", "read", "mark", "watch"])
+def test_a_freerund_that_cannot_be_used_is_never_called_not_recording(tool: str) -> None:
+    def old_daemon(_: Settings, *, may_start: bool = True) -> DaemonClient:
+        assert may_start is False
+        raise DaemonUnreachable("it speaks protocol 2, and this plugin speaks 3")
+
+    fixture = fixture_with({})
+    fixture.grant()
+    fixture.tools._attach = old_daemon
+    result = error_of(getattr(fixture.tools, tool)({"seconds": 1}, **IDS))
+    assert result["code"] == "daemon_unreachable"
+    assert "protocol 2" in result["error"]
+    assert "may be recording" in result["error"]
+    assert "stop hotkey" in result["error"]
+    command = FreerunCommand(fixture.tools, fixture.consent)
+    for words in ("stop", "status"):
+        shown = command(words, session_id=SESSION, platform="cli")
+        assert "not recording" not in shown
+        assert "may be recording" in shown
 
 
 def test_start_may_start_freerund(live: Fixture) -> None:

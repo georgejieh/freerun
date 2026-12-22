@@ -9,6 +9,7 @@ from .daemon import (
     DaemonGone,
     DaemonNotRunning,
     DaemonRequestError,
+    DaemonUnreachable,
     DaemonUnsupported,
 )
 from .live_result import in_seconds
@@ -35,6 +36,12 @@ OTHER_OWNER_STOP = (
     "Another conversation started this recording, so only that conversation can stop it with "
     "freerun_stop. The user can stop it from anywhere with /freerun stop or the stop hotkey."
 )
+UNREACHABLE = (
+    "A freerund that this plugin cannot use is running: {reason}. It may be recording the "
+    "screen, and freerun cannot tell. Ask the user to press freerun's stop hotkey "
+    "(hotkey_stop, ctrl+alt+shift+x by default) to stop any recording it holds, or to restart "
+    "the Hermes process that started it."
+)
 OFF_WINDOWS = (
     "freerun records the screen on Windows only so far. Pass the absolute path of a video file as "
     "`source` to read a file."
@@ -52,6 +59,9 @@ def daemon_failure(error: DaemonError | TimeoutError, op: str) -> str:
         return tool_error(request_error_message(error, op), error.code)
     if isinstance(error, DaemonNotRunning):
         return tool_error(NOT_RECORDING_READ if op in READ_OPS else NOT_RECORDING, "not_recording")
+    if isinstance(error, DaemonUnreachable):
+        logger.warning("freerun %s: %s", op, error)
+        return tool_error(UNREACHABLE.format(reason=error.reason), "daemon_unreachable")
     if isinstance(error, DaemonUnsupported):
         return tool_error(OFF_WINDOWS, "unsupported")
     if isinstance(error, TimeoutError):
