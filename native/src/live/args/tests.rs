@@ -43,6 +43,16 @@ fn start_defaults_to_the_screen_without_audio() {
 }
 
 #[test]
+fn an_explicit_null_target_or_excluded_apps_is_refused() {
+    for request in [json!({"target": null}), json!({"excluded_apps": null})] {
+        let failure = parse_start(&fields(request.clone())).unwrap_err();
+        assert_eq!(failure.code, ErrorCode::BadRequest, "{request}");
+        let name = request.as_object().unwrap().keys().next().unwrap().clone();
+        assert!(failure.message.contains(&name), "{}", failure.message);
+    }
+}
+
+#[test]
 fn a_read_takes_a_start_or_since_but_not_both() {
     let read = parse_read(&fields(json!({"start_us": 5, "end_us": 9, "fps": 2})), 768).unwrap();
     assert_eq!(read.start, ReadStart::At(5));

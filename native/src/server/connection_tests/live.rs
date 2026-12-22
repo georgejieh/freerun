@@ -11,7 +11,7 @@ use crate::server::DaemonEvent;
 use crate::wire::{Blob, BlobAssembler, Output, decode};
 
 /// A client attached to a daemon that records the test pattern with `system` audio.
-fn recording() -> TestClient {
+pub(super) fn recording() -> TestClient {
     let client = TestClient::attached();
     let start = client.request(
         1,
@@ -54,6 +54,19 @@ fn split(blob: &Blob) -> (Map<String, Value>, &[u8]) {
         header.as_object().cloned().unwrap(),
         &blob.data[line_end + 1..],
     )
+}
+
+/// Waits until the recording of `client`'s daemon has stored a frame, so a read from 0 has a
+/// range and something to send.
+fn wait_for_a_frame(client: &TestClient) {
+    let recording = client.daemon.live().current().unwrap();
+    let end = recording.timeline.wait(
+        Instant::now() + super::WAIT,
+        None,
+        || false,
+        |state| state.newest_unit_us().is_some(),
+    );
+    assert_eq!(end, crate::timeline::WaitEnd::Done, "no frame was stored");
 }
 
 fn now_us(client: &TestClient) -> u64 {
@@ -291,22 +304,19 @@ fn a_request_that_names_another_recording_is_refused() {
 #[test]
 fn an_ended_recording_takes_no_marks_events_or_watches_and_no_source_is_live() {
     let client = recording();
-    std::thread::sleep(Duration::from_millis(200));
     let recording = client.daemon.live().current().unwrap();
+    assert_eq!(
+        client.request(30, "mark", json!({"label": "early"}))["ok"],
+        true
+    );
+    // The requests below follow the capture end at once, without waiting for the recording's
+    // threads to stop.
     recording
         .timeline
         .capture_event(crate::capture::CaptureEvent {
             t_us: recording.clock.now_us(),
             kind: crate::capture::CaptureEventKind::Ended(crate::capture::EndReason::TargetClosed),
         });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while recording.ended_us().is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "the recording did not end with its capture"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
     let status = client.request(1, "status", json!({}));
     assert_eq!(status["state"], "ended");
     assert_eq!(
@@ -402,7 +412,7 @@ fn a_client_that_stops_reading_frees_its_read_slots_after_the_write_limit() {
         json!({"target": "test_pattern", "audio_sources": [], "fps": 30}),
     );
     assert_eq!(start["ok"], true, "{start:?}");
-    std::thread::sleep(Duration::from_millis(300));
+    wait_for_a_frame(&owner);
     let stalled = owner.another();
     stalled.stall();
     for id in 2..=3 {
@@ -425,6 +435,27 @@ fn a_client_that_stops_reading_frees_its_read_slots_after_the_write_limit() {
     let (read, _) = blob(&owner, 6);
     assert!(!read.data.is_empty());
     assert_eq!(owner.request(7, "status", json!({}))["recording"], true);
+}
+
+#[test]
+fn an_owner_that_stops_reading_loses_its_connection_and_its_recording() {
+    let owner = TestClient::handshake(TestClient::connect_with(|daemon| {
+        daemon.with_write_limit(Duration::from_millis(300))
+    }));
+    let start = owner.request(
+        1,
+        "start",
+        json!({"target": "test_pattern", "audio_sources": [], "fps": 30}),
+    );
+    assert_eq!(start["ok"], true, "{start:?}");
+    let other = owner.another();
+    owner.stall();
+    owner.send_json(json!({"v": 1, "id": 2, "op": "status"}));
+    wait_until_stopped(&other);
+    assert_eq!(
+        other.request(3, "status", json!({}))["owner_left"],
+        json!({"recording_id": start["recording_id"]})
+    );
 }
 
 #[test]

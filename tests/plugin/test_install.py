@@ -521,3 +521,11 @@ def test_the_plugin_version_comes_from_plugin_yaml(tmp_path: Path) -> None:
     manifest.write_text("name: freerun\n")
     with pytest.raises(InstallError, match="version"):
         install.plugin_version(manifest)
+
+
+def test_gh_is_given_the_archive_by_its_absolute_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    command = provenance.gh_command(r"C:\gh\gh.exe", Path("asset.zip"), "abc", "")
+    assert command[3] == str(tmp_path.resolve() / "asset.zip")

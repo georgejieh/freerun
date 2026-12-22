@@ -160,16 +160,9 @@ impl Running {
         let period = Duration::from_secs(1) / self.info.fps;
         let mut next_tick = Instant::now();
         loop {
-            match self.timer.wait_until(next_tick, stop) {
-                Ok(Wake::Tick) => {}
-                Ok(Wake::Stop) => break,
-                Err(_) => {
-                    sink.event(CaptureEvent {
-                        t_us: self.clock.now_us(),
-                        kind: CaptureEventKind::Ended(EndReason::CaptureFailed),
-                    });
-                    break;
-                }
+            let waited = self.timer.wait_until(next_tick, stop);
+            if !goes_on_after_wait(waited, &self.clock, &mut sink) {
+                break;
             }
             next_tick += period;
             let now = Instant::now();
@@ -451,5 +444,63 @@ impl Running {
         };
         self.last_t_us = Some(t_us);
         t_us
+    }
+}
+
+/// Whether capture goes on after its wait for a tick: not when the stop signal was set, and
+/// not when the timer failed, which ends capture with `capture_ended` and the reason
+/// `capture_failed`, told to `sink` at the time on `clock`.
+fn goes_on_after_wait<S: FrameSink>(
+    waited: std::io::Result<Wake>,
+    clock: &RecordingClock,
+    sink: &mut S,
+) -> bool {
+    match waited {
+        Ok(Wake::Tick) => true,
+        Ok(Wake::Stop) => false,
+        Err(_) => {
+            sink.event(CaptureEvent {
+                t_us: clock.now_us(),
+                kind: CaptureEventKind::Ended(EndReason::CaptureFailed),
+            });
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sink that keeps the events it is told.
+    #[derive(Default)]
+    struct Events(Vec<CaptureEvent>);
+
+    impl FrameSink for Events {
+        fn frame(&mut self, _gpu: &Gpu, _frame: ScaledFrame<'_>) {}
+
+        fn event(&mut self, event: CaptureEvent) {
+            self.0.push(event);
+        }
+    }
+
+    #[test]
+    fn a_tick_goes_on_and_a_stop_ends_capture_without_an_event() {
+        let clock = RecordingClock::start();
+        let mut sink = Events::default();
+        assert!(goes_on_after_wait(Ok(Wake::Tick), &clock, &mut sink));
+        assert!(!goes_on_after_wait(Ok(Wake::Stop), &clock, &mut sink));
+        assert!(sink.0.is_empty());
+    }
+
+    #[test]
+    fn a_failed_timer_ends_capture_as_capture_failed() {
+        let clock = RecordingClock::start();
+        let mut sink = Events::default();
+        let failed = Err(std::io::Error::other("the timer failed"));
+        assert!(!goes_on_after_wait(failed, &clock, &mut sink));
+        let kinds: Vec<CaptureEventKind> = sink.0.iter().map(|event| event.kind).collect();
+        assert_eq!(kinds, [CaptureEventKind::Ended(EndReason::CaptureFailed)]);
+        assert!(sink.0[0].t_us <= clock.now_us());
     }
 }

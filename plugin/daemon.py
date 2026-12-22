@@ -45,7 +45,7 @@ __all__ = [
     "PendingRequest",
 ]
 
-PROTOCOL_VERSION = 4
+PROTOCOL_VERSION = 5
 IDEMPOTENT_OPS = frozenset({"hello", "status", "metadata", "read", "events"})
 # Non-idempotent ops that carry a `request_key` the daemon deduplicates.
 DEDUPLICATED_OPS = frozenset({"start", "stop", "mark", "event", "watch", "overlay", "shutdown"})
@@ -72,14 +72,15 @@ class DaemonNotRunning(DaemonError):  # noqa: N818 (the name says what happened)
 
 
 class DaemonUnreachable(DaemonError):  # noqa: N818 (the name says what happened)
-    """A freerund runs that this client cannot use, and the caller asked not to replace it.
+    """A freerund may run that this client cannot use, and the caller asked not to replace it.
 
-    It speaks another protocol version, its pipe stayed busy, or it did not finish the attach in
+    `daemon.json` could not be read or describes no daemon, its pipe could not be opened or
+    stayed busy, the daemon speaks another protocol version, or it did not finish the attach in
     time. It may be recording; `reason` says what went wrong.
     """
 
     def __init__(self, reason: str) -> None:
-        super().__init__(f"a freerund this plugin cannot use is running: {reason}")
+        super().__init__(f"freerun cannot use freerund: {reason}")
         self.reason = reason
 
 
@@ -102,21 +103,35 @@ class DaemonInfo:
 
     @classmethod
     def read(cls, runtime_dir: Path) -> "DaemonInfo | None":
-        """The info in `runtime_dir`, or None when it is missing or malformed."""
+        """The info in `runtime_dir`, or None when the file is missing, so no daemon runs.
+
+        Raises `DaemonUnreachable` when the file cannot be read or describes no daemon, since a
+        daemon may still run there.
+        """
+        path = runtime_dir / INFO_FILE
         try:
-            fields = json.loads((runtime_dir / INFO_FILE).read_bytes())
-        except (OSError, ValueError):
+            data = path.read_bytes()
+        except FileNotFoundError:
             return None
+        except OSError as error:
+            raise DaemonUnreachable(f"its {INFO_FILE} could not be read: {error}") from None
+        malformed = DaemonUnreachable(f"its {INFO_FILE} does not describe a daemon")
+        try:
+            fields = json.loads(data)
+        except ValueError:
+            raise malformed from None
         if not isinstance(fields, dict):
-            return None
+            raise malformed
         pid, endpoint, key = (fields.get(name) for name in ("pid", "endpoint", "key"))
         if not (type(pid) is int and isinstance(endpoint, str) and isinstance(key, str)):
-            return None
+            raise malformed
         try:
             key_bytes = bytes.fromhex(key)
         except ValueError:
-            return None
-        return cls(pid, endpoint, key_bytes) if len(key_bytes) == 32 else None
+            raise malformed from None
+        if len(key_bytes) != 32:
+            raise malformed
+        return cls(pid, endpoint, key_bytes)
 
 
 def default_runtime_dir() -> Path:
@@ -248,7 +263,8 @@ class PendingRequest:
         self.id = request_id
         self._client = client
         self._channel = channel
-        self._deadline = deadline
+        # The `time.monotonic` time at which `wait` gives up.
+        self.deadline = deadline
         self.waiter = _Waiter()
 
     def wait(self) -> dict[str, object] | wire.Blob:
@@ -258,7 +274,7 @@ class PendingRequest:
         ended first and `TimeoutError` at the deadline, after asking freerund to cancel a read
         or watch.
         """
-        if not self.waiter.done.wait(max(0.0, self._deadline - time.monotonic())):
+        if not self.waiter.done.wait(max(0.0, self.deadline - time.monotonic())):
             self._channel.forget(self.id)
             if self.op in CANCELLABLE_OPS:
                 with contextlib.suppress(DaemonError):
@@ -323,9 +339,10 @@ class DaemonClient:
 
         With `may_start` False a lost connection is only remade to a daemon that is still
         running; otherwise `DaemonError` is raised at once and no daemon is started or retired.
+        `timeout_s` runs from when the connection is ready.
         """
-        deadline = time.monotonic() + timeout_s
         channel = self._live_channel(may_start=may_start)
+        deadline = time.monotonic() + timeout_s
         request_id = self._next_id(channel)
         fields: dict[str, object] = {**(args or {}), "v": 1, "id": request_id, "op": op}
         if op in DEDUPLICATED_OPS:
@@ -348,7 +365,9 @@ class DaemonClient:
         """
         deadline = time.monotonic() + timeout_s
         try:
-            return self.submit(op, args, timeout_s=timeout_s, may_start=may_start).wait()
+            pending = self.submit(op, args, timeout_s=timeout_s, may_start=may_start)
+            deadline = pending.deadline
+            return pending.wait()
         except DaemonGone:
             if op not in IDEMPOTENT_OPS:
                 raise
@@ -397,15 +416,23 @@ class DaemonClient:
                 if request_id != 0 and not channel.has_pending(request_id):
                     return request_id
 
-    def _live_channel(self, *, may_start: bool = True) -> _Channel:
-        """The current connection, or a new one made within `RECONNECT_BUDGET_S`."""
+    def connect(self, *, may_start: bool = True) -> None:
+        """Makes sure the connection is open, remaking a lost one within `ATTACH_BUDGET_S`.
+
+        `may_start` is as for `submit`; with it, a daemon is started, and downloaded first when
+        needed, if none runs.
+        """
+        self._live_channel(may_start=may_start, budget_s=ATTACH_BUDGET_S)
+
+    def _live_channel(
+        self, *, may_start: bool = True, budget_s: float = RECONNECT_BUDGET_S
+    ) -> _Channel:
+        """The current connection, or a new one made within `budget_s`."""
         with self._lock:
             if self._is_released:
                 raise DaemonError("this client has released freerund")
             if self._channel is None or self._channel.is_gone:
-                self._channel = self._connect(
-                    time.monotonic() + RECONNECT_BUDGET_S, may_start=may_start
-                )
+                self._channel = self._connect(time.monotonic() + budget_s, may_start=may_start)
             return self._channel
 
     def _connect(self, deadline: float, *, may_start: bool = True) -> _Channel:
@@ -413,23 +440,31 @@ class DaemonClient:
 
         With `may_start` False it connects only to a running daemon that `daemon.json`
         describes and that speaks this protocol; it never starts or retires one, and never
-        downloads freerund. Time spent downloading it before a start extends `deadline`.
+        downloads freerund. Time spent downloading it before a start extends `deadline`. Raises
+        `DaemonUnreachable` when a daemon may run that it cannot use, `DaemonRefused` when one
+        fails the handshake, and `DaemonNotRunning` when none runs and it may not start one.
         """
         retired: set[str] = set()
         spawns = 0
         daemon_path: Path | None = None
+        unusable = None
         while True:
-            info = DaemonInfo.read(self._runtime_dir)
-            problem = None
+            try:
+                info, problem = DaemonInfo.read(self._runtime_dir), None
+            except DaemonUnreachable as error:
+                info, problem = None, error.reason
             if info is not None and info.endpoint not in retired:
                 channel, problem = self._open(info, deadline, retired, may_retire=may_start)
                 if channel is not None:
                     return channel
+            unusable = problem or unusable
             if not may_start:
                 if problem is not None:
                     raise DaemonUnreachable(problem)
                 raise DaemonNotRunning(f"freerund is not running in {self._runtime_dir}")
             if spawns >= SPAWN_ATTEMPTS or time.monotonic() >= deadline:
+                if unusable is not None:
+                    raise DaemonUnreachable(unusable)
                 raise DaemonError(f"freerund did not start in {self._runtime_dir}")
             if daemon_path is None:
                 started = time.monotonic()
@@ -454,6 +489,8 @@ class DaemonClient:
             return None, None
         except TimeoutError:
             return None, "its pipe stayed busy"
+        except OSError as error:
+            return None, f"its pipe could not be opened: {error}"
         try:
             return self._attach_to(connection, info, deadline, retired, may_retire=may_retire)
         except BaseException:
@@ -471,7 +508,8 @@ class DaemonClient:
     ) -> tuple[_Channel | None, str | None]:
         """`_open` once the pipe is open: the handshake and `hello` on `connection`.
 
-        Closes `connection` unless it returns a channel on it.
+        Closes `connection` unless it returns a channel on it. A handshake that fails its proof
+        raises `DaemonRefused`.
         """
         problem = None
         try:

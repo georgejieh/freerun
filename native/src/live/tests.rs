@@ -56,6 +56,60 @@ fn run_read(recording: &Recording, args: &ReadArgs) -> Result<ReadOutput, Failur
     read(recording, args, Cancel::new(StopSignal::new(), &mut renew))
 }
 
+/// Waits until `condition` holds, failing with `what` after five seconds.
+fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < deadline, "{what} never happened");
+        std::thread::yield_now();
+    }
+}
+
+/// Waits until the hot tier of `recording` holds a frame at or after `t_us`.
+fn wait_for_frame(recording: &Recording, t_us: u64) {
+    let end = recording.timeline.wait(
+        Instant::now() + Duration::from_secs(5),
+        None,
+        || false,
+        |state| state.newest_unit_us().is_some_and(|newest| newest >= t_us),
+    );
+    assert_eq!(end, crate::timeline::WaitEnd::Done, "no frame at {t_us} us");
+}
+
+/// A test pattern recording without the threads `Live` adds, so only the recording and the
+/// pattern hold its timeline.
+fn pattern_recording() -> Arc<Recording> {
+    Arc::new(pattern::PatternBackend.start(&pattern_args()).unwrap())
+}
+
+/// Runs `args` as a watch of `recording` on a thread of its own, runs `before_stop` once the
+/// watch waits and the clock has moved past the time it started at, then stops the recording.
+/// Returns the watch's output.
+fn watch_until_stopped(
+    recording: &Arc<Recording>,
+    args: WatchArgs,
+    before_stop: impl FnOnce(&Recording),
+) -> ReadOutput {
+    let held = Arc::strong_count(&recording.timeline);
+    let watcher = Arc::clone(recording);
+    let watching = std::thread::spawn(move || {
+        let mut renew = StopSignal::new;
+        watch(&watcher, &args, Cancel::new(StopSignal::new(), &mut renew))
+    });
+    // A watch holds the timeline once more while it waits on it, after it has checked that
+    // the recording runs and taken the time it starts at.
+    wait_until("the watch waiting on the timeline", || {
+        Arc::strong_count(&recording.timeline) > held
+    });
+    let watching_us = recording.clock.now_us();
+    wait_until("the clock moving on", || {
+        recording.clock.now_us() > watching_us
+    });
+    before_stop(recording);
+    recording.stop().unwrap();
+    watching.join().unwrap().unwrap()
+}
+
 /// Capture that never delivers a frame.
 struct Silent;
 
@@ -178,15 +232,13 @@ fn user_commands_mark_note_activity_and_stop_the_recording() {
             t_us: 300,
         })
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while live.current().is_some() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until("the stop command stopping the recording", || {
+        stopped.load(std::sync::atomic::Ordering::Acquire)
+    });
     assert!(
         live.current().is_none(),
         "the stop command forgets the recording"
     );
-    assert!(stopped.load(std::sync::atomic::Ordering::Acquire));
     assert_eq!(
         live.last_user_stop(),
         Some(controls::UserStop {
@@ -385,25 +437,16 @@ fn nothing_after_the_stop_is_read_and_the_duration_stays_put() {
 
 #[test]
 fn a_watch_ends_when_its_recording_stops() {
-    let live = Arc::new(Live::new(Box::new(Unsupported)));
-    let recording = live.start(&pattern_args()).unwrap();
-    let stopper = Arc::clone(&live);
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(400));
-        let _ = stopper.stop(None);
-    });
-    let mut renew = StopSignal::new;
+    let recording = pattern_recording();
     let asked = Instant::now();
-    let output = watch(
-        &recording,
-        &WatchArgs {
-            duration_us: 10_000_000,
-            until_event: true,
-            frames: frames(10.0),
-        },
-        Cancel::new(StopSignal::new(), &mut renew),
-    )
-    .unwrap();
+    let args = WatchArgs {
+        duration_us: 10_000_000,
+        until_event: true,
+        frames: frames(10.0),
+    };
+    let output = watch_until_stopped(&recording, args, |recording| {
+        wait_for_frame(recording, recording.clock.now_us() + 200_000);
+    });
     assert!(asked.elapsed() < Duration::from_millis(1_500));
     let header = header(&output);
     assert_eq!(header["end_us"], recording.ended_us().unwrap());
@@ -424,24 +467,13 @@ fn a_watch_ends_when_its_recording_stops() {
 
 #[test]
 fn a_watch_cut_short_by_the_end_of_its_recording_says_so() {
-    let live = Arc::new(Live::new(Box::new(Unsupported)));
-    let recording = live.start(&pattern_args()).unwrap();
-    let stopper = Arc::clone(&live);
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
-        let _ = stopper.stop(None);
-    });
-    let mut renew = StopSignal::new;
-    let output = watch(
-        &recording,
-        &WatchArgs {
-            duration_us: 10_000_000,
-            until_event: false,
-            frames: frames(10.0),
-        },
-        Cancel::new(StopSignal::new(), &mut renew),
-    )
-    .unwrap();
+    let recording = pattern_recording();
+    let args = WatchArgs {
+        duration_us: 10_000_000,
+        until_event: false,
+        frames: frames(10.0),
+    };
+    let output = watch_until_stopped(&recording, args, |_| {});
     let header = header(&output);
     assert_eq!(header["ended_by"], "recording_ended");
     assert_eq!(header["end_us"], recording.ended_us().unwrap());
@@ -461,16 +493,11 @@ fn capture_that_stops_without_saying_why_ends_the_whole_recording() {
         ..pattern_args()
     };
     let recording = live.start(&screen).unwrap();
-    std::thread::sleep(Duration::from_millis(50));
     let finished_us = recording.clock.now_us();
     finished.store(true, std::sync::atomic::Ordering::Release);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !stopped.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(
-        stopped.load(std::sync::atomic::Ordering::Acquire),
-        "audio, capture and the controls stop once capture has stopped"
+    wait_until(
+        "audio, capture and the controls stopping once capture has stopped",
+        || stopped.load(std::sync::atomic::Ordering::Acquire),
     );
     let ended_us = recording.ended_us().unwrap();
     assert!(ended_us >= finished_us, "{ended_us} < {finished_us}");
@@ -499,23 +526,17 @@ fn capture_that_ends_by_itself_ends_the_whole_recording() {
         ..pattern_args()
     };
     let recording = live.start(&screen).unwrap();
-    std::thread::sleep(Duration::from_millis(50));
     let closed_us = recording.clock.now_us();
     recording.timeline.capture_event(CaptureEvent {
         t_us: closed_us,
         kind: CaptureEventKind::Ended(EndReason::TargetClosed),
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !stopped.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(
-        stopped.load(std::sync::atomic::Ordering::Acquire),
-        "audio, capture and the controls stop with capture"
+    wait_until(
+        "audio, capture and the controls stopping with capture",
+        || stopped.load(std::sync::atomic::Ordering::Acquire),
     );
     assert_eq!(recording.ended_us(), Some(closed_us));
     assert!(!recording.is_running());
-    std::thread::sleep(Duration::from_millis(100));
     let status = recording.status();
     assert_eq!(status["state"], "ended");
     assert_eq!(status["reason"], "target_closed");
@@ -811,7 +832,11 @@ fn a_stop_returns_only_once_an_end_already_under_way_has_stopped_everything() {
     stop_entered.recv_timeout(Duration::from_secs(5)).unwrap();
     let stopper = Arc::clone(&live);
     let stopping = std::thread::spawn(move || stopper.stop(None).map(|_| ()));
-    std::thread::sleep(Duration::from_millis(200));
+    // Once the stop has taken the recording from the slot, all that is left to it is to stop
+    // the recording's threads, which the end under way is still doing.
+    wait_until("the second stop taking the recording", || {
+        live.current().is_none()
+    });
     assert!(
         !stopping.is_finished(),
         "the stop returned while capture was still stopping"
@@ -820,3 +845,5 @@ fn a_stop_returns_only_once_an_end_already_under_way_has_stopped_everything() {
     stopping.join().unwrap().unwrap();
     assert!(recording.has_stopped());
 }
+
+mod ending;

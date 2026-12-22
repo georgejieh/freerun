@@ -14,7 +14,7 @@ use super::recording::Recording;
 use crate::exclusion::ExcludedApps;
 use crate::hotkey::Hotkey;
 use crate::server::response::{ErrorCode, Failure};
-use crate::timeline::{HotkeyAction, StopTrigger, UserEvent};
+use crate::timeline::{Entry, HotkeyAction, StopTrigger, UserEvent};
 
 /// The label of a mark set with the mark hotkey.
 pub const HOTKEY_MARK_LABEL: &str = "hotkey";
@@ -100,7 +100,8 @@ fn hotkey(fields: &Map<String, Value>, name: &str) -> Result<Option<Hotkey>, Fai
 }
 
 /// Parses the controls of a `start` request. Absent fields ask for nothing: no hotkey, no
-/// double Esc stop and no excluded app.
+/// double Esc stop and no excluded app. A null `excluded_apps` is refused, so a list lost on
+/// the way never shows the apps it named.
 pub fn parse_controls(fields: &Map<String, Value>) -> Result<Controls, Failure> {
     let mark = hotkey(fields, "hotkey_mark")?;
     let stop = hotkey(fields, "hotkey_stop")?;
@@ -113,7 +114,7 @@ pub fn parse_controls(fields: &Map<String, Value>) -> Result<Controls, Failure> 
         Some(_) => return Err(bad("`stop_on_double_esc` must be true or false")),
     };
     let excluded_apps = match fields.get("excluded_apps") {
-        None | Some(Value::Null) => ExcludedApps::default(),
+        None => ExcludedApps::default(),
         Some(Value::Array(names)) => {
             let names: Option<Vec<&str>> = names.iter().map(Value::as_str).collect();
             let names = names.ok_or_else(|| bad("`excluded_apps` must be a list of file names"))?;
@@ -139,7 +140,9 @@ pub struct StopSlot {
     pub last_user_stop: Arc<Mutex<Option<UserStop>>>,
 }
 
-/// Runs the controls of `recording` until its input thread ends or the user stops it.
+/// Runs the controls of `recording` until its input thread ends or the user stops it. Input
+/// from before the recording's end is kept even when it arrives after the end; input at or
+/// after the end is dropped.
 pub fn run(commands: Receiver<UserCommand>, recording: Weak<Recording>, slot: StopSlot) {
     for command in commands {
         let Some(recording) = recording.upgrade() else {
@@ -147,13 +150,18 @@ pub fn run(commands: Receiver<UserCommand>, recording: Weak<Recording>, slot: St
         };
         let timeline = &recording.timeline;
         match command {
-            UserCommand::Mark { t_us } => timeline.mark(t_us, HOTKEY_MARK_LABEL.into()),
-            UserCommand::Active { t_us } => timeline.user(t_us, UserEvent::Active),
+            UserCommand::Mark { t_us } => {
+                timeline.add_reported(t_us, Entry::Mark(HOTKEY_MARK_LABEL.into()));
+            }
+            UserCommand::Active { t_us } => {
+                timeline.add_reported(t_us, Entry::User(UserEvent::Active));
+            }
             UserCommand::HotkeyFailed { action, keys, t_us } => {
-                timeline.user(t_us, UserEvent::HotkeyFailed { action, keys });
+                let event = UserEvent::HotkeyFailed { action, keys };
+                timeline.add_reported(t_us, Entry::User(event));
             }
             UserCommand::Stop { trigger, t_us } => {
-                timeline.user(t_us, UserEvent::Stop(trigger));
+                timeline.add_reported(t_us, Entry::User(UserEvent::Stop(trigger)));
                 stop(&recording, trigger, &slot);
                 return;
             }
@@ -255,6 +263,7 @@ mod tests {
                 "must differ",
             ),
             (json!({"stop_on_double_esc": "yes"}), "stop_on_double_esc"),
+            (json!({"excluded_apps": null}), "excluded_apps"),
             (json!({"excluded_apps": "a.exe"}), "excluded_apps"),
             (json!({"excluded_apps": [3]}), "excluded_apps"),
             (json!({"excluded_apps": [r"C:\a.exe"]}), "file name"),

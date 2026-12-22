@@ -135,14 +135,17 @@ def request_fields(message_id: int, op: str, **arguments: object) -> bytes:
     return wire.encode(wire.Control({"v": 1, "id": message_id, "op": op, **arguments}))
 
 
-def test_daemon_info_reads_a_valid_file_and_ignores_broken_ones(tmp_path: Path) -> None:
+def test_daemon_info_reads_a_valid_file_and_tells_a_missing_one_from_a_broken_one(
+    tmp_path: Path,
+) -> None:
     info_file = tmp_path / "daemon.json"
     fields = {"pid": 7, "endpoint": r"\\.\pipe\freerun-x", "key": "ab" * 32, "protocol": 1}
     info_file.write_text(json.dumps(fields))
     assert DaemonInfo.read(tmp_path) == DaemonInfo(7, r"\\.\pipe\freerun-x", b"\xab" * 32)
-    for broken in ("", "[]", '{"pid": 7}', json.dumps({**fields, "key": "ab"})):
+    for broken in ("", "{}", "[]", '{"pid": 7}', json.dumps({**fields, "key": "ab"})):
         info_file.write_text(broken)
-        assert DaemonInfo.read(tmp_path) is None
+        with pytest.raises(DaemonUnreachable, match=r"daemon\.json"):
+            DaemonInfo.read(tmp_path)
     info_file.unlink()
     assert DaemonInfo.read(tmp_path) is None
 
@@ -392,7 +395,7 @@ def test_protocol_version_mismatch_restarts_the_daemon(daemons: Daemons) -> None
         client = daemons.attach()
         old.join(WAIT_S)
     assert ops == ["hello", "shutdown"]
-    assert client.request("hello", timeout_s=WAIT_S)["protocol"] == 4
+    assert client.request("hello", timeout_s=WAIT_S)["protocol"] == 5
     assert client.daemon_pid != os.getpid()
 
 
@@ -525,3 +528,152 @@ def test_stop_latency_with_the_1_mib_out_buffer(daemons: Daemons) -> None:
         f"max {max(chunks_after_cancel)}"
     )
     assert statistics.median(latencies_ms) < 50
+
+
+class Clock:
+    """`time.monotonic` for the client, moved on by hand."""
+
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_a_request_has_its_whole_time_once_a_slow_reconnect_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock()
+    monkeypatch.setattr(daemon.time, "monotonic", clock)
+    sent: list[dict[str, object]] = []
+
+    class Channel:
+        is_gone = False
+
+        def has_pending(self, request_id: int) -> bool:
+            return False
+
+        def send(self, request_id: int, fields: dict[str, object], waiter: object) -> None:
+            sent.append(fields)
+
+    def reconnect_after_a_download(deadline: float, *, may_start: bool = True) -> Channel:
+        clock.now += 25.0
+        return Channel()
+
+    client = DaemonClient(Settings(), tmp_path)
+    monkeypatch.setattr(client, "_connect", reconnect_after_a_download)
+    pending = client.submit("start", {}, timeout_s=20.0, may_start=True)
+    assert pending.deadline == clock.now + 20.0
+    assert [fields["op"] for fields in sent] == ["start"]
+
+
+def test_connect_remakes_a_lost_connection_with_the_attach_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock()
+    monkeypatch.setattr(daemon.time, "monotonic", clock)
+    budgets: list[tuple[float, bool]] = []
+
+    def connect(deadline: float, *, may_start: bool = True) -> object:
+        budgets.append((deadline - clock.now, may_start))
+        return type("Channel", (), {"is_gone": False})()
+
+    client = DaemonClient(Settings(), tmp_path)
+    monkeypatch.setattr(client, "_connect", connect)
+    client.connect(may_start=True)
+    client.connect(may_start=True)
+    assert budgets == [(daemon.ATTACH_BUDGET_S, True)]
+
+
+def unusable_status(runtime_dir: Path) -> DaemonError:
+    """What a `status` that may not start freerund raises for the daemon `runtime_dir` names."""
+    with pytest.raises(DaemonError) as raised:
+        DaemonClient(Settings(), runtime_dir).request("status", timeout_s=1.0, may_start=False)
+    return raised.value
+
+
+@pytest.mark.parametrize("text", ["{}", "not json", '{"pid": 7}'])
+def test_a_malformed_daemon_json_is_unreachable_not_absent(tmp_path: Path, text: str) -> None:
+    (tmp_path / "daemon.json").write_text(text)
+    error = unusable_status(tmp_path)
+    assert isinstance(error, DaemonUnreachable)
+    assert "daemon.json" in error.reason
+
+
+def test_a_daemon_json_that_cannot_be_read_is_unreachable_not_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "daemon.json").write_text("{}")
+    real_read_bytes = Path.read_bytes
+
+    def refuse(path: Path) -> bytes:
+        if path.name == "daemon.json":
+            raise PermissionError(13, "Access is denied", str(path))
+        return real_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", refuse)
+    error = unusable_status(tmp_path)
+    assert isinstance(error, DaemonUnreachable)
+    assert "Access is denied" in error.reason
+
+
+def write_info(runtime_dir: Path) -> None:
+    info = {"pid": 1, "endpoint": r"\\.\pipe\freerun-unusable", "key": "00" * 32}
+    (runtime_dir / "daemon.json").write_text(json.dumps(info))
+
+
+def test_a_pipe_that_refuses_access_is_unreachable_not_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(endpoint: str, deadline: float) -> daemon_pipe.Connection:
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(daemon_pipe, "open_pipe", refuse)
+    write_info(tmp_path)
+    error = unusable_status(tmp_path)
+    assert isinstance(error, DaemonUnreachable)
+    assert "Access is denied" in error.reason
+
+
+class Silent:
+    """A pipe connection whose other end accepted it and never sends anything."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def poll(self, timeout: float = 0.0) -> bool:
+        return False
+
+    def recv_bytes(self, maxlength: int | None = None) -> bytes:
+        raise AssertionError("nothing was sent")
+
+    def send_bytes(self, buf: bytes) -> None:
+        raise AssertionError("the plugin sends nothing before the challenge")
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_a_daemon_that_never_finishes_the_handshake_is_unreachable_not_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    silent = Silent()
+    monkeypatch.setattr(daemon_pipe, "open_pipe", lambda endpoint, deadline: silent)
+    monkeypatch.setattr(daemon, "HANDSHAKE_TIMEOUT_S", 0.05)
+    write_info(tmp_path)
+    error = unusable_status(tmp_path)
+    assert isinstance(error, DaemonUnreachable)
+    assert "in time" in error.reason
+    assert silent.closed
+
+
+def test_a_daemon_that_fails_the_handshake_proof_stays_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def wrong_key(connection: object, key: bytes, deadline: float) -> None:
+        raise DaemonRefused("the endpoint does not hold the key in daemon.json")
+
+    monkeypatch.setattr(daemon_pipe, "open_pipe", lambda endpoint, deadline: Silent())
+    monkeypatch.setattr(daemon_pipe, "handshake", wrong_key)
+    write_info(tmp_path)
+    assert isinstance(unusable_status(tmp_path), DaemonRefused)

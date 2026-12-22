@@ -289,8 +289,11 @@ class Acting:
         """Note the recording and its clock as a computer_use action the model runs starts.
 
         Hermes calls it once the call is allowed, just before the tool runs. `on_post_tool_call`
-        puts the action on the timeline of that recording, from that time.
+        puts the action on the timeline of that recording, from that time. A call without a tool
+        call id is left out, since nothing tells its end from that of another such call.
         """
+        if not tool_call_id:
+            return
         if not self._is_own_action(tool_name, args or {}, conversation_id, session_id):
             return
         try:
@@ -299,7 +302,7 @@ class Acting:
             logger.debug("freerun will not put this computer_use call on a timeline: %s", error)
             return
         with self._lock:
-            remember(self._started, (session_id or "", tool_call_id or ""), start)
+            remember(self._started, (session_id or "", tool_call_id), start)
 
     def _is_own_action(
         self, tool_name: str, args: Mapping[str, object], conversation_id: str, session_id: str
@@ -457,8 +460,11 @@ class Acting:
         args = args or {}
         session_id = str(call.get("session_id") or "")
         conversation_id = str(call.get("conversation_id") or "")
+        tool_call_id = str(call.get("tool_call_id") or "")
+        if not tool_call_id:
+            return
         with self._lock:
-            noted = self._started.pop((session_id, str(call.get("tool_call_id") or "")), None)
+            noted = self._started.pop((session_id, tool_call_id), None)
         if noted is None or call.get("status") not in OK_STATUS:
             return
         if not self._is_own_action(tool_name, args, conversation_id, session_id):

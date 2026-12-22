@@ -7,6 +7,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
+from .ownership import Ownership
+
 try:
     from gateway.session_context import get_session_env as session_env
 except ImportError:
@@ -107,21 +109,19 @@ class Consent:
     finds no grant and is refused by `refusal`. Hermes calls hooks and tools from several
     threads, so every access holds the lock.
 
-    It also keeps the owner of this process's recording: the conversation that started it and
-    the exact owner id freerund accepted. The id stays the same for the recording's life, while
-    the conversation follows a grant that moves from a session id to a conversation id, and the
-    owner's grant is never dropped to make room for others.
+    `ownership` is the owner record of this process's recording. A grant that moves from a
+    session id to a conversation id tells it, and neither the grant nor the session of a key it
+    answers to is dropped to make room for others.
     """
 
-    def __init__(self, turn: Turn) -> None:
+    def __init__(self, turn: Turn, ownership: Ownership | None = None) -> None:
         self._turn = turn
+        self.ownership = ownership or Ownership()
         self._lock = threading.Lock()
         self._grants: dict[str, None] = {}
         self._other_prompt: dict[str, None] = {}
         self._requests: dict[tuple[str, str], Request] = {}
         self._conversations: dict[str, str] = {}
-        # The conversation that owns this process's recording, and the owner id freerund holds.
-        self._owner: tuple[str, str] | None = None
 
     def blocker(self) -> str | None:
         """Why no capture may start in the running turn, whatever was approved, or None."""
@@ -330,58 +330,30 @@ class Consent:
             return self._conversations.get(session_id, session_id)
         if session_id:
             known = self._conversations.get(session_id, session_id)
-            if known != conversation_id and known in self._grants:
-                del self._grants[known]
-                if self._owner is not None and self._owner[0] == known:
-                    self._owner = (conversation_id, self._owner[1])
-                remember(self._grants, conversation_id, keep=self._is_owner)
+            if known != conversation_id:
+                self.ownership.alias(known, conversation_id)
+                if known in self._grants:
+                    del self._grants[known]
+                    remember(self._grants, conversation_id, keep=self._is_owner)
             remember(self._conversations, session_id, conversation_id, keep=self._holds_granted)
         return conversation_id
 
-    def _holds_granted(self, _: object, conversation: object) -> bool:
+    def _holds_granted(self, session_id: object, conversation: object) -> bool:
         """Whether a session's `conversation` holds a grant; the caller holds the lock.
 
-        A session's conversation is kept while it holds a grant, however many other sessions
-        come later, so the end of an owner's session still finds the owner.
+        A session's conversation is kept while it holds a grant or either key belongs to the
+        recording's owner, however many other sessions come later.
         """
-        return conversation in self._grants
+        owner = self.ownership
+        return (
+            conversation in self._grants
+            or owner.answers_to(session_id)
+            or owner.answers_to(conversation)
+        )
 
-    def _is_owner(self, conversation: object, _: object) -> bool:
-        """Whether `conversation` owns this process's recording; the caller holds the lock."""
-        return self._owner is not None and self._owner[0] == conversation
-
-    def own(self, conversation: str) -> None:
-        """Note that `conversation` started this process's recording under its own name.
-
-        freerund holds that name as the owner id until the recording ends, so it is kept even
-        when the conversation's grant later moves to another key.
-        """
-        with self._lock:
-            self._owner = (conversation, conversation)
-
-    def owner_id(self, conversation: str) -> str | None:
-        """The owner id freerund holds when `conversation` owns this process's recording."""
-        with self._lock:
-            if self._owner is not None and self._owner[0] == conversation:
-                return self._owner[1]
-            return None
-
-    def is_owner_id(self, owner_id: str) -> bool:
-        """Whether `owner_id` is the id under which this process's recording was started."""
-        with self._lock:
-            return self._owner is not None and self._owner[1] == owner_id
-
-    def disown(self, conversation: str | None = None) -> str | None:
-        """Forget the owner of this process's recording: `conversation`'s, or any when None.
-
-        Returns the owner id freerund held, or None when `conversation` owned nothing.
-        """
-        with self._lock:
-            if self._owner is None or conversation not in {None, self._owner[0]}:
-                return None
-            owner_id = self._owner[1]
-            self._owner = None
-            return owner_id
+    def _is_owner(self, key: object, _: object) -> bool:
+        """Whether the owner of this process's recording answers to `key`."""
+        return self.ownership.answers_to(key)
 
     def end(self, session_id: str) -> str:
         """Forget `session_id`, and drop the grant and pending starts of its conversation.

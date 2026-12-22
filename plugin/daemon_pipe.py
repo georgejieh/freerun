@@ -128,8 +128,8 @@ def _hex_field(fields: dict[str, object], name: str, length: int) -> bytes:
 def handshake(connection: Connection, key: bytes, deadline: float) -> None:
     """Runs the plugin's side of the attach handshake; returns once freerund has proved itself.
 
-    Raises `DaemonRefused` when the peer's messages or proof are wrong or late, and `DaemonGone`
-    when the connection ends first.
+    Raises `DaemonRefused` when the peer's messages or proof are wrong, `TimeoutError` when they
+    are late, and `DaemonGone` when the connection ends first.
     """
     try:
         challenge = receive_control(connection, deadline)
@@ -147,7 +147,7 @@ def handshake(connection: Connection, key: bytes, deadline: float) -> None:
         connection.send_bytes(wire.encode(wire.Control(answer)))
         reply = receive_control(connection, deadline)
     except TimeoutError:
-        raise DaemonRefused("the endpoint did not finish the handshake in time") from None
+        raise TimeoutError("the endpoint did not finish the handshake in time") from None
     except wire.WireError as error:
         raise DaemonRefused(f"the endpoint broke the handshake: {error}") from None
     except (EOFError, OSError) as error:

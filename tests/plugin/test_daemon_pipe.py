@@ -114,10 +114,10 @@ def test_handshake_refuses_a_daemon_whose_proof_is_wrong() -> None:
         daemon_pipe.handshake(fake, KEY, deadline=float("inf"))
 
 
-def test_handshake_refuses_a_peer_that_sends_no_challenge() -> None:
+def test_handshake_times_out_on_a_peer_that_sends_no_challenge() -> None:
     fake = FakeDaemon(KEY)
     fake.outbox.clear()
-    with pytest.raises(DaemonRefused, match="in time"):
+    with pytest.raises(TimeoutError, match="in time"):
         daemon_pipe.handshake(fake, KEY, deadline=0.0)
 
 

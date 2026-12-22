@@ -11,8 +11,10 @@ from freerun.plugin.command import FreerunCommand
 from freerun.plugin.consent import CONSENT_REQUIRED, NOT_MAIN_AGENT, Consent
 from freerun.plugin.daemon import (
     DaemonClient,
+    DaemonError,
     DaemonGone,
     DaemonNotRunning,
+    DaemonRefused,
     DaemonRequestError,
     DaemonUnreachable,
 )
@@ -36,6 +38,11 @@ IDS = {"conversation_id": CONVERSATION, "session_id": SESSION}
 METADATA = {
     "v": 1, "id": 1, "ok": True, "recording_id": "0123456789abcdef", "duration_us": 25_000_000,
     "span": {"start_us": 3_000_000, "end_us": 24_990_000}, "marks": [],
+}  # fmt: skip
+STATUS = {
+    "v": 1, "id": 1, "ok": True, "recording": True, "state": "running",
+    "recording_id": "0123456789abcdef", "duration_us": 25_000_000,
+    "span": {"start_us": 3_000_000, "end_us": 24_990_000},
 }  # fmt: skip
 EVENTS = {
     "v": 1, "id": 1, "ok": True, "recording_id": "0123456789abcdef", "truncated": False,
@@ -70,7 +77,7 @@ class Fixture:
 
 
 def fixture_with(answers: dict[str, object], **settings: object) -> Fixture:
-    answers = {"metadata": METADATA, "events": EVENTS, **answers}
+    answers = {"status": STATUS, "metadata": METADATA, "events": EVENTS, **answers}
     return Fixture(FakeClient(answers), Settings(**settings), LocalTurn())
 
 
@@ -181,11 +188,47 @@ def test_a_freerund_that_cannot_be_used_is_never_called_not_recording(tool: str)
     assert "protocol 2" in result["error"]
     assert "may be recording" in result["error"]
     assert "stop hotkey" in result["error"]
+    assert "Tell the user" in result["error"]
+    assert "closing the Hermes process" in result["error"]
     command = FreerunCommand(fixture.tools, fixture.consent)
     for words in ("stop", "status"):
         shown = command(words, session_id=SESSION, platform="cli")
-        assert "not recording" not in shown
-        assert "may be recording" in shown
+        assert shown == (
+            "freerun cannot use freerund: it speaks protocol 2, and this plugin speaks 3. It may "
+            "be recording your screen, and freerun cannot tell. Press freerun's stop hotkey "
+            "(hotkey_stop, ctrl+alt+shift+x by default) to stop any recording it holds. Closing "
+            "the Hermes process that started the recording also stops it."
+        )
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (
+            DaemonUnreachable("its daemon.json could not be read: access denied"),
+            "daemon_unreachable",
+        ),
+        (DaemonRefused("the endpoint does not hold the key in daemon.json"), "daemon_refused"),
+    ],
+)
+def test_a_freerund_that_may_be_recording_gives_stop_guidance(
+    error: DaemonError, code: str
+) -> None:
+    def unusable(_: Settings, *, may_start: bool = True) -> DaemonClient:
+        raise error
+
+    fixture = fixture_with({})
+    fixture.grant()
+    fixture.tools._attach = unusable
+    result = error_of(fixture.tools.stop({}, **IDS))
+    assert result["code"] == code
+    assert "may be recording" in result["error"]
+    assert "stop hotkey" in result["error"]
+    shown = FreerunCommand(fixture.tools, fixture.consent)(
+        "stop", session_id=SESSION, platform="cli"
+    )
+    assert shown.startswith("freerun cannot use freerund: ")
+    assert "Press freerun's stop hotkey" in shown
 
 
 ENDED_STATUS = {
@@ -250,9 +293,9 @@ def test_a_watch_cut_short_by_the_end_of_the_recording_says_so() -> None:
     assert "full time" not in header
 
 
-def test_start_may_start_freerund(live: Fixture) -> None:
+def test_start_may_start_freerund_before_it_sends_the_start(live: Fixture) -> None:
     live.tools.start({}, **IDS)
-    assert live.client.may_start == [True]
+    assert live.client.may_start == [True, False]
 
 
 def test_start_records_the_screen_with_the_screen_audio_by_default(live: Fixture) -> None:
@@ -282,6 +325,20 @@ def test_an_explicit_null_target_is_refused_not_taken_for_the_screen(live: Fixtu
     result = json.loads(live.tools.start({"target": None}, **IDS))
     assert "error" in result
     assert "start" not in live.client.ops()
+
+
+@pytest.mark.parametrize("name", ["target", "audio_sources", "something_else"])
+def test_an_explicit_null_start_argument_is_refused_not_taken_for_its_default(
+    live: Fixture, name: str
+) -> None:
+    result = json.loads(live.tools.start({name: None}, **IDS))
+    assert name in result["error"]
+    assert "start" not in live.client.ops()
+
+
+def test_an_empty_audio_sources_list_starts_a_silent_recording(live: Fixture) -> None:
+    live.tools.start({"audio_sources": []}, **IDS)
+    assert live.client.args_of("start")["audio_sources"] == []
 
 
 def test_start_finds_a_window_by_title_and_records_its_app(
@@ -430,7 +487,7 @@ def test_a_read_sent_again_after_a_lost_connection_names_the_recording_it_began_
 
 def test_a_read_without_a_range_takes_the_last_10_s(live: Fixture) -> None:
     live.tools.read({"source": "live"}, **IDS)
-    assert live.client.ops()[:2] == ["metadata", "read"]
+    assert live.client.ops()[:2] == ["status", "read"]
     assert live.client.args_of("read")["start_us"] == 15_000_000
     assert "end_us" not in live.client.args_of("read")
 
@@ -438,6 +495,32 @@ def test_a_read_without_a_range_takes_the_last_10_s(live: Fixture) -> None:
 def test_a_read_without_a_range_reads_the_recording_its_start_came_from(live: Fixture) -> None:
     live.tools.read({}, **IDS)
     assert live.client.args_of("read")["recording_id"] == "0123456789abcdef"
+
+
+@pytest.mark.parametrize("args", [{}, {"start_s": 1, "end_s": 2}, {"since": "last_mark"}])
+def test_a_read_never_needs_the_recordings_metadata(live: Fixture, args: dict[str, object]) -> None:
+    live.client.answers["metadata"] = DaemonRequestError(
+        "internal", "the answer does not fit in one control message"
+    )
+    assert isinstance(live.tools.read(args, **IDS), dict)
+    assert "metadata" not in live.client.ops()
+    assert live.client.args_of("read")["recording_id"] == "0123456789abcdef"
+
+
+def test_a_read_while_nothing_records_says_so(live: Fixture) -> None:
+    live.client.answers["status"] = {"v": 1, "id": 1, "ok": True, "recording": False}
+    refused = error_of(live.tools.read({"start_s": 1, "end_s": 2}, **IDS))
+    assert refused["code"] == "not_recording"
+    assert "read" not in live.client.ops()
+
+
+def test_metadata_says_when_it_lists_only_the_newest_marks(live: Fixture) -> None:
+    live.client.answers["metadata"] = {
+        **METADATA, "marks": [{"t_us": 2_000_000, "label": "late"}], "mark_count": 40,
+    }  # fmt: skip
+    described = json.loads(live.tools.metadata({}, **IDS))
+    assert described["mark_count"] == 40
+    assert "newest 1 of 40 marks" in described["note"]
 
 
 def test_a_timeline_of_another_recording_is_left_out_with_a_note(live: Fixture) -> None:
@@ -459,7 +542,7 @@ def test_a_read_of_a_recording_that_ended_says_the_recording_changed(live: Fixtu
 
 
 def test_a_read_without_a_range_starts_no_earlier_than_the_replay_buffer(live: Fixture) -> None:
-    live.client.answers["metadata"] = {**METADATA, "duration_us": 6_000_000}
+    live.client.answers["status"] = {**STATUS, "duration_us": 6_000_000}
     live.tools.read({}, **IDS)
     assert live.client.args_of("read")["start_us"] == 3_000_000
 

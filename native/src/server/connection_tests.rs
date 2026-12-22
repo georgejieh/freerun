@@ -229,7 +229,7 @@ fn hello_reports_protocol_and_build_after_the_handshake() {
     let client = TestClient::attached();
     let hello = client.request(1, "hello", json!({}));
     assert_eq!(hello["id"], 1);
-    assert_eq!(hello["protocol"], 4);
+    assert_eq!(hello["protocol"], 5);
     assert_eq!(hello["build"], env!("CARGO_PKG_VERSION"));
 }
 
@@ -357,3 +357,6 @@ fn blob_streams_whole_and_cancel_stops_it_between_chunks() {
 
 #[path = "connection_tests/live.rs"]
 mod live;
+
+#[path = "connection_tests/answers.rs"]
+mod answers;
