@@ -8,8 +8,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::audio::AudioSource;
-use crate::capture::EndReason;
+use crate::audio::{AudioEventKind, AudioSource};
+use crate::capture::{EndReason, PauseReason};
 
 fn action(edge: ActionEdge, label: Option<String>) -> Action {
     Action {
@@ -61,7 +61,7 @@ fn spikes_close_together_collapse_into_one_burst() {
 #[test]
 fn events_merge_in_time_order_within_the_range() {
     let timeline = Timeline::new();
-    timeline.mark(300, "b".into());
+    timeline.add_reported(300, Entry::Mark("b".into()));
     timeline.capture_event(CaptureEvent {
         t_us: 200,
         kind: CaptureEventKind::Resumed,
@@ -70,8 +70,11 @@ fn events_merge_in_time_order_within_the_range() {
         t_us: 100,
         kind: AudioEventKind::Ended(AudioSource::Mic),
     }]);
-    timeline.action(250, action(ActionEdge::Start, None));
-    timeline.action(50, action(ActionEdge::End, Some("click".into())));
+    timeline.add_reported(250, Entry::Action(action(ActionEdge::Start, None)));
+    timeline.add_reported(
+        50,
+        Entry::Action(action(ActionEdge::End, Some("click".into()))),
+    );
     let state = timeline.lock();
     let names: Vec<(u64, &str)> = state
         .events_in(60, 1_000)
@@ -174,9 +177,9 @@ fn user_events_render_their_fields_and_never_a_key() {
 #[test]
 fn user_events_are_listed_in_time_order_after_the_others() {
     let timeline = Timeline::new();
-    timeline.user(300, UserEvent::Stop(StopTrigger::Hotkey));
-    timeline.user(100, UserEvent::Active);
-    timeline.mark(100, "hotkey".into());
+    timeline.add_reported(300, Entry::User(UserEvent::Stop(StopTrigger::Hotkey)));
+    timeline.add_reported(100, Entry::User(UserEvent::Active));
+    timeline.add_reported(100, Entry::Mark("hotkey".into()));
     let names: Vec<(u64, &str)> = timeline
         .lock()
         .events_in(0, 1_000)
@@ -196,9 +199,12 @@ fn agent_pauses_render_their_duration_and_whether_they_gave_up() {
         duration_us,
         gave_up,
     };
-    timeline.agent_paused(900, pause(10_000_000, true), None);
-    timeline.agent_paused(300, pause(1_200_000, false), Some("click".into()));
-    timeline.cursor_taken(300, None);
+    timeline.add_reported(900, Entry::AgentPaused(pause(10_000_000, true), None));
+    timeline.add_reported(
+        300,
+        Entry::AgentPaused(pause(1_200_000, false), Some("click".into())),
+    );
+    timeline.add_reported(300, Entry::CursorTaken(None));
     let events: Vec<Value> = timeline
         .lock()
         .events_in(0, 1_000)
@@ -220,9 +226,9 @@ fn agent_pauses_render_their_duration_and_whether_they_gave_up() {
 #[test]
 fn cursor_taken_events_are_counted_and_listed_in_time_order() {
     let timeline = Timeline::new();
-    timeline.cursor_taken(500, None);
-    timeline.cursor_taken(200, Some("key".into()));
-    timeline.action(200, action(ActionEdge::Start, None));
+    timeline.add_reported(500, Entry::CursorTaken(None));
+    timeline.add_reported(200, Entry::CursorTaken(Some("key".into())));
+    timeline.add_reported(200, Entry::Action(action(ActionEdge::Start, None)));
     let state = timeline.lock();
     assert_eq!(state.cursor_taken_count(), 2);
     let names: Vec<(u64, &str)> = state
@@ -340,4 +346,16 @@ fn capture_ends_once_and_the_first_end_stands() {
         ended,
         [(500, CaptureEventKind::Ended(EndReason::TargetClosed))]
     );
+}
+
+#[test]
+fn a_request_entry_is_refused_once_the_timeline_has_ended() {
+    let timeline = Timeline::new();
+    assert_eq!(timeline.add(100, Entry::Mark("before".into())), Ok(()));
+    assert_eq!(timeline.end(400), 400);
+    assert_eq!(timeline.add(300, Entry::Mark("late".into())), Err(400));
+    assert_eq!(timeline.end_capture(500, EndReason::TargetClosed), 400);
+    let state = timeline.lock();
+    assert_eq!(state.marks().count(), 1);
+    assert_eq!(state.capture_ended_us(), None);
 }

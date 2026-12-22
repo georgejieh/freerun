@@ -291,22 +291,19 @@ fn a_request_that_names_another_recording_is_refused() {
 #[test]
 fn an_ended_recording_takes_no_marks_events_or_watches_and_no_source_is_live() {
     let client = recording();
-    std::thread::sleep(Duration::from_millis(200));
     let recording = client.daemon.live().current().unwrap();
+    assert_eq!(
+        client.request(30, "mark", json!({"label": "early"}))["ok"],
+        true
+    );
+    // The requests below follow the capture end at once, without waiting for the recording's
+    // threads to stop.
     recording
         .timeline
         .capture_event(crate::capture::CaptureEvent {
             t_us: recording.clock.now_us(),
             kind: crate::capture::CaptureEventKind::Ended(crate::capture::EndReason::TargetClosed),
         });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while recording.ended_us().is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "the recording did not end with its capture"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
     let status = client.request(1, "status", json!({}));
     assert_eq!(status["state"], "ended");
     assert_eq!(

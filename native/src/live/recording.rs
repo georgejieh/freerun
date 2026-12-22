@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -20,7 +20,7 @@ use crate::scale::Size;
 use crate::screen::{ScreenArea, ScreenTransform};
 use crate::server::handshake::{random_bytes, to_hex};
 use crate::server::response::{ErrorCode, Failure};
-use crate::timeline::{CaptureState, Timeline};
+use crate::timeline::{CaptureState, Timeline, TimelineState};
 
 /// What a recording captures, fixed when it starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,8 +129,6 @@ pub struct Recording {
     pub workers: DecodeWorkers,
     /// Who started it, as the `start` request named them; only they may stop it by owner.
     pub owner: Option<String>,
-    /// When it ended, on its clock: when it was stopped, or when capture ended by itself.
-    ended_us: OnceLock<u64>,
     media: Mutex<Option<Box<dyn LiveMedia>>>,
     /// Held while the recording's threads stop, so every stop returns only once they have.
     stopping: Mutex<()>,
@@ -173,7 +171,6 @@ impl Recording {
             pcm: parts.pcm,
             workers: parts.workers,
             owner: None,
-            ended_us: OnceLock::new(),
             media: Mutex::new(Some(parts.media)),
             stopping: Mutex::new(()),
             has_stopped: AtomicBool::new(false),
@@ -217,23 +214,25 @@ impl Recording {
             .and_then(|media| media.take_commands())
     }
 
-    /// The time on the recording's clock now, or the time it ended once it has.
+    /// The time on the recording's clock now, or the time it ended once it has. Not to be
+    /// called while holding the timeline's lock.
     pub fn now_us(&self) -> u64 {
-        self.ended_us
-            .get()
-            .copied()
-            .unwrap_or_else(|| self.clock.now_us())
+        self.ended_us().unwrap_or_else(|| self.clock.now_us())
     }
 
-    /// When the recording ended, once it has.
+    /// When the recording ended, once it has, as its timeline holds it. Not to be called while
+    /// holding the timeline's lock.
     pub fn ended_us(&self) -> Option<u64> {
-        self.ended_us.get().copied()
+        self.timeline.lock().ended_us()
     }
 
-    /// Stops capture, audio and the controls. The hot tier, audio and timeline stay readable up
-    /// to the time of the stop.
+    /// Ends the recording now, unless it ended before, then stops capture, audio and the
+    /// controls. The end is set first, so capture that stops during the stop is never taken
+    /// for capture that failed. The hot tier, audio and timeline stay readable up to the end.
     pub fn stop(&self) -> Result<(), String> {
-        self.end_at(self.clock.now_us())
+        // The first end stands; a stop after capture ended keeps the time capture ended.
+        self.timeline.end(self.clock.now_us());
+        self.stop_threads()
     }
 
     /// Whether its threads have stopped: capture, audio, the encoder and the controls.
@@ -241,13 +240,9 @@ impl Recording {
         self.has_stopped.load(Ordering::Acquire)
     }
 
-    /// Ends the recording at `t_us`, unless it ended before: reads end there, and capture,
-    /// audio and the controls stop. Returns once they have, also when another end is stopping
-    /// them.
-    fn end_at(&self, t_us: u64) -> Result<(), String> {
-        // The first end stands; a stop after capture ended keeps the time capture ended.
-        let _ = self.ended_us.set(t_us);
-        self.timeline.notify();
+    /// Stops capture, audio and the controls. Returns once they have, also when another end
+    /// is stopping them.
+    fn stop_threads(&self) -> Result<(), String> {
         let _stopping = self.stopping.lock().unwrap_or_else(PoisonError::into_inner);
         let media = self
             .media
@@ -317,19 +312,22 @@ impl Recording {
             .map(|media| media.controls_status())
             .unwrap_or_default();
         drop(media);
-        let (state, cursor_taken) = {
+        let (state, cursor_taken, ended_us, audio_sources) = {
             let timeline = self.timeline.lock();
-            (timeline.capture_state(), timeline.cursor_taken_count())
+            (
+                timeline.capture_state(),
+                timeline.cursor_taken_count(),
+                timeline.ended_us(),
+                self.audio_states(&timeline),
+            )
         };
+        // A stop ends the timeline before it stops the threads, so an ended timeline whose
+        // capture did not end was stopped.
         let (state_name, reason) = match state {
+            CaptureState::Ended(reason) => ("ended", Some(reason.as_str())),
+            _ if ended_us.is_some() => ("stopped", None),
             CaptureState::Running => ("running", None),
             CaptureState::Paused(reason) => ("paused", Some(reason.as_str())),
-            CaptureState::Ended(reason) => ("ended", Some(reason.as_str())),
-        };
-        let state_name = match state {
-            _ if self.is_running() => state_name,
-            CaptureState::Ended(_) => state_name,
-            _ => "stopped",
         };
         let (ring_bytes, in_flight_bytes) = {
             let ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
@@ -340,11 +338,11 @@ impl Recording {
             "recording": true,
             "state": state_name,
             "reason": reason,
-            "duration_us": self.now_us(),
+            "duration_us": ended_us.unwrap_or_else(|| self.clock.now_us()),
             "span": span_json(self.video_span()),
             "encoder": encoder.as_ref().map(encoder_json),
             "decoder": decoder,
-            "audio_sources": self.audio_states(),
+            "audio_sources": audio_sources,
             "dropped_frames": dropped,
             "cursor_taken": cursor_taken,
             "owner": self.owner,
@@ -359,7 +357,7 @@ impl Recording {
     /// marks, oldest first, and `mark_count` counts every mark.
     pub fn metadata(&self) -> Map<String, Value> {
         let span = self.video_span();
-        let (marks, mark_count) = {
+        let (marks, mark_count, ended_us) = {
             let timeline = self.timeline.lock();
             let mark_count = timeline.marks().len();
             let marks: Vec<Value> = timeline
@@ -367,12 +365,12 @@ impl Recording {
                 .skip(mark_count.saturating_sub(MAX_METADATA_MARKS))
                 .map(|(t_us, label)| json!({"t_us": t_us, "label": label}))
                 .collect();
-            (marks, mark_count)
+            (marks, mark_count, timeline.ended_us())
         };
         let mut fields = self.identity();
         fields.extend(object(json!({
             "started_unix_ms": self.started_unix_ms,
-            "duration_us": self.now_us(),
+            "duration_us": ended_us.unwrap_or_else(|| self.clock.now_us()),
             "span": span_json(span),
             "source_size": size_json(self.info.source_size),
             "has_audio": !self.pcm.is_empty(),
@@ -401,11 +399,10 @@ impl Recording {
         }))
     }
 
-    /// Each audio source and whether it is `live`, `lost` or `ended`, from its newest event.
-    /// Once the recording has ended, no source is live.
-    fn audio_states(&self) -> Vec<Value> {
-        let has_ended = self.ended_us().is_some();
-        let timeline = self.timeline.lock();
+    /// Each audio source and whether it is `live`, `lost` or `ended`, from its newest event on
+    /// `timeline`. Once the recording has ended, no source is live.
+    fn audio_states(&self, timeline: &TimelineState) -> Vec<Value> {
+        let has_ended = timeline.ended_us().is_some();
         self.info
             .audio_sources
             .iter()
@@ -432,50 +429,42 @@ impl Recording {
     }
 }
 
-/// Waits until the capture of `recording` ends by itself, as when its window closes or its
-/// encoder fails, then ends the whole recording at the time capture ended, so audio and the
-/// controls stop with it. Returns once the recording has ended or is gone.
+/// Waits until the recording ends, then stops its threads, so audio and the controls stop with
+/// capture when capture ends by itself, as when its window closes or its encoder fails. A
+/// capture thread that finishes without reporting an end ends the recording with
+/// `capture_failed`. Returns once the threads have stopped or the recording is gone.
 pub fn end_with_capture(recording: Weak<Recording>) {
     loop {
         let Some(held) = recording.upgrade() else {
             return;
         };
-        if held.ended_us().is_some() {
-            return;
-        }
         let timeline = Arc::clone(&held.timeline);
         drop(held);
-        let mut capture_ended_us = None;
-        let has_ended = || {
-            recording
-                .upgrade()
-                .is_none_or(|held| held.ended_us().is_some())
-        };
+        let mut has_ended = false;
         timeline.wait(
             Instant::now() + CAPTURE_END_CHECK,
             None,
-            has_ended,
+            || recording.strong_count() == 0,
             |state| {
-                capture_ended_us = state.capture_ended_us();
-                capture_ended_us.is_some()
+                has_ended = state.ended_us().is_some();
+                has_ended
             },
         );
         let Some(held) = recording.upgrade() else {
             return;
         };
         // Capture reports its end before its thread finishes, so a thread that finished without
-        // a report stopped unexpectedly, and the recording ends now. A stop sets `ended_us`
-        // before it stops capture, so it is never taken for one.
-        let capture_ended_us = capture_ended_us.or_else(|| {
-            (held.capture_finished() && held.ended_us().is_none()).then(|| {
-                held.timeline
-                    .end_capture(held.clock.now_us(), EndReason::CaptureFailed)
-            })
-        });
-        if let Some(t_us) = capture_ended_us {
-            // Nobody waits for this end; a failure to stop leaves the recording ended all the
+        // a report stopped unexpectedly. A stop ends the timeline before it stops capture, and
+        // `end_capture` adds nothing to an ended timeline, so a stop is never taken for one.
+        if !has_ended && held.capture_finished() {
+            held.timeline
+                .end_capture(held.clock.now_us(), EndReason::CaptureFailed);
+            has_ended = true;
+        }
+        if has_ended {
+            // Nobody waits for this stop; a failure to stop leaves the recording ended all the
             // same.
-            let _ = held.end_at(t_us);
+            let _ = held.stop_threads();
             return;
         }
     }

@@ -14,7 +14,7 @@ use super::recording::Recording;
 use crate::exclusion::ExcludedApps;
 use crate::hotkey::Hotkey;
 use crate::server::response::{ErrorCode, Failure};
-use crate::timeline::{HotkeyAction, StopTrigger, UserEvent};
+use crate::timeline::{Entry, HotkeyAction, StopTrigger, UserEvent};
 
 /// The label of a mark set with the mark hotkey.
 pub const HOTKEY_MARK_LABEL: &str = "hotkey";
@@ -140,7 +140,9 @@ pub struct StopSlot {
     pub last_user_stop: Arc<Mutex<Option<UserStop>>>,
 }
 
-/// Runs the controls of `recording` until its input thread ends or the user stops it.
+/// Runs the controls of `recording` until its input thread ends or the user stops it. Input
+/// from before the recording's end is kept even when it arrives after the end; input at or
+/// after the end is dropped.
 pub fn run(commands: Receiver<UserCommand>, recording: Weak<Recording>, slot: StopSlot) {
     for command in commands {
         let Some(recording) = recording.upgrade() else {
@@ -148,13 +150,18 @@ pub fn run(commands: Receiver<UserCommand>, recording: Weak<Recording>, slot: St
         };
         let timeline = &recording.timeline;
         match command {
-            UserCommand::Mark { t_us } => timeline.mark(t_us, HOTKEY_MARK_LABEL.into()),
-            UserCommand::Active { t_us } => timeline.user(t_us, UserEvent::Active),
+            UserCommand::Mark { t_us } => {
+                timeline.add_reported(t_us, Entry::Mark(HOTKEY_MARK_LABEL.into()));
+            }
+            UserCommand::Active { t_us } => {
+                timeline.add_reported(t_us, Entry::User(UserEvent::Active));
+            }
             UserCommand::HotkeyFailed { action, keys, t_us } => {
-                timeline.user(t_us, UserEvent::HotkeyFailed { action, keys });
+                let event = UserEvent::HotkeyFailed { action, keys };
+                timeline.add_reported(t_us, Entry::User(event));
             }
             UserCommand::Stop { trigger, t_us } => {
-                timeline.user(t_us, UserEvent::Stop(trigger));
+                timeline.add_reported(t_us, Entry::User(UserEvent::Stop(trigger)));
                 stop(&recording, trigger, &slot);
                 return;
             }

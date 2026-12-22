@@ -820,3 +820,5 @@ fn a_stop_returns_only_once_an_end_already_under_way_has_stopped_everything() {
     stopping.join().unwrap().unwrap();
     assert!(recording.has_stopped());
 }
+
+mod ending;

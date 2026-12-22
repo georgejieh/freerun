@@ -20,7 +20,7 @@ use crate::server::Daemon;
 use crate::server::connection::{BlobStream, Outgoing};
 use crate::server::response::{ErrorCode, Failure, Outcome};
 use crate::server::stop::{Pending, StopSignal};
-use crate::timeline::Action;
+use crate::timeline::{Action, Entry};
 
 /// Most bytes of events one `events` response carries, below the 64 KiB control limit.
 pub const MAX_EVENTS_BYTES: usize = 48 * 1024;
@@ -83,41 +83,39 @@ impl Session {
             parse_event(fields)?
         };
         let recording = self.recording(fields)?;
-        if let Some(ended_us) = recording.ended_us() {
-            return Err(Failure::new(
+        let ended = |ended_us: u64| {
+            Failure::new(
                 ErrorCode::RecordingEnded,
                 format!(
                     "recording {} ended at {ended_us} us; its timeline takes nothing more",
                     recording.id
                 ),
-            ));
+            )
+        };
+        if let Some(ended_us) = recording.ended_us() {
+            return Err(ended(ended_us));
         }
         let t_us = event_time(&recording, &args)?;
         let label = args.label.clone();
-        let timeline = &recording.timeline;
-        let kind = match args.entry {
-            EventEntry::Mark => {
-                timeline.mark(t_us, label.clone().unwrap_or_default());
-                None
-            }
+        let (entry, kind) = match args.entry {
+            EventEntry::Mark => (Entry::Mark(label.clone().unwrap_or_default()), None),
             EventEntry::Action(edge, delivery) => {
                 let action = Action {
                     edge,
                     label: label.clone(),
                     delivery,
                 };
-                timeline.action(t_us, action);
-                Some(edge.name())
+                (Entry::Action(action), Some(edge.name()))
             }
-            EventEntry::CursorTaken => {
-                timeline.cursor_taken(t_us, label.clone());
-                Some("cursor_taken")
-            }
-            EventEntry::AgentPaused(pause) => {
-                timeline.agent_paused(t_us, pause, label.clone());
-                Some("agent_paused")
-            }
+            EventEntry::CursorTaken => (Entry::CursorTaken(label.clone()), Some("cursor_taken")),
+            EventEntry::AgentPaused(pause) => (
+                Entry::AgentPaused(pause, label.clone()),
+                Some("agent_paused"),
+            ),
         };
+        // An ended recording refuses before the time is checked. The timeline checks again
+        // under the lock it adds the entry under, so an end set in between refuses it too.
+        recording.timeline.add(t_us, entry).map_err(ended)?;
         let mut answer = object(json!({
             "recording_id": recording.id,
             "t_us": t_us,

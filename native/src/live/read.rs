@@ -176,7 +176,7 @@ pub fn watch(
             || cancel.signal.is_stopped(),
             |state| {
                 event = state.first_activity_from(start_us);
-                event.is_some() || recording.ended_us().is_some()
+                event.is_some() || state.ended_us().is_some()
             },
         );
         if end == WaitEnd::Done
@@ -292,7 +292,7 @@ fn wait_for_media(
         |state| {
             let now_us = recording.clock.now_us();
             let is_past_end = now_us >= end_us;
-            if recording.ended_us().is_some() {
+            if state.ended_us().is_some() {
                 return true;
             }
             let has_video = state.newest_unit_us().is_some_and(|t_us| t_us >= end_us)
