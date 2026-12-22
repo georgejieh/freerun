@@ -8,8 +8,9 @@ While a recording runs, freerund reports how long ago the user last used the key
 
 The `pre_tool_call` hook holds such an action until the user has been idle for `IDLE_MS`,
 checking every `POLL_S`, for at most `MAX_WAIT_S`. When the user is still active then, it blocks
-the call with a message that tells the model so. Each wait goes on the recording's timeline as
-`agent_paused`, from when it began, with how long it lasted and whether it gave up.
+the call with a message that tells the model so. Each wait goes on the timeline of the recording
+it began in as `agent_paused`, from when it began, with how long it lasted and whether it gave
+up. When another recording runs by then, the wait ends and goes on no timeline.
 `freerun_act_and_watch` waits the same way before its action starts, and its inner computer_use
 call is not held a second time.
 
@@ -99,26 +100,33 @@ class ForegroundPause:
             return None
         if not self._consent.approved(conversation_id, session_id):
             return None
-        idle_ms = self._idle_ms()
-        if idle_ms is None or idle_ms >= IDLE_MS:
+        first = self._idle()
+        if first is None or first[0] >= IDLE_MS:
             return None
+        recording_id = first[1]
         started = self._clock()
         deadline = started + MAX_WAIT_S
         gave_up = True
         while (now := self._clock()) < deadline:
             self._sleep(min(POLL_S, deadline - now))
-            idle_ms = self._idle_ms()
-            if idle_ms is None or idle_ms >= IDLE_MS:
+            idle = self._idle()
+            if idle is None or idle[1] != recording_id:
+                return None
+            if idle[0] >= IDLE_MS:
                 gave_up = False
                 break
         waited_s = self._clock() - started
-        self._put_pause(round(waited_s * 1_000_000), gave_up=gave_up, label=action_label(args))
+        label = action_label(args)
+        self._put_pause(recording_id, round(waited_s * 1_000_000), gave_up=gave_up, label=label)
         if not gave_up:
             return None
         return USER_ACTIVE.format(action=args.get("action"), seconds=waited_s)
 
-    def _idle_ms(self) -> int | None:
-        """How long the user has been idle, or None when no recording watches their input."""
+    def _idle(self) -> tuple[int, str] | None:
+        """How long the user has been idle and the recording that watches their input.
+
+        None when no running or paused recording watches it.
+        """
         try:
             status = self._live.request("status", {}, HOOK_TIMEOUT_S)
         except FAILURES:
@@ -127,19 +135,25 @@ class ForegroundPause:
             return None
         if status.get("state") not in {"running", "paused"}:
             return None
-        idle_ms = status.get("user_idle_ms")
+        idle_ms, recording_id = status.get("user_idle_ms"), status.get("recording_id")
         if not isinstance(idle_ms, int) or isinstance(idle_ms, bool):
             return None
-        return idle_ms
+        if not isinstance(recording_id, str) or not recording_id:
+            return None
+        return idle_ms, recording_id
 
-    def _put_pause(self, waited_us: int, *, gave_up: bool, label: str) -> None:
-        """Put the wait on the timeline, from when it began; a failure only loses the event."""
+    def _put_pause(self, recording_id: str, waited_us: int, *, gave_up: bool, label: str) -> None:
+        """Put the wait on the timeline of `recording_id`, from when it began.
+
+        A failure, such as another recording running by then, only loses the event.
+        """
         fields = {
             "kind": "agent_paused",
             "ago_us": waited_us,
             "duration_us": waited_us,
             "gave_up": gave_up,
             "label": label,
+            "recording_id": recording_id,
         }
         try:
             self._live.request("event", fields, HOOK_TIMEOUT_S)

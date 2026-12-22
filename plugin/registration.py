@@ -54,6 +54,7 @@ def register(ctx: object) -> None:
     ctx.register_hook("pre_approval_request", consent.on_pre_approval_request)
     ctx.register_hook("post_approval_response", consent.on_post_approval_response)
     ctx.register_hook("on_tool_start", consent.on_tool_start)
+    ctx.register_hook("on_tool_start", acting.on_tool_start)
     ctx.register_hook("post_tool_call", consent.on_post_tool_call)
     ctx.register_hook("post_tool_call", acting.on_post_tool_call)
     ctx.register_hook("post_tool_call", guard.on_post_tool_call)

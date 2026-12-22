@@ -370,12 +370,11 @@ class LiveTools:
             request = parse_live_read(args, self._settings, self._routes.route_for(session_id))
         except ValueError as error:
             return error_result(str(error))
-        if request.needs_start:
-            try:
-                metadata = self.request("metadata", {}, CONTROL_TIMEOUT_S)
-                request = with_default_start(request, metadata)
-            except FAILURES as error:
-                return daemon_failure(error, "read")
+        try:
+            metadata = self.request("metadata", {}, CONTROL_TIMEOUT_S)
+            request = pinned(request, metadata)
+        except FAILURES as error:
+            return daemon_failure(error, "read")
         reader = self._consent.conversation_of(conversation_id, session_id)
         return self.read_result("read", request, session_id, READ_TIMEOUT_S, reader=reader)
 
@@ -610,7 +609,8 @@ class LiveTools:
     ) -> LiveRead:
         """A `read` or `watch`, cancellable through `on_agent_loop_stopped` while it runs.
 
-        A read, which changes nothing, is sent once more when the connection ends.
+        A read, which changes nothing, is sent once more when the connection ends. It names the
+        recording it began with, so the second try never returns another recording's media.
         """
         attempts = 2 if op == "read" else 1
         with self._client_in_use() as client:
@@ -658,22 +658,25 @@ class LiveTools:
         return events, []
 
 
-def with_default_start(request: LiveRequest, metadata: object) -> LiveRequest:
-    """`request` starting `DEFAULT_SPAN_US` before now, or where the replay buffer starts.
+def pinned(request: LiveRequest, metadata: object) -> LiveRequest:
+    """`request` naming the recording `metadata` describes, with a start when it has none.
 
-    It names the recording `metadata` describes, so freerund refuses it with
-    `recording_changed` once another recording runs.
+    freerund refuses a read that names a recording with `recording_changed` once another
+    recording runs, so a read never returns media of a recording it did not begin with. A
+    request without a start, neither `start_s` nor `since`, starts `DEFAULT_SPAN_US` before
+    now, or where the replay buffer starts.
     """
     if not isinstance(metadata, dict):
         raise DaemonError("freerund answered `metadata` with a blob")
-    now_us = metadata.get("duration_us")
-    span = metadata.get("span") if isinstance(metadata.get("span"), dict) else {}
-    held_from_us = span.get("start_us", 0)
-    if not isinstance(now_us, int) or not isinstance(held_from_us, int):
-        raise DaemonError("freerund's `metadata` answer has no recording time")
-    start_us = max(held_from_us, now_us - DEFAULT_SPAN_US, 0)
-    fields = {**request.fields, "start_us": start_us}
     recording_id = metadata.get("recording_id")
-    if isinstance(recording_id, str) and recording_id:
-        fields["recording_id"] = recording_id
+    if not isinstance(recording_id, str) or not recording_id:
+        raise DaemonError("freerund's `metadata` answer names no recording")
+    fields = {**request.fields, "recording_id": recording_id}
+    if request.needs_start:
+        now_us = metadata.get("duration_us")
+        span = metadata.get("span") if isinstance(metadata.get("span"), dict) else {}
+        held_from_us = span.get("start_us", 0)
+        if not isinstance(now_us, int) or not isinstance(held_from_us, int):
+            raise DaemonError("freerund's `metadata` answer has no recording time")
+        fields["start_us"] = max(held_from_us, now_us - DEFAULT_SPAN_US, 0)
     return dataclasses.replace(request, fields=fields, needs_start=False)

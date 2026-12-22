@@ -11,6 +11,7 @@ from freerun.plugin.command import FreerunCommand
 from freerun.plugin.consent import CONSENT_REQUIRED, NOT_MAIN_AGENT, Consent
 from freerun.plugin.daemon import (
     DaemonClient,
+    DaemonGone,
     DaemonNotRunning,
     DaemonRequestError,
     DaemonUnreachable,
@@ -386,6 +387,7 @@ def test_a_read_range_in_seconds_reaches_freerund_in_microseconds(live: Fixture)
         "fps": 4.0,
         "max_frames": 50,
         "skip_unchanged": True,
+        "recording_id": "0123456789abcdef",
     }
 
 
@@ -393,7 +395,25 @@ def test_a_read_since_the_last_mark_sends_since(live: Fixture) -> None:
     live.tools.read({"since": "last_mark", "end_s": 9}, **IDS)
     args = live.client.args_of("read")
     assert (args["since"], args["end_us"]) == ("last_mark", 9_000_000)
+    assert args["recording_id"] == "0123456789abcdef"
     assert "start_us" not in args
+
+
+def test_a_read_sent_again_after_a_lost_connection_names_the_recording_it_began_with(
+    live: Fixture,
+) -> None:
+    sent: list[dict[str, object]] = []
+
+    def lost_then_another_recording(args: dict[str, object]) -> object:
+        sent.append(args)
+        if len(sent) == 1:
+            return DaemonGone("freerund closed the connection")
+        return DaemonRequestError("recording_changed", "another recording runs now")
+
+    live.client.answers["read"] = lost_then_another_recording
+    result = error_of(live.tools.read({"start_s": 1, "end_s": 2}, **IDS))
+    assert result["code"] == "recording_changed"
+    assert [args["recording_id"] for args in sent] == ["0123456789abcdef"] * 2
 
 
 def test_a_read_without_a_range_takes_the_last_10_s(live: Fixture) -> None:
