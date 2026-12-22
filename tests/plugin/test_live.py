@@ -251,6 +251,29 @@ def test_a_read_without_a_range_takes_the_last_10_s(live: Fixture) -> None:
     assert "end_us" not in live.client.args_of("read")
 
 
+def test_a_read_without_a_range_reads_the_recording_its_start_came_from(live: Fixture) -> None:
+    live.tools.read({}, **IDS)
+    assert live.client.args_of("read")["recording_id"] == "0123456789abcdef"
+
+
+def test_a_timeline_of_another_recording_is_left_out_with_a_note(live: Fixture) -> None:
+    live.client.answers["events"] = DaemonRequestError(
+        "recording_changed", "recording 0123456789abcdef has ended; recording ab runs now"
+    )
+    header = header_of(live.tools.read({"start_s": 1, "end_s": 2}, **IDS))
+    assert "The timeline could not be read: recording_changed" in header
+    assert "Marks:" not in header
+
+
+def test_a_read_of_a_recording_that_ended_says_the_recording_changed(live: Fixture) -> None:
+    live.client.answers["read"] = DaemonRequestError(
+        "recording_changed", "recording 0123456789abcdef has ended; recording ab runs now"
+    )
+    refused = error_of(live.tools.read({}, **IDS))
+    assert refused["code"] == "recording_changed"
+    assert refused["error"].startswith("The recording changed while freerun read it:")
+
+
 def test_a_read_without_a_range_starts_no_earlier_than_the_replay_buffer(live: Fixture) -> None:
     live.client.answers["metadata"] = {**METADATA, "duration_us": 6_000_000}
     live.tools.read({}, **IDS)
@@ -292,7 +315,11 @@ def test_a_read_returns_the_header_frames_and_clip_untouched(live: Fixture) -> N
     urls = [part["image_url"]["url"] for part in content[2:6:2]]
     assert urls == [JPEG_DATA_URL_PREFIX + jpeg_b64(0), JPEG_DATA_URL_PREFIX + jpeg_b64(1)]
     assert content[-1] == {"type": "input_audio", "input_audio": {"data": WAV, "format": "wav"}}
-    assert live.client.args_of("events") == {"start_us": 1_000_000, "end_us": 2_000_001}
+    assert live.client.args_of("events") == {
+        "start_us": 1_000_000,
+        "end_us": 2_000_001,
+        "recording_id": "0123456789abcdef",
+    }
 
 
 def test_a_route_without_audio_asks_for_no_clip_and_says_so() -> None:
@@ -410,7 +437,7 @@ def test_live_metadata_reports_seconds_and_the_timeline(live: Fixture) -> None:
     assert report["duration_s"] == 25.0
     assert report["span"] == {"start_s": 3.0, "end_s": 24.99}
     assert "Marks: 'go' at 1.10 s." in report["timeline"]
-    assert live.client.args_of("events") == {"start_us": 0}
+    assert live.client.args_of("events") == {"start_us": 0, "recording_id": "0123456789abcdef"}
 
 
 def test_a_video_file_path_goes_to_the_file_tools_without_consent(tmp_path: Path) -> None:

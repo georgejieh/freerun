@@ -131,7 +131,7 @@ impl Session {
             "start" => self.start(fields),
             "stop" => self.stop(fields),
             "mark" | "event" => self.mark(fields, op),
-            "metadata" => self.metadata(),
+            "metadata" => self.metadata(fields),
             "events" => self.events(fields),
             "cancel" => self.cancel(fields),
             "read" | "watch" => match self.read(id, op, fields, key) {

@@ -204,7 +204,7 @@ fn hello_reports_protocol_and_build_after_the_handshake() {
     let client = TestClient::attached();
     let hello = client.request(1, "hello", json!({}));
     assert_eq!(hello["id"], 1);
-    assert_eq!(hello["protocol"], 2);
+    assert_eq!(hello["protocol"], 3);
     assert_eq!(hello["build"], env!("CARGO_PKG_VERSION"));
 }
 

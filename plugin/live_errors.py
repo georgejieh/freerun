@@ -83,6 +83,11 @@ def request_error_message(error: DaemonRequestError, op: str) -> str:
         ),
         "cancelled": "The {op} was cancelled before it returned anything.",
         "capture_failed": "Capture could not start: {message}",
+        "recording_changed": (
+            "The recording changed while freerun {verb} it: {message}. Call freerun_status to see "
+            "the recording that runs now."
+        ),
         "consent_required": CONSENT_REQUIRED,
     }
-    return templates.get(error.code, "{message}").format(message=message, op=op)
+    verb = "read" if op in READ_OPS else "used"
+    return templates.get(error.code, "{message}").format(message=message, op=op, verb=verb)

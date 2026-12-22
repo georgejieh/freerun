@@ -389,7 +389,7 @@ def test_protocol_version_mismatch_restarts_the_daemon(daemons: Daemons) -> None
         client = daemons.attach()
         old.join(WAIT_S)
     assert ops == ["hello", "shutdown"]
-    assert client.request("hello", timeout_s=WAIT_S)["protocol"] == 2
+    assert client.request("hello", timeout_s=WAIT_S)["protocol"] == 3
     assert client.daemon_pid != os.getpid()
 
 

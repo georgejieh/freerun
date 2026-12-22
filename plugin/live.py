@@ -327,7 +327,8 @@ class LiveTools:
             described = report(self.request("metadata", {}, CONTROL_TIMEOUT_S))
         except FAILURES as error:
             return daemon_failure(error, "metadata")
-        events, notes = self._events(0, None)
+        recording_id = described.get("recording_id")
+        events, notes = self._events(0, None, recording_id if isinstance(recording_id, str) else "")
         return json.dumps(
             {"source": "live", **described, "timeline": [*notes, *timeline_lines(events)]}
         )
@@ -474,7 +475,7 @@ class LiveTools:
             return daemon_failure(error, op)
         if not request.has_frames:
             read = dataclasses.replace(read, frames=())
-        events, timeline_notes = self._events(read.start_us, read.end_us)
+        events, timeline_notes = self._events(read.start_us, read.end_us, read.recording_id)
         shared = [SHARED_NOTE] if read.owner is not None and read.owner != reader else []
         return live_envelope(
             read,
@@ -510,13 +511,20 @@ class LiveTools:
         raise DaemonGone("freerund closed the connection")
 
     def _events(
-        self, start_us: int, end_us: int | None
+        self, start_us: int, end_us: int | None, recording_id: str
     ) -> tuple[tuple[TimelineEvent, ...], list[str]]:
-        """The timeline's events from `start_us` to `end_us`, and a note when not all came."""
+        """The events from `start_us` to `end_us`, and a note when not all came.
+
+        They are the events of recording `recording_id` when it is given: freerund answers
+        `recording_changed` when another recording runs by then, so the events of one recording
+        never come with the frames of another.
+        """
         fields: dict[str, object] = {"start_us": start_us}
         if end_us is not None:
             # The range of `events` ends before `end_us`; one more includes an event at the end.
             fields["end_us"] = end_us + 1
+        if recording_id:
+            fields["recording_id"] = recording_id
         try:
             answer = self.request("events", fields, CONTROL_TIMEOUT_S)
             if not isinstance(answer, dict):
@@ -531,7 +539,11 @@ class LiveTools:
 
 
 def with_default_start(request: LiveRequest, metadata: object) -> LiveRequest:
-    """`request` starting `DEFAULT_SPAN_US` before now, or where the replay buffer starts."""
+    """`request` starting `DEFAULT_SPAN_US` before now, or where the replay buffer starts.
+
+    It names the recording `metadata` describes, so freerund refuses it with
+    `recording_changed` once another recording runs.
+    """
     if not isinstance(metadata, dict):
         raise DaemonError("freerund answered `metadata` with a blob")
     now_us = metadata.get("duration_us")
@@ -541,4 +553,7 @@ def with_default_start(request: LiveRequest, metadata: object) -> LiveRequest:
         raise DaemonError("freerund's `metadata` answer has no recording time")
     start_us = max(held_from_us, now_us - DEFAULT_SPAN_US, 0)
     fields = {**request.fields, "start_us": start_us}
+    recording_id = metadata.get("recording_id")
+    if isinstance(recording_id, str) and recording_id:
+        fields["recording_id"] = recording_id
     return dataclasses.replace(request, fields=fields, needs_start=False)

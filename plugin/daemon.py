@@ -44,7 +44,7 @@ __all__ = [
     "PendingRequest",
 ]
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 IDEMPOTENT_OPS = frozenset({"hello", "status", "metadata", "read", "events"})
 # Non-idempotent ops that carry a `request_key` the daemon deduplicates.
 DEDUPLICATED_OPS = frozenset({"start", "stop", "mark", "event", "watch", "overlay", "shutdown"})

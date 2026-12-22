@@ -267,6 +267,27 @@ fn the_owner_is_reported_and_only_the_owner_stops_by_owner() {
     assert_eq!(client.request(9, "status", json!({}))["recording"], false);
 }
 
+#[test]
+fn a_request_that_names_another_recording_is_refused() {
+    let client = recording();
+    let id = client.request(1, "status", json!({}))["recording_id"].clone();
+    assert_eq!(client.request(2, "stop", json!({}))["ok"], true);
+    let next = client.request(3, "start", json!({"target": "test_pattern"}));
+    assert_eq!(next["ok"], true, "{next:?}");
+    let old = json!({"recording_id": id, "kind": "action_end", "start_us": 0, "fps": 1});
+    for (index, op) in ["mark", "event", "metadata", "events", "read", "watch"]
+        .into_iter()
+        .enumerate()
+    {
+        let answer = client.request(10 + index as u32, op, old.clone());
+        assert_eq!(error_code(&answer), "recording_changed", "{op}: {answer:?}");
+    }
+    let current = json!({"recording_id": next["recording_id"], "label": "here"});
+    assert_eq!(client.request(20, "mark", current)["ok"], true);
+    let bad = client.request(21, "mark", json!({"recording_id": 7}));
+    assert_eq!(error_code(&bad), "bad_request");
+}
+
 /// Asks `client` for `status` until the recording has stopped.
 fn wait_until_stopped(client: &TestClient) {
     let deadline = Instant::now() + Duration::from_secs(5);
