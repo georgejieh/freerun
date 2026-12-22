@@ -235,6 +235,8 @@ impl LiveMedia for WindowsMedia {
         self.controls.status(self.recorder.capture_counters())
     }
 
+    /// Tells capture and audio to stop before waiting for either, so neither runs on while the
+    /// other stops, and hides the indicator only once both have stopped.
     fn stop(self: Box<Self>) -> Result<(), String> {
         let WindowsMedia {
             recorder,
@@ -242,10 +244,15 @@ impl LiveMedia for WindowsMedia {
             controls,
             ..
         } = *self;
-        controls.stop();
+        recorder.signal_stop();
+        if let Some(audio) = &audio {
+            audio.signal_stop();
+        }
+        let stopped = recorder.stop().map_err(|error| error.to_string());
         if let Some(audio) = audio {
             audio.stop();
         }
-        recorder.stop().map_err(|error| error.to_string())
+        controls.stop();
+        stopped
     }
 }

@@ -68,7 +68,7 @@ impl Session {
         let recording = self.daemon.live().stop(owner.as_deref())?;
         Ok(object(json!({
             "recording_id": recording.id,
-            "duration_us": recording.clock.now_us(),
+            "duration_us": recording.now_us(),
         })))
     }
 

@@ -88,7 +88,7 @@ pub fn read(
     args: &ReadArgs,
     mut cancel: Cancel<'_>,
 ) -> Result<ReadOutput, Failure> {
-    let now_us = recording.clock.now_us();
+    let now_us = recording.now_us();
     let start_us = match args.start {
         ReadStart::At(start_us) => start_us,
         ReadStart::LastMark => recording
@@ -129,6 +129,7 @@ pub fn read(
     if end_us > now_us {
         wait_for_media(recording, &mut covered, &sources, &mut cancel);
     }
+    end_at_recording_end(recording, &mut covered)?;
     collect(recording, covered, &args.frames, &sources, cancel)
 }
 
@@ -140,7 +141,13 @@ pub fn watch(
     mut cancel: Cancel<'_>,
 ) -> Result<ReadOutput, Failure> {
     let sources = audio_rings(recording, &args.frames)?;
-    let start_us = recording.clock.now_us();
+    if let Some(ended_us) = recording.ended_us() {
+        return Err(Failure::new(
+            ErrorCode::NotRecording,
+            format!("the recording ended at {ended_us} us; there is nothing left to watch"),
+        ));
+    }
+    let start_us = recording.now_us();
     let mut covered = Covered {
         start_us,
         end_us: start_us + args.duration_us,
@@ -158,7 +165,7 @@ pub fn watch(
             || cancel.signal.is_stopped(),
             |state| {
                 event = state.first_activity_from(start_us);
-                event.is_some()
+                event.is_some() || recording.ended_us().is_some()
             },
         );
         if end == WaitEnd::Done
@@ -173,17 +180,42 @@ pub fn watch(
         wait_for_media(recording, &mut covered, &sources, &mut cancel);
     } else {
         cancel.end_phase();
-        covered.end_us = covered.end_us.min(recording.clock.now_us());
+        covered.end_us = covered
+            .end_us
+            .min(recording.now_us())
+            .max(covered.start_us + 1);
     }
     if cancel.was_cancelled {
         ended_by = "cancelled";
     }
     covered.extra.insert("ended_by".into(), json!(ended_by));
+    end_at_recording_end(recording, &mut covered)?;
     collect(recording, covered, &args.frames, &sources, cancel)
 }
 
 fn out_of_range(message: impl Into<String>) -> Failure {
     Failure::new(ErrorCode::OutOfRange, message)
+}
+
+/// Cuts the range at the recording's end, once it has ended, so no media captured after the
+/// stop, or after capture ended, is read.
+fn end_at_recording_end(recording: &Recording, covered: &mut Covered) -> Result<(), Failure> {
+    let Some(ended_us) = recording.ended_us() else {
+        return Ok(());
+    };
+    if covered.end_us <= ended_us {
+        return Ok(());
+    }
+    if covered.start_us >= ended_us {
+        return Err(out_of_range(format!(
+            "the recording ended at {ended_us} us, before the start of the range"
+        )));
+    }
+    covered.end_us = ended_us;
+    covered.notes.push(format!(
+        "the recording ended at {ended_us} us, before the end of the range"
+    ));
+    Ok(())
 }
 
 /// The rings a read's clip mixes: every source the recording captures, or those asked for.
@@ -218,9 +250,10 @@ fn instant_at(recording: &Recording, t_us: u64) -> Instant {
 }
 
 /// Waits until the media of the range's end has arrived: a frame at or after the end, or the
-/// end passing while capture is paused, ended or stopped; and audio up to the end in every
-/// ring, or the end passing by `AUDIO_LATE_US`. The wait ends at the latest `LATE_GRACE_US`
-/// after the end, or on a cancel, which cuts the range at the time of the cancel.
+/// end passing while capture is paused or ended; and audio up to the end in every ring, or the
+/// end passing by `AUDIO_LATE_US`. The wait ends when the recording ends, at the latest
+/// `LATE_GRACE_US` after the end, or on a cancel, which cuts the range at the time of the
+/// cancel.
 fn wait_for_media(
     recording: &Recording,
     covered: &mut Covered,
@@ -244,9 +277,11 @@ fn wait_for_media(
         |state| {
             let now_us = recording.clock.now_us();
             let is_past_end = now_us >= end_us;
+            if recording.ended_us().is_some() {
+                return true;
+            }
             let has_video = state.newest_unit_us().is_some_and(|t_us| t_us >= end_us)
-                || (is_past_end
-                    && (state.capture_state() != CaptureState::Running || !recording.is_running()));
+                || (is_past_end && state.capture_state() != CaptureState::Running);
             let has_audio = now_us >= end_us + AUDIO_LATE_US
                 || sources.iter().all(|ring| {
                     let ring = ring.lock().unwrap_or_else(PoisonError::into_inner);
@@ -264,9 +299,7 @@ fn wait_for_media(
             LATE_GRACE_US / 1_000_000
         )),
         WaitEnd::Stopped => {
-            covered.end_us = end_us
-                .min(recording.clock.now_us())
-                .max(covered.start_us + 1);
+            covered.end_us = end_us.min(recording.now_us()).max(covered.start_us + 1);
             cancel.end_phase();
         }
     }

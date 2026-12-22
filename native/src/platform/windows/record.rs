@@ -235,6 +235,11 @@ impl Recorder {
         self.capture.is_finished()
     }
 
+    /// Asks capture to stop taking pictures, without waiting for it.
+    pub fn signal_stop(&self) {
+        self.capture.signal_stop();
+    }
+
     /// Stops capture, then the encoder once it has returned the frames it holds.
     pub fn stop(self) -> Result<(), RecordError> {
         let sink = self.capture.stop()?;

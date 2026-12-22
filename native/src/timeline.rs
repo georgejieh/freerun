@@ -77,6 +77,14 @@ impl TimelineState {
         newest.unwrap_or(CaptureState::Running)
     }
 
+    /// When capture ended for good, if it has.
+    pub fn capture_ended_us(&self) -> Option<u64> {
+        self.capture
+            .iter()
+            .find(|event| matches!(event.kind, CaptureEventKind::Ended(_)))
+            .map(|event| event.t_us)
+    }
+
     /// The newest mark, if any.
     pub fn last_mark(&self) -> Option<&(u64, String)> {
         self.marks.back()

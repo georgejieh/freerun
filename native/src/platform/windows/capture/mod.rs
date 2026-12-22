@@ -325,6 +325,11 @@ impl<S: FrameSink + Send + 'static> Capture<S> {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
+    /// Asks the capture thread to stop taking pictures, without waiting for it.
+    pub fn signal_stop(&self) {
+        self.stop.stop();
+    }
+
     /// Stops capture and returns the sink.
     pub fn stop(mut self) -> Result<S, CaptureError> {
         self.stop.stop();
