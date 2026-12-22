@@ -259,6 +259,34 @@ def test_a_status_that_fails_once_while_the_user_is_active_keeps_the_wait_going(
     assert event["gave_up"] is False
 
 
+def test_a_slow_freerund_cannot_stretch_the_wait_past_its_cap() -> None:
+    fixture = approved([0])
+    asked = fixture.client.request
+    timeouts: list[float] = []
+
+    def slow(
+        op: str,
+        args: dict[str, object] | None = None,
+        *,
+        timeout_s: float,
+        may_start: bool = True,
+        connection: object = None,
+    ) -> object:
+        if op == "status":
+            timeouts.append(timeout_s)
+            fixture.clock.now += min(timeout_s, 1.0)
+            if timeout_s < 1.0:
+                raise TimeoutError("freerund did not answer in time")
+        return asked(op, args, timeout_s=timeout_s, may_start=may_start, connection=connection)
+
+    fixture.client.request = slow  # type: ignore[method-assign]
+    blocked = fixture.check(FOREGROUND)
+    assert isinstance(blocked, dict)
+    assert blocked["action"] == "block"
+    assert fixture.clock.now - 100.0 <= MAX_WAIT_S + 1e-9
+    assert all(timeout_s > 0 for timeout_s in timeouts)
+
+
 def test_a_status_without_a_recording_id_holds_the_action() -> None:
     fixture = approved([0])
     fixture.recording_ids = [""]
