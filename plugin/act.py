@@ -1,11 +1,12 @@
 """Agent actions on the live recording's timeline.
 
 `freerun_act_and_watch` runs one computer_use action and returns what the screen did from the
-moment it started; a foreground action first waits while the user is active. The
-`post_tool_call` hook puts the computer_use actions the model runs itself on the timeline as
-well, and the `pre_llm_call` hook tells the model the screen is being recorded and to prefer a
-direct tool to the screen. Each action on the timeline carries its delivery, and one delivered
-in the foreground adds a `cursor_taken` event.
+moment it started; a foreground action first waits while the user is active. An action goes on
+the timeline only once it has run, at the time it began, and every request about it names the
+recording it began on. The `post_tool_call` hook puts the computer_use actions the model runs
+itself on the timeline as well, and the `pre_llm_call` hook tells the model the screen is being
+recorded and to prefer a direct tool to the screen. Each action on the timeline carries its
+delivery, and one delivered in the foreground adds a `cursor_taken` event.
 
 freerun_act_and_watch does not check that computer_use's target is the recorded window. Its
 inner call passes the task, session and conversation ids and a fresh call id, but not the turn
@@ -14,7 +15,6 @@ relies on the offer check for scoping. After a successful action the read can st
 tool then returns the action's text with the error.
 """
 
-import contextlib
 import contextvars
 import dataclasses
 import json
@@ -24,7 +24,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from .consent import Consent
-from .daemon import DaemonError
+from .daemon import DaemonError, DaemonRequestError
 from .handlers import error_result
 from .live import CONTROL_TIMEOUT_S, FAILURES, READ_TIMEOUT_S, LiveTools
 from .live_errors import daemon_failure, tool_error
@@ -323,8 +323,8 @@ class Acting:
     ) -> dict[str, object] | str:
         """Run the action through `tool` with the caller's `ids`, once the user is idle.
 
-        Its start and end go on the timeline around the call, and the read of what followed is
-        returned.
+        The recording's clock is read before the call, and the action goes on the timeline at
+        that time once it has run; the read of what followed is returned.
         """
         session_id = str(ids["session_id"] or "")
         conversation_id = str(ids["conversation_id"] or "")
@@ -333,10 +333,8 @@ class Acting:
         )
         if held is not None:
             return tool_error(held, "user_active")
-        label = action_label(request.action)
-        asked = delivery_of(request.action, None)
         try:
-            start = self._event("action_start", label, asked.fields(), CONTROL_TIMEOUT_S)
+            start = self._now(CONTROL_TIMEOUT_S)
         except FAILURES as error:
             return daemon_failure(error, "act")
         token = _dispatching.set(True)
@@ -362,17 +360,20 @@ class Acting:
     ) -> dict[str, object] | str:
         """The tool result once computer_use returned `result` for the action begun at `start`.
 
-        The action's end goes on the timeline, then the read of what followed is returned.
+        `start` holds the recording's id and its time when the action began. An action that was
+        refused, denied or failed returns its result and leaves the timeline alone. Otherwise its
+        start and end go on the timeline, then the read of what followed is returned.
         """
         label = action_label(request.action)
         payload = action_payload(result)
         delivery = delivery_of(request.action, payload)
         if is_failure(payload):
-            with contextlib.suppress(*FAILURES):
-                self._event("action_end", f"{label} failed", delivery.fields(), CONTROL_TIMEOUT_S)
             return result
+        recording = {"recording_id": start["recording_id"]}
         try:
-            end = self._event("action_end", label, delivery.fields(), CONTROL_TIMEOUT_S)
+            fields = {**delivery.fields(), **recording}
+            self._event("action_start", label, {**fields, "t_us": start["t_us"]}, CONTROL_TIMEOUT_S)
+            end = self._event("action_end", label, fields, CONTROL_TIMEOUT_S)
             if delivery.takes_cursor:
                 self._take_cursor(session_id, start, label, CONTROL_TIMEOUT_S)
         except FAILURES as error:
@@ -380,6 +381,7 @@ class Acting:
         start_us, end_us = int(start["t_us"]), int(end["t_us"])
         fields = {
             **request.watch.fields,
+            **recording,
             "start_us": start_us,
             "end_us": max(start_us + request.duration_us, end_us + SETTLE_US),
         }
@@ -427,6 +429,9 @@ class Acting:
             start = self._event(
                 "action_start", label, {**fields, "ago_us": ago_us}, HOOK_TIMEOUT_S, may_start=False
             )
+            recording = start.get("recording_id")
+            if isinstance(recording, str):
+                fields = {**fields, "recording_id": recording}
             self._event("action_end", label, fields, HOOK_TIMEOUT_S, may_start=False)
             if delivery.takes_cursor:
                 self._take_cursor(session_id, start, label, HOOK_TIMEOUT_S, may_start=False)
@@ -460,6 +465,16 @@ class Acting:
             return False
         return status.get("state") in {"running", "paused"}
 
+    def _now(self, timeout_s: float) -> dict[str, object]:
+        """The running recording's id and its clock now, as `recording_id` and `t_us`."""
+        status = self._live.request("status", {}, timeout_s)
+        if not isinstance(status, dict) or status.get("recording") is not True:
+            raise DaemonRequestError("not_recording", "no recording is running")
+        recording_id, now_us = status.get("recording_id"), status.get("duration_us")
+        if not isinstance(recording_id, str) or not isinstance(now_us, int):
+            raise DaemonError(f"freerund's status gives no recording time: {status!r}")
+        return {"recording_id": recording_id, "t_us": now_us}
+
     def _event(
         self,
         kind: str,
@@ -486,8 +501,14 @@ class Acting:
         *,
         may_start: bool = True,
     ) -> None:
-        """Add `cursor_taken` at the action's start and count it for the session."""
-        self._event("cursor_taken", label, {"t_us": start["t_us"]}, timeout_s, may_start=may_start)
+        """Add `cursor_taken` at the action's start and count it for the session.
+
+        It names the recording the action's start went on, when `start` gives it.
+        """
+        fields = {"t_us": start["t_us"]}
+        if isinstance(start.get("recording_id"), str):
+            fields["recording_id"] = start["recording_id"]
+        self._event("cursor_taken", label, fields, timeout_s, may_start=may_start)
         self._live.count_cursor_taken(session_id, str(start.get("recording_id", "")))
 
 

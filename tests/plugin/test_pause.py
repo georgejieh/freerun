@@ -65,7 +65,7 @@ class Fixture:
         idle = self.idle_ms.pop(0) if len(self.idle_ms) > 1 else self.idle_ms[0]
         answer: dict[str, object] = {"v": 1, "id": 1, "ok": True, "recording": self.recording}
         if self.recording:
-            answer["state"] = "running"
+            answer.update(state="running", recording_id="ab", duration_us=1_000)
         if idle is not None:
             answer["user_idle_ms"] = idle
         return answer

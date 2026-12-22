@@ -182,35 +182,58 @@ def test_the_frames_go_on_past_an_action_that_outlasts_the_seconds(acting: Fixtu
     assert read["end_us"] == NOW_US + 3_000_000 + SETTLE_US
 
 
-def test_act_and_watch_records_start_then_dispatches_then_records_end(acting: Fixture) -> None:
+def test_act_and_watch_reads_the_clock_then_acts_then_puts_the_action_on_the_timeline(
+    acting: Fixture,
+) -> None:
+    acting.action_us = 300_000
     acting.acting.act_and_watch({"action": "key", "keys": "ctrl+s", "seconds": 1}, **IDS)
     [(_, _, requests_before)] = acting.dispatched
     assert requests_before == 1
-    assert acting.client.ops() == ["event", "event", "read", "events"]
+    assert acting.client.ops() == ["status", "event", "event", "read", "events"]
     start, end = acting.events()
     assert (start["kind"], end["kind"]) == ("action_start", "action_end")
+    assert start["t_us"] == NOW_US
+    assert "t_us" not in end
     assert start["label"] == end["label"] == "computer_use key ctrl+s"
     assert start["delivery"] == end["delivery"] == "background"
+
+
+def test_every_request_of_an_action_names_the_recording_it_began_on(acting: Fixture) -> None:
+    action = {"action": "click", "element": 2, "delivery_mode": "foreground"}
+    acting.computer_use_result = json.dumps({"ok": True, "delivery_mode": "foreground"})
+    acting.acting.act_and_watch(action, **IDS)
+    named = [args for op, args in acting.client.requests if op != "status"]
+    assert [args.get("recording_id") for args in named] == [RECORDING_ID] * len(named)
+
+
+def test_an_action_whose_recording_ended_returns_its_result_with_the_change(
+    acting: Fixture,
+) -> None:
+    acting.client.answers["event"] = DaemonRequestError(
+        "recording_changed", f"recording {RECORDING_ID} has ended; recording ab runs now"
+    )
+    result = json.loads(acting.acting.act_and_watch({"action": "click", "element": 1}, **IDS))
+    assert result["computer_use"] == CLICKED
+    assert result["code"] == "recording_changed"
+    assert "read" not in acting.client.ops()
 
 
 def test_a_denied_action_returns_its_denial_and_no_frames(acting: Fixture) -> None:
     acting.computer_use_result = DENIED
     result = acting.acting.act_and_watch({"action": "click", "coordinate": [5, 6]}, **IDS)
     assert result == DENIED
-    assert acting.client.ops() == ["event", "event"]
-    assert acting.events()[1]["label"] == "computer_use click at (5, 6) failed"
+    assert acting.client.ops() == ["status"]
 
 
 def test_a_failed_action_returns_its_error_and_no_frames(acting: Fixture) -> None:
     acting.computer_use_result = json.dumps({"ok": False, "action": "type", "code": "x"})
     result = acting.acting.act_and_watch({"action": "type", "text": "secret"}, **IDS)
     assert result == acting.computer_use_result
-    assert "read" not in acting.client.ops()
-    assert all("secret" not in str(event) for event in acting.events())
+    assert acting.client.ops() == ["status"]
 
 
 def test_act_and_watch_without_a_recording_says_to_start_one(acting: Fixture) -> None:
-    acting.client.answers["event"] = DaemonRequestError("not_recording", "no recording")
+    acting.client.answers["status"] = {"v": 1, "id": 1, "ok": True, "recording": False}
     result = json.loads(acting.acting.act_and_watch({"action": "click", "element": 1}, **IDS))
     assert result == {"error": NOT_RECORDING, "code": "not_recording"}
     assert "freerun_start" in result["error"]
@@ -252,7 +275,7 @@ def test_a_foreground_action_takes_the_cursor_and_status_counts_it(acting: Fixtu
     start, end, taken = acting.events()
     assert start["delivery"] == end["delivery"] == "foreground"
     assert taken == {"kind": "cursor_taken", "label": "computer_use click element 2",
-                     "t_us": NOW_US}  # fmt: skip
+                     "t_us": NOW_US, "recording_id": RECORDING_ID}  # fmt: skip
     status = json.loads(acting.live.status({}, **HOOK_IDS))
     assert status["cursor_taken_in_session"] == 1
     other = json.loads(acting.live.status({}, conversation_id=CONVERSATION, session_id="s2"))
@@ -273,7 +296,8 @@ def test_a_direct_call_starts_its_action_its_duration_before_now(acting: Fixture
                      "delivery": "background", "bring_to_front": False,
                      "ago_us": 250_000}  # fmt: skip
     assert end == {"kind": "action_end", "label": "computer_use click element 3",
-                   "delivery": "background", "bring_to_front": False}  # fmt: skip
+                   "delivery": "background", "bring_to_front": False,
+                   "recording_id": RECORDING_ID}  # fmt: skip
 
 
 def test_a_direct_foreground_call_adds_cursor_taken_at_its_start(acting: Fixture) -> None:
@@ -370,10 +394,7 @@ def test_a_block_from_another_plugin_reaches_the_model_and_reads_no_frames(
     result = act({"action": "click", "element": 1}, **IDS)
     assert json.loads(result) == {"error": "clicks are off today"}
     assert ran == []
-    assert [op for op, _ in client.requests] == ["event", "event"]
-    start, end = (args for op, args in client.requests if op == "event")
-    assert (start["kind"], end["kind"]) == ("action_start", "action_end")
-    assert end["label"] == "computer_use click element 1 failed"
+    assert [op for op, _ in client.requests] == ["status"]
 
 
 ADDRESS_BAR_PAGE = json.dumps({
@@ -424,9 +445,7 @@ def test_a_screen_search_through_act_and_watch_is_a_failed_action_with_no_frames
     assert "web_search tool" in message
     assert evaluated == [search]
     assert [name for name, _, _ in fake_ctx.called] == ["freerun_act_and_watch", "computer_use"]
-    assert client.ops() == ["event", "event"]
-    end = [args for op, args in client.requests if op == "event"][-1]
-    assert end["label"] == "computer_use type failed"
+    assert client.ops() == ["status"]
 
 
 def test_an_allowed_action_through_act_and_watch_is_evaluated_once_and_runs(
