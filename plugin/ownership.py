@@ -7,6 +7,11 @@ The start's answer commits it with the recording id and the connection, replacin
 record, since freerund runs one recording at a time; a refusal drops the reservation and leaves
 the held record as it was. A grant that moves from a session id to a conversation id while the
 record exists adds the new key, so the record never depends on what the consent cache keeps.
+
+A recording also stops without this process: by the stop hotkey, two Esc presses, or `/freerun
+stop` in another Hermes process. An answer to a request sent while the record is held that names
+no recording, or another one, shows that the record's recording is gone and drops the record, so
+a record never stands for a later recording, even one of the same owner.
 """
 
 import threading
@@ -77,11 +82,16 @@ class Ownership:
             records = (self._live(), self._pending)
             return any(record is not None and key in record.keys for record in records)
 
-    def owner_id_for(self, key: str) -> str | None:
-        """The owner id of the held record when it answers to `key`, else None."""
+    def record_for(self, key: str) -> Record | None:
+        """The held record when it answers to `key`, else None."""
         with self._lock:
             held = self._live()
-            return held.owner_id if held is not None and key in held.keys else None
+            return held if held is not None and key in held.keys else None
+
+    def held(self) -> Record | None:
+        """The held record, to pass to `observed` with the answer to a request sent now."""
+        with self._lock:
+            return self._live()
 
     def is_held(self) -> bool:
         """Whether a record is held, so its connection holds a recording and must stay open."""
@@ -97,12 +107,18 @@ class Ownership:
             self._held = None
             return held
 
-    def stopped(self, recording_id: object) -> None:
-        """Drop the held record when a stop's answer names its recording."""
+    def observed(self, record: Record | None, recording_id: object) -> bool:
+        """Drop `record` when an answer shows its recording is gone; whether it was dropped.
+
+        `record` is what `held` returned before the request was sent, so the answer was made
+        after its recording started. `recording_id` is the recording freerund holds by that
+        answer, or None when it holds none. A record already replaced or dropped is left alone.
+        """
         with self._lock:
-            held = self._live()
-            if held is not None and recording_id is not None and held.recording_id == recording_id:
-                self._held = None
+            if record is None or self._held is not record or record.recording_id == recording_id:
+                return False
+            self._held = None
+            return True
 
     def _live(self) -> Record | None:
         """The held record, dropped once its connection has ended; the caller holds the lock."""

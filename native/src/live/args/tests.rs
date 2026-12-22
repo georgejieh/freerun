@@ -225,3 +225,23 @@ fn start_and_stop_take_an_owner_of_bounded_text() {
         assert!(parse_start(&fields(refused)).is_err());
     }
 }
+
+#[test]
+fn a_stop_takes_a_recording_id_of_non_empty_text() {
+    assert_eq!(parse_recording_id(&Map::new()).unwrap(), None);
+    let named = parse_recording_id(&fields(json!({"recording_id": "0123"}))).unwrap();
+    assert_eq!(named.as_deref(), Some("0123"));
+    for refused in [
+        json!({"recording_id": null}),
+        json!({"recording_id": ""}),
+        json!({"recording_id": 7}),
+    ] {
+        assert_eq!(
+            parse_recording_id(&fields(refused.clone()))
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest,
+            "{refused}"
+        );
+    }
+}

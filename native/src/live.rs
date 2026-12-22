@@ -225,9 +225,20 @@ impl Live {
     }
 
     /// Stops the running recording, or one whose capture ended, and forgets it. Reads that
-    /// hold it finish with what it holds. With an `owner`, only a recording that owner started is stopped; any other
-    /// answers `not_owner` and keeps running.
+    /// hold it finish with what it holds. With an `owner`, only a recording that owner started
+    /// is stopped; any other answers `not_owner` and keeps running.
     pub fn stop(&self, owner: Option<&str>) -> Result<Arc<Recording>, Failure> {
+        self.stop_named(owner, None)
+    }
+
+    /// `stop`, and with a `recording_id`, only that recording: any other answers
+    /// `recording_changed` and keeps running, even one of the same owner, so a client that
+    /// stops a recording it started never stops a later one.
+    pub fn stop_named(
+        &self,
+        owner: Option<&str>,
+        recording_id: Option<&str>,
+    ) -> Result<Arc<Recording>, Failure> {
         let mut held = self
             .recording
             .lock()
@@ -235,6 +246,17 @@ impl Live {
         let running = held
             .as_ref()
             .ok_or_else(|| Failure::new(ErrorCode::NotRecording, "no recording is running"))?;
+        if let Some(recording_id) = recording_id
+            && running.id != recording_id
+        {
+            return Err(Failure::new(
+                ErrorCode::RecordingChanged,
+                format!(
+                    "recording {recording_id} has ended; recording {} runs now",
+                    running.id
+                ),
+            ));
+        }
         if let Some(owner) = owner
             && !running.is_owned_by(owner)
         {

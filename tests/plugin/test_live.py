@@ -380,6 +380,15 @@ def test_start_passes_the_hotkeys_double_esc_and_excluded_apps_settings() -> Non
     assert args["excluded_apps"] == ["keepassxc.exe"]
 
 
+def test_excluded_apps_too_long_for_one_start_are_refused_before_freerund() -> None:
+    wide = [f"{index:02}{chr(0x1D11E) * 249}.exe" for index in range(64)]
+    refused = Fixture(FakeClient({}), Settings.from_mapping({"excluded_apps": wide}), LocalTurn())
+    refused.grant()
+    result = error_of(refused.tools.start({}, **IDS))
+    assert result["code"] == "invalid_setting"
+    assert refused.attached == []
+
+
 def test_an_invalid_privacy_setting_keeps_every_start_from_reaching_freerund() -> None:
     refused = Fixture(
         FakeClient({}),

@@ -48,7 +48,7 @@ __all__ = [
     "PendingRequest",
 ]
 
-PROTOCOL_VERSION = 6
+PROTOCOL_VERSION = 7
 IDEMPOTENT_OPS = frozenset({"hello", "status", "metadata", "read", "events"})
 # Non-idempotent ops that carry a `request_key` the daemon deduplicates.
 DEDUPLICATED_OPS = frozenset({"start", "stop", "mark", "event", "watch", "overlay", "shutdown"})
@@ -59,8 +59,12 @@ RECONNECT_BUDGET_S = 2.0
 ATTACH_BUDGET_S = 10.0
 HANDSHAKE_TIMEOUT_S = 2.0
 SPAWN_ATTEMPTS = 3
-# How often the reader thread wakes to see whether the client is closing.
-READER_WAKE_S = 0.25
+# How often the reader thread wakes to see whether the connection is closing.
+READER_WAKE_S = 0.05
+# How long `Channel.close` waits for the reader to close the pipe handle.
+CLOSE_WAIT_S = 2.0
+# How long a `cancel` or `release` may take to be written.
+SEND_BUDGET_S = 2.0
 
 
 class DaemonUnsupported(DaemonError):  # noqa: N818 (the name says what happened)
@@ -166,13 +170,16 @@ class _Waiter:
 class Channel:
     """One authenticated connection: the send lock, the waiters by id and the reader thread.
 
-    freerund stops the recording a connection started when that connection ends.
+    freerund stops the recording a connection started when that connection ends. `close`
+    returns only once the pipe handle is closed, so nothing uses a closed connection after it.
     """
 
     def __init__(self, connection: Connection, info: DaemonInfo) -> None:
         self.info = info
         self._connection = connection
         self._send_lock = threading.Lock()
+        # Guards the fields below; a response is delivered under it, so a connection that is
+        # closing delivers nothing more.
         self._lock = threading.Lock()
         self._waiters: dict[int, _Waiter] = {}
         self._gone: DaemonGone | None = None
@@ -192,8 +199,16 @@ class Channel:
         with self._lock:
             return request_id in self._waiters
 
-    def send(self, request_id: int, fields: dict[str, object], waiter: _Waiter | None) -> None:
-        """Sends a request, registering `waiter` for its response first."""
+    def send(
+        self, request_id: int, fields: dict[str, object], waiter: _Waiter | None, deadline: float
+    ) -> None:
+        """Sends a request by `deadline`, registering `waiter` for its response first.
+
+        Raises `TimeoutError` when another request's write holds the connection until the
+        deadline, which sends nothing, or when freerund does not take the request by then. A
+        request it did not take may be partly written, so the connection is closed.
+        """
+        op = fields.get("op")
         message = wire.encode(wire.Control(fields))
         with self._lock:
             if self._gone is not None:
@@ -202,12 +217,28 @@ class Channel:
                 raise DaemonGone("freerun closed the connection to freerund")
             if waiter is not None:
                 self._waiters[request_id] = waiter
+        if not self._send_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            self.forget(request_id)
+            raise TimeoutError(f"freerun could not send `{op}` in time: another request held it")
         try:
-            with self._send_lock:
-                self._connection.send_bytes(message)
+            self._connection.send_bytes_by(message, deadline)
+        except TimeoutError:
+            self.forget(request_id)
+            is_stuck = True
         except (EOFError, OSError) as error:
             self.forget(request_id)
+            if self._is_closing:
+                raise DaemonGone("freerun closed the connection to freerund") from None
             raise DaemonGone(f"the connection to freerund ended: {error}") from None
+        else:
+            is_stuck = False
+        finally:
+            self._send_lock.release()
+        if is_stuck:
+            if self._is_closing:
+                raise DaemonGone("freerun closed the connection to freerund")
+            self.close()
+            raise TimeoutError(f"freerund did not take `{op}` in time")
 
     def forget(self, request_id: int) -> None:
         """Stops waiting for request `request_id`; a late response is dropped."""
@@ -215,11 +246,35 @@ class Channel:
             self._waiters.pop(request_id, None)
 
     def close(self) -> None:
-        """Takes no more requests and asks the reader to close the connection when it wakes.
+        """Takes no more requests, fails the pending ones and closes the pipe handle.
 
-        The waiters still pending then get `DaemonGone`.
+        Returns once the reader has closed the handle: it wakes within `READER_WAKE_S`. The
+        waiters still pending get `DaemonGone` at once, and no response is delivered after.
         """
-        self._is_closing = True
+        self._retire(DaemonGone("freerun closed the connection to freerund"), is_closing=True)
+        if threading.current_thread() is self._reader:
+            return
+        self._reader.join(CLOSE_WAIT_S)
+        if self._reader.is_alive():
+            logger.warning("freerun: the reader of a closed connection did not stop; closing it")
+            with contextlib.suppress(OSError):
+                self._connection.close()
+
+    def _retire(self, gone: DaemonGone, *, is_closing: bool) -> bool:
+        """Ends the connection for requests: `gone` for every waiter and every later send.
+
+        Returns whether this call ended it.
+        """
+        with self._lock:
+            if self._gone is not None:
+                return False
+            self._is_closing = self._is_closing or is_closing
+            self._gone = gone
+            waiters, self._waiters = self._waiters, {}
+            for waiter in waiters.values():
+                waiter.error = gone
+                waiter.done.set()
+        return True
 
     def _read_loop(self) -> None:
         assembler = wire.BlobAssembler()
@@ -238,41 +293,33 @@ class Channel:
             if not daemon_pipe.is_disconnect(error):
                 gone = DaemonGone(f"the connection to freerund failed: {error}")
         finally:
-            if self._is_closing:
-                gone = DaemonGone("freerun closed the connection to freerund")
             self._end(gone)
 
     def _deliver(self, output: wire.Control | wire.Blob | wire.BlobError) -> None:
         with self._lock:
             waiter = self._waiters.pop(output.id, None)
-        if waiter is None:
-            return
-        if isinstance(output, wire.BlobError):
-            waiter.error = DaemonRequestError(output.code, output.message)
-        elif isinstance(output, wire.Blob):
-            waiter.result = output
-        elif output.fields.get("ok") is True:
-            waiter.result = output.fields
-        else:
-            error = output.fields.get("error")
-            fields = error if isinstance(error, dict) else {}
-            waiter.error = DaemonRequestError(
-                str(fields.get("code", "internal")), str(fields.get("message", ""))
-            )
-        waiter.done.set()
+            if waiter is None:
+                return
+            if isinstance(output, wire.BlobError):
+                waiter.error = DaemonRequestError(output.code, output.message)
+            elif isinstance(output, wire.Blob):
+                waiter.result = output
+            elif output.fields.get("ok") is True:
+                waiter.result = output.fields
+            else:
+                error = output.fields.get("error")
+                fields = error if isinstance(error, dict) else {}
+                waiter.error = DaemonRequestError(
+                    str(fields.get("code", "internal")), str(fields.get("message", ""))
+                )
+            waiter.done.set()
 
     def _end(self, gone: DaemonGone) -> None:
-        if not self._is_closing:
+        if self._retire(gone, is_closing=False):
             logger.warning(
                 "freerun: %s; freerund stops a recording this process started on the connection",
                 gone,
             )
-        with self._lock:
-            self._gone = gone
-            waiters, self._waiters = self._waiters, {}
-        for waiter in waiters.values():
-            waiter.error = gone
-            waiter.done.set()
         with contextlib.suppress(OSError):
             self._connection.close()
 
@@ -301,7 +348,7 @@ class PendingRequest:
         if not self.waiter.done.wait(max(0.0, self.deadline - time.monotonic())):
             self._channel.forget(self.id)
             if self.op in CANCELLABLE_OPS:
-                with contextlib.suppress(DaemonError):
+                with contextlib.suppress(DaemonError, TimeoutError):
                     self._client.send_cancel(self._channel, self.id)
             raise TimeoutError(f"freerund did not answer `{self.op}` in time")
         if self.waiter.error is not None:
@@ -374,7 +421,7 @@ class DaemonClient:
         if op in DEDUPLICATED_OPS:
             fields["request_key"] = f"{self._token}-{next(self._keys)}"
         pending = PendingRequest(self, channel, op, request_id, deadline)
-        channel.send(request_id, fields, pending.waiter)
+        channel.send(request_id, fields, pending.waiter, deadline)
         return pending
 
     def request(
@@ -418,7 +465,8 @@ class DaemonClient:
         """Sends `cancel` for `request_id` on `channel` without waiting for the answer."""
         cancel_id = self._next_id(channel)
         fields: dict[str, object] = {"v": 1, "id": cancel_id, "op": "cancel"}
-        channel.send(cancel_id, {**fields, "request_id": request_id}, None)
+        deadline = time.monotonic() + SEND_BUDGET_S
+        channel.send(cancel_id, {**fields, "request_id": request_id}, None, deadline)
 
     def release(self) -> None:
         """Tells the daemon this client is done and closes the connection."""
@@ -431,7 +479,8 @@ class DaemonClient:
         deadline = time.monotonic() + RECONNECT_BUDGET_S
         pending = PendingRequest(self, channel, "release", request_id, deadline)
         try:
-            channel.send(request_id, {"v": 1, "id": request_id, "op": "release"}, pending.waiter)
+            fields: dict[str, object] = {"v": 1, "id": request_id, "op": "release"}
+            channel.send(request_id, fields, pending.waiter, deadline)
             pending.wait()
         except (DaemonError, TimeoutError) as error:
             logger.debug("freerund release: %s", error)

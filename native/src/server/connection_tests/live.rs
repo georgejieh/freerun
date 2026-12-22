@@ -7,7 +7,11 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 
 use super::{TestClient, error_code};
+use crate::live::args::StartArgs;
+use crate::live::pattern::PatternBackend;
+use crate::live::recording::{Backend, Recording};
 use crate::server::DaemonEvent;
+use crate::server::response::Failure;
 use crate::wire::{Blob, BlobAssembler, Output, decode};
 
 /// A client attached to a daemon that records the test pattern with `system` audio.
@@ -302,6 +306,25 @@ fn a_request_that_names_another_recording_is_refused() {
 }
 
 #[test]
+fn a_stop_that_names_an_ended_recording_leaves_the_running_one() {
+    let client = TestClient::attached();
+    let owned = json!({"target": "test_pattern", "owner": "conversation-a"});
+    let first = client.request(1, "start", owned.clone());
+    assert_eq!(client.request(2, "stop", json!({}))["ok"], true);
+    let later = client.request(3, "start", owned);
+    assert_eq!(later["ok"], true, "{later:?}");
+    let old = json!({"owner": "conversation-a", "recording_id": first["recording_id"]});
+    assert_eq!(
+        error_code(&client.request(4, "stop", old)),
+        "recording_changed"
+    );
+    assert_eq!(client.request(5, "status", json!({}))["recording"], true);
+    let current = json!({"owner": "conversation-a", "recording_id": later["recording_id"]});
+    let stopped = client.request(6, "stop", current);
+    assert_eq!(stopped["recording_id"], later["recording_id"]);
+}
+
+#[test]
 fn an_ended_recording_takes_no_marks_events_or_watches_and_no_source_is_live() {
     let client = recording();
     let recording = client.daemon.live().current().unwrap();
@@ -456,6 +479,41 @@ fn an_owner_that_stops_reading_loses_its_connection_and_its_recording() {
         other.request(3, "status", json!({}))["owner_left"],
         json!({"recording_id": start["recording_id"]})
     );
+}
+
+/// A backend whose start waits until the test lets it go, then starts the test pattern, as a
+/// start whose capture or audio is slow to open does.
+struct SlowStart {
+    entered: std::sync::mpsc::SyncSender<()>,
+    go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Backend for SlowStart {
+    fn start(&self, args: &StartArgs) -> Result<Recording, Failure> {
+        let _ = self.entered.send(());
+        let _ = self.go.lock().unwrap().recv_timeout(super::WAIT);
+        PatternBackend.start(args)
+    }
+}
+
+#[test]
+fn a_start_whose_client_left_while_it_ran_is_stopped_when_it_returns() {
+    let (entered_sender, entered) = std::sync::mpsc::sync_channel(1);
+    let (go_sender, go) = std::sync::mpsc::channel();
+    let backend = SlowStart {
+        entered: entered_sender,
+        go: std::sync::Mutex::new(go),
+    };
+    let mut owner = TestClient::handshake(TestClient::connect_with(|daemon| {
+        daemon.with_backend(Box::new(backend))
+    }));
+    let other = owner.another();
+    owner.send_json(json!({"v": 1, "id": 1, "op": "start", "target": "screen", "fps": 10}));
+    entered.recv_timeout(super::WAIT).unwrap();
+    owner.disconnect();
+    go_sender.send(()).unwrap();
+    wait_until_stopped(&other);
+    assert!(other.request(2, "status", json!({}))["owner_left"].is_object());
 }
 
 #[test]

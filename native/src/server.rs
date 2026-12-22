@@ -27,7 +27,7 @@ use self::handshake::Key;
 use crate::live::Live;
 
 /// Version of the wire protocol this build speaks. `hello` reports it.
-pub const PROTOCOL_VERSION: u64 = 6;
+pub const PROTOCOL_VERSION: u64 = 7;
 /// Version of this build. `hello` reports it.
 pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Exit code of a `serve` that finds another daemon holding the runtime folder's lock.
@@ -152,6 +152,13 @@ impl Daemon {
     #[cfg(test)]
     pub fn with_write_limit(mut self, limit: Duration) -> Self {
         self.write_limit = limit;
+        self
+    }
+
+    /// The daemon recording through `backend` for every target but the test pattern.
+    #[cfg(test)]
+    pub fn with_backend(mut self, backend: Box<dyn crate::live::recording::Backend>) -> Self {
+        self.live = Live::new(backend);
         self
     }
 

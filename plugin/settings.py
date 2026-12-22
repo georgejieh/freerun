@@ -16,6 +16,9 @@ AUDIO_SOURCES = ("app", "system", "mic")
 PRIVACY_SETTINGS = frozenset({"excluded_apps", "screen_audio_sources", "window_audio_sources"})
 MAX_EXCLUDED_APPS = 64
 MAX_APP_NAME_CHARS = 255
+# Most bytes of UTF-8 the excluded app names may take, so a `start` that carries them stays well
+# under the 64 KiB limit of a control message.
+MAX_EXCLUDED_APP_BYTES = 32 * 1024
 # Characters a Windows file name cannot hold; `*` and `?` are also wildcards.
 NOT_IN_FILE_NAMES = frozenset('<>:"/\\|?*')
 
@@ -153,6 +156,12 @@ def app_names(value: object) -> tuple[str, ...]:
         names[trimmed.lower()] = None
     if len(names) > MAX_EXCLUDED_APPS:
         raise ValueError(f"it names more than {MAX_EXCLUDED_APPS} apps")
+    size = sum(len(name.encode("utf-8")) for name in names)
+    if size > MAX_EXCLUDED_APP_BYTES:
+        raise ValueError(
+            f"its names take {size} bytes of UTF-8, more than the {MAX_EXCLUDED_APP_BYTES} freerun "
+            "can send to freerund"
+        )
     return tuple(names)
 
 

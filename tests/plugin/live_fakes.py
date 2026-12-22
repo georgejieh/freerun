@@ -9,13 +9,13 @@ from typing import TypeAlias
 
 from freerun.plugin import wire
 from freerun.plugin.consent import Consent
-from freerun.plugin.daemon import DaemonError, DaemonGone
+from freerun.plugin.daemon import DaemonGone
 from freerun.plugin.live_read import CONTENT_TYPE
 
 WAV = base64.b64encode(b"RIFF....WAVEfmt " + bytes(64)).decode()
 
 Answer: TypeAlias = (
-    dict[str, object] | wire.Blob | DaemonError | Callable[[dict[str, object]], object]
+    dict[str, object] | wire.Blob | BaseException | Callable[[dict[str, object]], object]
 )
 
 
@@ -163,7 +163,7 @@ class FakeClient:
         if connection.is_gone:
             raise DaemonGone("the connection to freerund ended")
         answer = self.answer(op, args or {}, connection)
-        if isinstance(answer, Exception):
+        if isinstance(answer, BaseException):
             raise answer
         return answer
 

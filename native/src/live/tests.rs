@@ -329,6 +329,25 @@ fn only_the_owner_stops_by_owner_and_a_start_by_another_owner_is_refused() {
 }
 
 #[test]
+fn a_stop_that_names_a_recording_never_stops_a_later_one_of_the_same_owner() {
+    let live = Live::new(Box::new(Unsupported));
+    let first = live.start(&owned_args("conversation-a")).unwrap();
+    assert_eq!(live.stop(None).unwrap().id, first.id);
+    let later = live.start(&owned_args("conversation-a")).unwrap();
+    let refused = live
+        .stop_named(Some("conversation-a"), Some(&first.id))
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::RecordingChanged);
+    assert!(later.is_running());
+    let stopped = live.stop_named(Some("conversation-a"), Some(&later.id));
+    assert_eq!(stopped.unwrap().id, later.id);
+    assert_eq!(
+        live.stop_named(None, Some(&later.id)).unwrap_err().code,
+        ErrorCode::NotRecording
+    );
+}
+
+#[test]
 fn a_stop_without_an_owner_stops_any_recording_and_an_ownerless_one_refuses_owners() {
     let live = Live::new(Box::new(Unsupported));
     let owned = live.start(&owned_args("conversation-a")).unwrap();

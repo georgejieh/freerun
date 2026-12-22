@@ -74,14 +74,7 @@ impl UserControls {
         }
         fields.insert(
             "exclusions".into(),
-            json!({
-                "apps": self.excluded_apps.listed(),
-                "app_count": self.excluded_apps.names().len(),
-                "applies": self.is_monitor,
-                "windows": counters.blacked_out_windows.load(Ordering::Relaxed),
-                "frames": counters.blacked_out.load(Ordering::Relaxed),
-                "rescan_ms": RESCAN_INTERVAL.as_millis() as u64,
-            }),
+            exclusions_json(&self.excluded_apps, self.is_monitor, counters),
         );
         fields
     }
@@ -94,5 +87,37 @@ impl UserControls {
         if let Ok(input) = self.input {
             input.stop();
         }
+    }
+}
+
+/// The `exclusions` field of `status`: the first excluded apps within a byte budget, how many
+/// there are, whether they are blacked out (on a monitor) and the capture's counts of it.
+fn exclusions_json(apps: &ExcludedApps, is_monitor: bool, counters: &CaptureCounters) -> Value {
+    json!({
+        "apps": apps.listed(),
+        "app_count": apps.names().len(),
+        "applies": is_monitor,
+        "windows": counters.blacked_out_windows.load(Ordering::Relaxed),
+        "frames": counters.blacked_out.load(Ordering::Relaxed),
+        "rescan_ms": RESCAN_INTERVAL.as_millis() as u64,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exclusion::{MAX_APP_NAME_CHARS, MAX_EXCLUDED_APPS, MAX_LISTED_BYTES};
+
+    #[test]
+    fn exclusions_list_apps_within_the_budget_and_count_them_all() {
+        let wide: Vec<String> = (0..MAX_EXCLUDED_APPS)
+            .map(|n| format!("{n:02}{}", "\u{1D11E}".repeat(MAX_APP_NAME_CHARS - 2)))
+            .collect();
+        let apps = ExcludedApps::parse(wide.iter().map(String::as_str)).unwrap();
+        let exclusions = exclusions_json(&apps, true, &CaptureCounters::default());
+        let listed = exclusions["apps"].as_array().unwrap();
+        assert!(!listed.is_empty() && listed.len() < MAX_EXCLUDED_APPS);
+        assert_eq!(exclusions["app_count"], MAX_EXCLUDED_APPS);
+        assert!(exclusions.to_string().len() < MAX_LISTED_BYTES + 512);
     }
 }

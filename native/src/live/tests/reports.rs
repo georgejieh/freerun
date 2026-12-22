@@ -6,23 +6,49 @@ use crate::hot::{AccessUnit, PushOutcome};
 use crate::live::recording::MAX_METADATA_MARKS;
 use crate::timeline::Entry;
 
-#[test]
-fn the_span_never_lies_past_the_duration() {
-    let recording = silent_recording();
-    recording.timeline.capture_event(CaptureEvent {
-        t_us: 1_000,
-        kind: CaptureEventKind::Ended(EndReason::TargetClosed),
-    });
+/// Stores a keyframe at `t_us` in `recording`'s hot tier.
+fn store_unit(recording: &Recording, t_us: u64) {
     let stored = recording.ring.lock().unwrap().push(AccessUnit {
-        t_us: 2_000,
+        t_us,
         is_keyframe: true,
         change_score: 0.0,
         data: vec![0; 16],
     });
     assert!(matches!(stored, Ok(PushOutcome::Stored)));
+}
+
+/// Ends `recording`'s capture at `t_us`.
+fn end_capture(recording: &Recording, t_us: u64) {
+    recording.timeline.capture_event(CaptureEvent {
+        t_us,
+        kind: CaptureEventKind::Ended(EndReason::TargetClosed),
+    });
+}
+
+#[test]
+fn the_span_never_lies_past_the_duration() {
+    let recording = silent_recording();
+    store_unit(&recording, 500);
+    end_capture(&recording, 1_000);
+    store_unit(&recording, 2_000);
     for answer in [recording.status(), recording.metadata()] {
         assert_eq!(answer["duration_us"], 1_000);
-        assert_eq!(answer["span"]["end_us"], 1_000, "{answer:?}");
+        assert_eq!(
+            answer["span"],
+            serde_json::json!({"start_us": 500, "end_us": 1_000}),
+            "{answer:?}"
+        );
+    }
+}
+
+#[test]
+fn a_span_with_no_unit_before_the_end_is_null() {
+    let recording = silent_recording();
+    end_capture(&recording, 1_000);
+    store_unit(&recording, 2_000);
+    for answer in [recording.status(), recording.metadata()] {
+        assert_eq!(answer["duration_us"], 1_000);
+        assert!(answer["span"].is_null(), "{answer:?}");
     }
 }
 

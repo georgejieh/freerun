@@ -395,7 +395,7 @@ def test_protocol_version_mismatch_restarts_the_daemon(daemons: Daemons) -> None
         client = daemons.attach()
         old.join(WAIT_S)
     assert ops == ["hello", "shutdown"]
-    assert client.request("hello", timeout_s=WAIT_S)["protocol"] == 6
+    assert client.request("hello", timeout_s=WAIT_S)["protocol"] == 7
     assert client.daemon_pid != os.getpid()
 
 
@@ -553,7 +553,9 @@ def test_a_request_has_its_whole_time_once_a_slow_reconnect_ends(
         def has_pending(self, request_id: int) -> bool:
             return False
 
-        def send(self, request_id: int, fields: dict[str, object], waiter: object) -> None:
+        def send(
+            self, request_id: int, fields: dict[str, object], waiter: object, deadline: float
+        ) -> None:
             sent.append(fields)
 
     def reconnect_after_a_download(deadline: float, *, may_start: bool = True) -> Channel:
@@ -595,7 +597,9 @@ class FakeChannel:
     def has_pending(self, request_id: int) -> bool:
         return False
 
-    def send(self, request_id: int, fields: dict[str, object], waiter: object) -> None:
+    def send(
+        self, request_id: int, fields: dict[str, object], waiter: object, deadline: float
+    ) -> None:
         if self.is_gone:
             raise DaemonGone("the connection ended")
         self.sent.append(str(fields["op"]))
@@ -646,6 +650,36 @@ def test_the_request_after_a_closed_connection_connects_again(
     client.submit("stop", {}, timeout_s=WAIT_S, may_start=False)
     assert channels == [first, channels[1]]
     assert (first.sent, channels[1].sent) == ([], ["stop"])
+
+
+def test_two_requests_that_need_a_connection_make_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made: list[FakeChannel] = []
+    entered, go = threading.Event(), threading.Event()
+
+    def connect(deadline: float, *, may_start: bool = True) -> FakeChannel:
+        made.append(FakeChannel())
+        entered.set()
+        assert go.wait(WAIT_S)
+        return made[-1]
+
+    client = DaemonClient(Settings(), tmp_path)
+    monkeypatch.setattr(client, "_connect", connect)
+    results: list[object] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(client.connect(may_start=False)))
+        for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    assert entered.wait(WAIT_S)
+    time.sleep(0.3)
+    go.set()
+    for thread in threads:
+        thread.join(WAIT_S)
+    assert len(made) == 1
+    assert results[0] is results[1]
 
 
 def unusable_status(runtime_dir: Path) -> DaemonError:
