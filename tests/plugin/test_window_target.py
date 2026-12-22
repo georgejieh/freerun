@@ -54,9 +54,10 @@ def test_a_title_in_no_window_is_refused() -> None:
         resolve_target("window:Paint")
 
 
-def test_a_target_that_is_not_text_is_refused() -> None:
-    with pytest.raises(ValueError, match="target must be text"):
-        resolve_target(5)
+@pytest.mark.parametrize("target", [5, False, "", "  "])
+def test_a_target_that_is_not_text_is_refused(target: object) -> None:
+    with pytest.raises(ValueError, match="target must be screen, monitor:<n>"):
+        resolve_target(target)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="window titles are read on Windows only")

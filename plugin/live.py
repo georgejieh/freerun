@@ -26,7 +26,7 @@ from .daemon import (
     PendingRequest,
 )
 from .handlers import FileTools, error_result
-from .live_errors import daemon_failure
+from .live_errors import daemon_failure, tool_error
 from .live_read import LiveRead, to_live_read
 from .live_request import (
     DEFAULT_SPAN_US,
@@ -59,6 +59,11 @@ START_NOTE = (
 SHARED_NOTE = (
     "Another conversation started this recording. Do not use the screen from two conversations "
     "at once: agents cannot act on one screen at the same time."
+)
+INVALID_SETTING = (
+    "freerun will not record: {reasons}. These settings narrow what freerun records, so it does "
+    "not fall back to recording more. Ask the user to fix them in Hermes's plugin settings for "
+    "freerun."
 )
 SESSION_END_MESSAGE = "freerun stopped the recording this conversation started."
 FAILURES = (DaemonError, TimeoutError)
@@ -136,10 +141,15 @@ class LiveTools:
     def start_recording(self, args: Mapping[str, object], *, owner: str) -> str:
         """`start` for `owner` once consent is settled: the tool result as JSON.
 
-        freerund refuses it with `not_owner` while another owner's recording runs.
+        freerund refuses it with `not_owner` while another owner's recording runs. While a privacy
+        setting holds an invalid value, nothing starts.
         """
+        if self._settings.capture_refusals:
+            reasons = "; ".join(self._settings.capture_refusals)
+            return tool_error(INVALID_SETTING.format(reasons=reasons), "invalid_setting")
+        target = args.get("target")
         try:
-            target, is_window = resolve_target(args.get("target") or "screen")
+            target, is_window = resolve_target("screen" if target is None else target)
             sources = audio_sources(args.get("audio_sources"))
             if sources is None:
                 sources = list(

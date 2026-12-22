@@ -1,6 +1,5 @@
 """Tests for registering freerun with Hermes."""
 
-import dataclasses
 import importlib.util
 import json
 import sys
@@ -11,7 +10,7 @@ import pytest
 from freerun.plugin import schemas
 from freerun.plugin.daemon import DaemonClient
 from freerun.plugin.registration import TOOLSET, register
-from freerun.plugin.settings import Settings
+from freerun.plugin.settings import setting_names
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -149,7 +148,7 @@ def test_config_schema_covers_every_setting() -> None:
         for line in text.split("config_schema:")[1].splitlines()
         if line.startswith("  ")
     }
-    assert schema_keys == {field.name for field in dataclasses.fields(Settings)}
+    assert schema_keys == set(setting_names())
 
 
 def test_pyproject_declares_no_dependencies() -> None:

@@ -1,6 +1,5 @@
 """Registration of freerun's tools, hooks, command and skills with Hermes."""
 
-import dataclasses
 from pathlib import Path
 
 from . import schemas
@@ -13,7 +12,7 @@ from .offers import ToolOffers
 from .pause import ForegroundPause
 from .route import RouteTable
 from .routes_guard import RoutesGuard
-from .settings import Settings
+from .settings import Settings, setting_names
 
 TOOLSET = "freerun"
 SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
@@ -21,7 +20,7 @@ SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
 
 def register(ctx: object) -> None:
     """Register the tools and hooks; Hermes calls this once when the plugin is enabled."""
-    raw = {field.name: ctx.get_config(field.name) for field in dataclasses.fields(Settings)}
+    raw = {name: ctx.get_config(name) for name in setting_names()}
     settings = Settings.from_mapping(raw)
     routes = RouteTable()
     consent = Consent(ctx)

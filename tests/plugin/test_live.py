@@ -185,6 +185,33 @@ def test_start_passes_the_hotkeys_double_esc_and_excluded_apps_settings() -> Non
     assert args["excluded_apps"] == ["keepassxc.exe"]
 
 
+def test_an_invalid_privacy_setting_keeps_every_start_from_reaching_freerund() -> None:
+    refused = Fixture(
+        FakeClient({}),
+        Settings.from_mapping({"excluded_apps": ["1Password.exe", "a/b.exe"]}),
+        LocalTurn(),
+    )
+    refused.grant()
+    result = error_of(refused.tools.start({}, **IDS))
+    assert result["code"] == "invalid_setting"
+    assert "excluded_apps" in result["error"]
+    assert "plugin settings" in result["error"]
+    assert refused.attached == []
+
+
+@pytest.mark.parametrize("target", [False, "", "  ", 0, [], None])
+def test_start_refuses_a_target_that_is_not_one_before_freerund(
+    live: Fixture, target: object
+) -> None:
+    args = {} if target is None else {"target": target}
+    if target is None:
+        live.tools.start(args, **IDS)
+        assert live.client.args_of("start")["target"] == "screen"
+        return
+    assert "target must be" in error_of(live.tools.start(args, **IDS))["error"]
+    assert live.client.requests == []
+
+
 def test_start_refuses_unknown_audio_sources_before_freerund(live: Fixture) -> None:
     result = error_of(live.tools.start({"audio_sources": ["speakers"]}, **IDS))
     assert "audio_sources must be a list of app, system, mic" in result["error"]

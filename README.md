@@ -58,7 +58,7 @@ Recording on Windows needs `freerund`. When the `daemon_path` setting is not set
 
 ## Settings
 
-freerun reads these plugin settings from Hermes. A value it cannot use is logged and replaced by the default.
+freerun reads these plugin settings from Hermes. A value it cannot use is logged and replaced by the default, with one exception: `excluded_apps`, `screen_audio_sources` and `window_audio_sources` narrow what a recording takes in, and their defaults take in more, so while one of them holds a value freerun cannot use, freerun does not record at all, and `freerun_start` and `/freerun start` say which setting to fix.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
