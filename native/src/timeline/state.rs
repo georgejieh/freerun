@@ -75,7 +75,7 @@ impl TimelineState {
         let times = [
             self.capture.iter().map(|event| event.t_us).max(),
             self.audio.iter().map(|event| event.t_us).max(),
-            self.marks.iter().map(|(t_us, _)| *t_us).max(),
+            self.marks.back().map(|(t_us, _)| *t_us),
             self.actions.back().map(|(t_us, _)| *t_us),
             self.cursor_taken.back().map(|(t_us, _)| *t_us),
             self.pauses.back().map(|(t_us, _)| *t_us),
@@ -100,7 +100,7 @@ impl TimelineState {
 
     pub(super) fn insert(&mut self, t_us: u64, entry: Entry) {
         match entry {
-            Entry::Mark(label) => push_bounded(&mut self.marks, (t_us, label)),
+            Entry::Mark(label) => insert_in_order(&mut self.marks, t_us, label),
             Entry::Action(action) => insert_in_order(&mut self.actions, t_us, action),
             Entry::CursorTaken(label) => insert_in_order(&mut self.cursor_taken, t_us, label),
             Entry::AgentPaused(pause, label) => {
@@ -133,7 +133,7 @@ impl TimelineState {
             .map(|event| event.t_us)
     }
 
-    /// The newest mark, if any.
+    /// The mark latest in time, if any.
     pub fn last_mark(&self) -> Option<&(u64, String)> {
         self.marks.back()
     }
@@ -152,7 +152,7 @@ impl TimelineState {
         self.cursor_taken.len()
     }
 
-    /// The marks, oldest first.
+    /// The marks in time order, oldest first, however they arrived.
     pub fn marks(&self) -> impl ExactSizeIterator<Item = &(u64, String)> {
         self.marks.iter()
     }
@@ -299,12 +299,11 @@ pub(super) fn push_bounded<T>(list: &mut VecDeque<T>, item: T) {
 }
 
 /// Inserts `item` at `t_us` after every entry at or before that time, dropping the oldest
-/// entry when the list is full.
+/// entry first when the list is full.
 fn insert_in_order<T>(list: &mut VecDeque<(u64, T)>, t_us: u64, item: T) {
-    let position = list.partition_point(|(held, _)| *held <= t_us);
     if list.len() >= MAX_EVENTS {
         list.pop_front();
     }
-    let position = position.min(list.len());
+    let position = list.partition_point(|(held, _)| *held <= t_us);
     list.insert(position, (t_us, item));
 }

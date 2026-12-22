@@ -13,6 +13,8 @@ use crate::scale::{Rect, Size};
 pub const MAX_EXCLUDED_APPS: usize = 64;
 /// Longest app name, in characters, the longest file name Windows allows.
 pub const MAX_APP_NAME_CHARS: usize = 255;
+/// Most bytes of app names `ExcludedApps::listed` gives.
+pub const MAX_LISTED_BYTES: usize = 4_096;
 /// Characters a Windows file name cannot hold; `*` and `?` are also wildcards.
 const NOT_IN_FILE_NAMES: [char; 9] = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
 
@@ -70,6 +72,24 @@ impl ExcludedApps {
     /// The names, in lower case, in the order first given.
     pub fn names(&self) -> &[String] {
         &self.names
+    }
+
+    /// The first names, in the order first given, whose UTF-8 bytes add up to at most
+    /// `MAX_LISTED_BYTES`, so a report that lists them stays small however long they are.
+    pub fn listed(&self) -> &[String] {
+        let mut budget = MAX_LISTED_BYTES;
+        let count = self
+            .names
+            .iter()
+            .take_while(|name| match budget.checked_sub(name.len()) {
+                Some(left) => {
+                    budget = left;
+                    true
+                }
+                None => false,
+            })
+            .count();
+        &self.names[..count]
     }
 
     /// Whether the executable at `image_path` (a full path or a file name) is excluded.
@@ -318,6 +338,22 @@ mod tests {
             Err(ExclusionError::TooMany)
         );
         assert!(ExcludedApps::parse([]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn listed_names_stay_within_their_byte_budget() {
+        let short = ExcludedApps::parse(["a.exe", "b.exe"]).unwrap();
+        assert_eq!(short.listed(), short.names());
+        // Four bytes of UTF-8 each, so every allowed name is about 1 KiB.
+        let wide: Vec<String> = (0..MAX_EXCLUDED_APPS)
+            .map(|n| format!("{n:02}{}", "\u{1D11E}".repeat(MAX_APP_NAME_CHARS - 2)))
+            .collect();
+        let apps = ExcludedApps::parse(wide.iter().map(String::as_str)).unwrap();
+        let listed = apps.listed();
+        let bytes: usize = listed.iter().map(String::len).sum();
+        assert!(bytes <= MAX_LISTED_BYTES, "{bytes}");
+        assert!(!listed.is_empty() && listed.len() < apps.names().len());
+        assert_eq!(listed, &apps.names()[..listed.len()]);
     }
 
     #[test]

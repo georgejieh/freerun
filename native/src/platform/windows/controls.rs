@@ -56,7 +56,8 @@ impl UserControls {
     }
 
     /// The `status` fields: `indicator`, `hotkeys`, `stop_on_double_esc`, `user_idle_ms` and
-    /// `exclusions`, given the capture's counters.
+    /// `exclusions`, given the capture's counters. `exclusions` lists the first excluded apps
+    /// within a byte budget and counts them all, so `status` stays one control message.
     pub fn status(&self, counters: &CaptureCounters) -> Map<String, Value> {
         let mut fields = Map::new();
         let indicator = match &self.indicator {
@@ -74,7 +75,8 @@ impl UserControls {
         fields.insert(
             "exclusions".into(),
             json!({
-                "apps": self.excluded_apps.names(),
+                "apps": self.excluded_apps.listed(),
+                "app_count": self.excluded_apps.names().len(),
                 "applies": self.is_monitor,
                 "windows": counters.blacked_out_windows.load(Ordering::Relaxed),
                 "frames": counters.blacked_out.load(Ordering::Relaxed),

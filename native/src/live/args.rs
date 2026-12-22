@@ -172,10 +172,12 @@ fn audio_sources(value: &Value) -> Result<Vec<AudioSource>, Failure> {
     Ok(sources)
 }
 
-/// The `owner` of a `start` or `stop`: text of 1 to `MAX_OWNER_BYTES` bytes, or `None`.
+/// The `owner` of a `start` or `stop`: text of 1 to `MAX_OWNER_BYTES` bytes, or `None` when
+/// it is left out. A null is refused, so a stop that lost its owner never stops any owner's
+/// recording.
 pub fn parse_owner(fields: &Map<String, Value>) -> Result<Option<String>, Failure> {
     match fields.get("owner") {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::String(owner)) if !owner.is_empty() && owner.len() <= MAX_OWNER_BYTES => {
             Ok(Some(owner.clone()))
         }

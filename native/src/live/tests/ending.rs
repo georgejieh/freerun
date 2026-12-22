@@ -167,3 +167,71 @@ fn a_watch_cut_short_after_an_audio_onset_says_the_recording_ended_and_keeps_the
     assert_eq!(header["ended_by"], "recording_ended");
     assert_eq!(header["event"]["kind"], "audio_onset");
 }
+
+const STOP_FAILURE: &str = "the capture thread did not stop";
+
+/// Capture whose stop waits for the test, then fails.
+struct FailsToStop {
+    entered: mpsc::Sender<()>,
+    finish: mpsc::Receiver<()>,
+}
+
+impl LiveMedia for FailsToStop {
+    fn encoder_status(&self) -> Option<EncoderStatus> {
+        None
+    }
+
+    fn dropped_frames(&self) -> u64 {
+        0
+    }
+
+    fn stop(self: Box<Self>) -> Result<(), String> {
+        let _ = self.entered.send(());
+        let _ = self.finish.recv_timeout(Duration::from_secs(10));
+        Err(STOP_FAILURE.into())
+    }
+}
+
+/// A recording whose stop fails, with the channels that tell when its stop began and let it
+/// finish.
+fn failing_recording() -> (Arc<Recording>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, stop_entered) = mpsc::channel();
+    let (finish, finished) = mpsc::channel();
+    let media = FailsToStop {
+        entered,
+        finish: finished,
+    };
+    (
+        Arc::new(recording_of(Box::new(media))),
+        stop_entered,
+        finish,
+    )
+}
+
+#[test]
+fn a_stop_that_waits_for_the_capture_end_watcher_gets_its_failure() {
+    let (recording, stop_entered, finish) = failing_recording();
+    let watched = Arc::downgrade(&recording);
+    let watcher = std::thread::spawn(move || recording::end_with_capture(watched));
+    end_capture_at(&recording, 1_000);
+    stop_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let stopper = Arc::clone(&recording);
+    let stopping = std::thread::spawn(move || stopper.stop());
+    finish.send(()).unwrap();
+    assert_eq!(stopping.join().unwrap(), Err(STOP_FAILURE.to_string()));
+    watcher.join().unwrap();
+}
+
+#[test]
+fn a_stop_that_fails_before_the_watcher_wakes_keeps_its_failure_for_every_stop() {
+    let (recording, stop_entered, finish) = failing_recording();
+    let stopper = Arc::clone(&recording);
+    let stopping = std::thread::spawn(move || stopper.stop());
+    stop_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let watched = Arc::downgrade(&recording);
+    let watcher = std::thread::spawn(move || recording::end_with_capture(watched));
+    finish.send(()).unwrap();
+    assert_eq!(stopping.join().unwrap(), Err(STOP_FAILURE.to_string()));
+    watcher.join().unwrap();
+    assert_eq!(recording.stop(), Err(STOP_FAILURE.to_string()));
+}

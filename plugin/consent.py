@@ -315,10 +315,19 @@ class Consent:
         with self._lock:
             return self._conversation(conversation_id, session_id) in self._grants
 
-    def holds_grant(self, conversation: str) -> bool:
-        """Whether `conversation`, a key `conversation_of` gave, holds a grant."""
+    def reserve_start(self, conversation_id: str, session_id: str) -> str | None:
+        """The conversation of the ids, with the owner record of its start reserved; or None.
+
+        None when the conversation holds no grant. The conversation is resolved, its grant
+        checked and the record reserved under one lock, so a grant that moves to its
+        conversation id at any moment moves the record with it.
+        """
         with self._lock:
-            return conversation in self._grants
+            conversation = self._conversation(conversation_id, session_id)
+            if conversation not in self._grants:
+                return None
+            self.ownership.reserve(conversation, (conversation, session_id))
+            return conversation
 
     def _conversation(self, conversation_id: str, session_id: str) -> str:
         """The conversation of the ids, learning it for `session_id`; the caller holds the lock.

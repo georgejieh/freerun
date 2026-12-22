@@ -57,9 +57,7 @@ class FreerunCommand:
         match subcommand:
             case "start":
                 target = {"target": rest or "screen"}
-                return started_text(
-                    self._tools.start_recording(target, owner=conversation, session=session)
-                )
+                return started_text(self._tools.start_recording(target, session_id=session))
             case "stop":
                 return stopped_text(self._tools.stop_recording(owner=None))
             case "mark":
@@ -206,10 +204,19 @@ def idle_line(idle_ms: object, input_error: object) -> str:
 
 
 def exclusions_line(exclusions: object) -> str:
-    """The excluded apps and what was blacked out, in words."""
-    if not isinstance(exclusions, dict) or not exclusions.get("apps"):
+    """The excluded apps and what was blacked out, in words.
+
+    freerund lists the first apps within a size limit and counts them all in `app_count`.
+    """
+    if not isinstance(exclusions, dict) or not isinstance(exclusions.get("apps"), list):
         return ""
-    apps = ", ".join(str(app) for app in exclusions.get("apps", []))
+    listed = exclusions["apps"]
+    if not listed:
+        return ""
+    apps = ", ".join(str(app) for app in listed)
+    count = exclusions.get("app_count")
+    if isinstance(count, int) and count > len(listed):
+        apps += f" and {count - len(listed)} more"
     if exclusions.get("applies") is not True:
         return f"Excluded apps: {apps}."
     return (

@@ -8,7 +8,13 @@ from pathlib import Path
 
 import pytest
 from freerun.plugin import daemon, wire
-from freerun.plugin.daemon import DaemonClient, DaemonError, DaemonInfo, DaemonRequestError
+from freerun.plugin.daemon import (
+    DaemonClient,
+    DaemonError,
+    DaemonGone,
+    DaemonInfo,
+    DaemonRequestError,
+)
 from freerun.plugin.live_read import CONTENT_TYPE, LiveReadError, parse_read_blob, to_live_read
 from freerun.plugin.settings import Settings
 
@@ -137,8 +143,22 @@ def blob_messages(request_id: int, data: bytes) -> list[wire.Control | wire.Chun
 
 def client_on(pipe: FakePipe, tmp_path: Path) -> DaemonClient:
     client = DaemonClient(Settings(), tmp_path)
-    client._channel = daemon._Channel(pipe, DaemonInfo(pid=1, endpoint="fake", key=bytes(32)))
+    client._channel = daemon.Channel(pipe, DaemonInfo(pid=1, endpoint="fake", key=bytes(32)))
     return client
+
+
+def test_a_closed_connection_ends_its_pending_requests_and_takes_no_more(tmp_path: Path) -> None:
+    pipe = FakePipe(lambda request: [])
+    client = client_on(pipe, tmp_path)
+    connection = client.connect(may_start=False)
+    pending = client.submit("watch", {"seconds": 5}, timeout_s=5.0, may_start=False)
+    client.close(connection)
+    assert connection.is_gone
+    with pytest.raises(DaemonGone):
+        pending.wait()
+    with pytest.raises(DaemonGone):
+        client.request("stop", {}, timeout_s=1.0, may_start=False, connection=connection)
+    assert [request["op"] for request in pipe.requests] == ["watch"]
 
 
 def test_a_read_answer_through_the_pipe_becomes_a_live_read(tmp_path: Path) -> None:

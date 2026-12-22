@@ -210,9 +210,9 @@ fn start_and_stop_take_an_owner_of_bounded_text() {
     assert_eq!(parse_start(&Map::new()).unwrap().owner, None);
     let start = parse_start(&fields(json!({"owner": "conversation-a"}))).unwrap();
     assert_eq!(start.owner.as_deref(), Some("conversation-a"));
-    assert_eq!(parse_owner(&fields(json!({"owner": null}))).unwrap(), None);
     let long = "x".repeat(MAX_OWNER_BYTES + 1);
     for refused in [
+        json!({"owner": null}),
         json!({"owner": ""}),
         json!({"owner": 7}),
         json!({"owner": long}),
