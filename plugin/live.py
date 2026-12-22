@@ -687,6 +687,17 @@ class LiveTools:
             remember(self._cursor_taken, session_id, (recording_id, count))
 
     @contextlib.contextmanager
+    def in_use(self) -> Iterator[None]:
+        """Keep this process's client of freerund attached while the caller runs.
+
+        Attaches to a running freerund when none is attached, and never starts or downloads
+        one: raises `DaemonNotRunning` when none runs. A release meanwhile waits until the caller
+        is done, so its requests all go to the client it began with.
+        """
+        with self._client_in_use():
+            yield
+
+    @contextlib.contextmanager
     def _client_in_use(self, *, may_start: bool = False) -> Iterator[DaemonClient]:
         """The client of freerund, attached on first use and kept while the caller uses it.
 

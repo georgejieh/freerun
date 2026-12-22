@@ -15,6 +15,7 @@ relies on the offer check for scoping. After a successful action the read can st
 tool then returns the action's text with the error.
 """
 
+import contextlib
 import contextvars
 import dataclasses
 import json
@@ -109,6 +110,14 @@ class Delivery:
     def fields(self) -> dict[str, object]:
         """The delivery as the `event` op takes it."""
         return {"delivery": self.mode, "bring_to_front": self.bring_to_front}
+
+
+@dataclass(frozen=True, slots=True)
+class Held:
+    """Why a foreground action was not run: the message for the model and its error code."""
+
+    message: str
+    code: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,8 +256,8 @@ class Acting:
     """`freerun_act_and_watch`, and the hooks that keep the model's actions on the timeline.
 
     `call` runs a tool as the model's own calls run, `hermes_tool_call` when None. `hold` waits
-    before an action while the user is active and returns the message to return instead when
-    they stayed active, or None to go on; no wait without it. The hooks never start or restart
+    before an action while the user is active and returns why the action may not run when they
+    stayed active, or None to go on; no wait without it. The hooks never start or restart
     freerund: they do nothing until this process has attached to it, and they ask it only when
     it is running.
     """
@@ -262,7 +271,7 @@ class Acting:
         offers: ToolOffers,
         *,
         call: Callable[..., object] | None = None,
-        hold: Callable[[Mapping[str, object], str, str], str | None] | None = None,
+        hold: Callable[[Mapping[str, object], str, str], Held | None] | None = None,
     ) -> None:
         self._settings = settings
         self._routes = routes
@@ -373,30 +382,36 @@ class Acting:
     ) -> dict[str, object] | str:
         """Run the action through `tool` with the caller's `ids`, once the user is idle.
 
-        The recording's clock is read before the call, and the action goes on the timeline at
-        that time once it has run; the read of what followed is returned.
+        The client of freerund stays in use from the check of the user's activity through the
+        action, attached first to a running freerund when this process has not attached. The
+        recording's clock is read before the call, and the action goes on the timeline at that
+        time once it has run; the read of what followed is returned.
         """
         session_id = str(ids["session_id"] or "")
         conversation_id = str(ids["conversation_id"] or "")
-        held = (
-            None if self._hold is None else self._hold(request.action, conversation_id, session_id)
-        )
-        if held is not None:
-            return tool_error(held, "user_active")
-        try:
-            start = self._now(CONTROL_TIMEOUT_S)
-        except FAILURES as error:
-            return daemon_failure(error, "act")
-        token = _dispatching.set(True)
-        try:
-            result = call(
-                tool,
-                tool_args(tool, request.action),
-                tool_call_id=f"freerun-act-{uuid.uuid4().hex}",
-                **ids,
-            )
-        finally:
-            _dispatching.reset(token)
+        with contextlib.ExitStack() as in_use:
+            try:
+                in_use.enter_context(self._live.in_use())
+                held = (
+                    None
+                    if self._hold is None
+                    else self._hold(request.action, conversation_id, session_id)
+                )
+                if held is not None:
+                    return tool_error(held.message, held.code)
+                start = self._now(CONTROL_TIMEOUT_S)
+            except FAILURES as error:
+                return daemon_failure(error, "act")
+            token = _dispatching.set(True)
+            try:
+                result = call(
+                    tool,
+                    tool_args(tool, request.action),
+                    tool_call_id=f"freerun-act-{uuid.uuid4().hex}",
+                    **ids,
+                )
+            finally:
+                _dispatching.reset(token)
         reader = self._consent.conversation_of(conversation_id, session_id)
         return self._watch_after(request, start, result, session_id, reader)
 
